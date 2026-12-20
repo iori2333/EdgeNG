@@ -134,6 +134,8 @@ class NativeAsyncEngine:
         enable_vision: bool = True,
         enable_prefix_cache: bool = True,
         enable_warmup: bool = True,
+        parallel_plan_json: str = "",
+        parallel_overrides: list[str] | None = None,
         model_options: dict[str, str] | None = None,
         plugin_so_path: str = "",
     ) -> None:
@@ -157,6 +159,10 @@ class NativeAsyncEngine:
         self._cfg.enable_vision = bool(enable_vision)
         self._cfg.enable_prefix_cache = bool(enable_prefix_cache)
         self._cfg.enable_warmup = bool(enable_warmup)
+        if parallel_plan_json:
+            self._cfg.load_parallel_plan_json(parallel_plan_json)
+        for ov in parallel_overrides or []:
+            self._cfg.apply_parallel_override(str(ov))
         self._cfg.model_options = {
             str(k): str(v) for k, v in (model_options or {}).items()
         }
@@ -326,4 +332,5 @@ class NativeAsyncEngine:
             "mtp_enabled": bool(m.mtp_enabled),
             "vision_enabled": bool(m.vision_enabled),
             "prefix_cache_enabled": bool(m.prefix_cache_enabled),
+            "parallel_plan_summary": str(m.parallel_plan_summary),
         }

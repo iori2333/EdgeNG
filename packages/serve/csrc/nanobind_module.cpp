@@ -97,7 +97,22 @@ NB_MODULE(_edgeng_ext, m) {
       .def_rw("enable_prefix_cache",
               &edgeng::ServingEngineConfig::enable_prefix_cache)
       .def_rw("enable_warmup", &edgeng::ServingEngineConfig::enable_warmup)
-      .def_rw("model_options", &edgeng::ServingEngineConfig::model_options);
+      .def_rw("model_options", &edgeng::ServingEngineConfig::model_options)
+      .def(
+          "load_parallel_plan_json",
+          [](edgeng::ServingEngineConfig &self, const std::string &json_text) {
+            throw_if_err(edgeng::parse_parallel_plan_json(json_text,
+                                                          self.parallel_plan));
+          },
+          nb::arg("json_text"))
+      .def(
+          "apply_parallel_override",
+          [](edgeng::ServingEngineConfig &self,
+             const std::string &component_eq_spec) {
+            throw_if_err(edgeng::apply_parallel_override(self.parallel_plan,
+                                                         component_eq_spec));
+          },
+          nb::arg("component_eq_spec"));
 
   nb::class_<edgeng::ServingMetrics>(m, "ServingMetrics")
       .def(nb::init<>())
@@ -130,7 +145,9 @@ NB_MODULE(_edgeng_ext, m) {
       .def_ro("mtp_enabled", &edgeng::ServingMetrics::mtp_enabled)
       .def_ro("vision_enabled", &edgeng::ServingMetrics::vision_enabled)
       .def_ro("prefix_cache_enabled",
-              &edgeng::ServingMetrics::prefix_cache_enabled);
+              &edgeng::ServingMetrics::prefix_cache_enabled)
+      .def_ro("parallel_plan_summary",
+              &edgeng::ServingMetrics::parallel_plan_summary);
 
   nb::class_<edgeng::AsyncServingEngine>(m, "Engine")
       .def(nb::init<>())

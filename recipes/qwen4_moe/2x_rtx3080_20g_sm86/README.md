@@ -69,6 +69,7 @@ Environment variables supported by `serve.sh` (and `inspect.sh` where applicable
 | `MODEL_NAME` | `qwen4-35b-a3b-nvfp4` | Public model ID returned by `/v1/models` |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | HTTP bind address and listen port |
 | `DEVICES` | `0,1` | CUDA device IDs |
+| `PARALLEL_PLAN` | `./plan.json` | Component-level `ParallelPlan` JSON file (`auto` / `none` uses model auto-planner) |
 | `MAX_VRAM` | `18G` | Per-GPU VRAM cap (`18G` or `18G,18G`) for KV Pool pre-allocation |
 | `HOST_KV_CACHE_SIZE` | `auto` | Tier-2 pinned Host RAM KV Pool (`auto`, `8G`, `16G`, or `0` to disable) |
 | `MAX_SEQ_LEN` | `auto` | `auto` derives max context from GPU KV Pool, or explicit count (e.g., `65536`, `128k`) |
@@ -93,6 +94,9 @@ ENABLE_VISION=0 HOST_KV_CACHE_SIZE=8G PORT=8080 ./recipes/qwen4_moe/2x_rtx3080_2
 
 # Fast developer restart without Host PLE prefault
 PREFAULT_HOST_TABLES=0 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/serve.sh --qwen4-gpu-snapshots 4
+
+# Override specific components on top of plan.json (e.g. heterogeneous VRAM split)
+./recipes/qwen4_moe/2x_rtx3080_20g_sm86/inspect.sh --parallel moe_routed=ep:152,104 --parallel vision=pp:20+7
 ```
 
 ## Client Usage

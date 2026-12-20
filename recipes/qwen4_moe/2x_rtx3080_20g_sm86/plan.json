@@ -1,0 +1,14 @@
+{
+  "devices": [0, 1],
+  "components": {
+    "embed": { "mode": "host_uva" },
+    "ple": { "mode": "host_mmap" },
+    "vision": { "mode": "pp", "stages": [[0], [1]], "stage_layers": [14, 13] },
+    "linear_attn": { "mode": "tp", "size": 2 },
+    "full_attn": { "mode": "tp", "size": 2 },
+    "moe_routed": { "mode": "ep", "size": 2 },
+    "moe_shared": { "mode": "replicated" },
+    "lm_head": { "mode": "tp", "size": 2 },
+    "dflash2": { "mode": "tp", "size": 2 }
+  }
+}

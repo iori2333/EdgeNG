@@ -1,6 +1,6 @@
 # 组件级并行规划与 DeviceMesh 设计
 
-> 状态：设计规范（规划演进，尚未落地重构；当前已落地的双卡 Qwen4 实现见 [docs/qwen4_moe/architecture.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/architecture.md)）。
+> 状态：已落地（Phase A–D 完成；面向 1–2 卡的组件级并行计划、子组通信、非对称切分与 CLI/Recipe 集成均已实测通过；4+ 卡 `AllToAll` 与 LLM `PP` 阶段接力按需增量扩展）。
 
 本文档定义 EdgeNG 面向现代混合模型（MoE、混合注意力、多模态视觉塔、MTP 推测层、Host RAM 查表）的通用并行抽象，解决当前按单一 `world_size` 硬编码切分策略以及传统全局 `--tp/--dp/--ep/--pp` 表达力不足的问题，同时保证推理热路径零性能退化。
 
@@ -168,3 +168,18 @@
 2. **Phase B（`qwen4_moe` `RankShardDesc` 解析与权重解耦）**：实现 `Qwen4ParallelPlanner::resolve()`（含 auto-planner 与校验），重构 `weight_loader.cu` 与 `vision_encoder.cu` 改为读取 `RankShardDesc` 切片区间；支持单卡、双卡、自定义 ViT `single/pp2`、`moe_routed=ep/tp` 与非对称专家切分。
 3. **Phase C（`runner.cu` 边界转换解耦与性能回归门禁）**：用分组件 `CommGroup*` 和 `TransitionOp` 替换 `runner.cu` 中分散的 `world_size` 判断；通过 `bench_qwen4_e2e` 与 `nsys` 确认双卡 Plan-B 耗时与重构前一致。
 4. **Phase D（CLI / `inspect` / `recipes` 接入与多卡算子扩展）**：暴露 `--parallel-plan` / `--parallel`、更新 `edgeng inspect` 消费统一计划、在 `recipes/` 中沉淀 `plan.json`；后续面向 4+ 卡或更大模型时按需增量补充 `AllToAll`（`DP-Attn -> EP-MoE`）及 LLM `PP` 阶段接力。
+
+---
+
+## 8. 落地验证结果（双卡 RTX 3080 20GB，Qwen4-35B-A3B-NVFP4 + DFlash2）
+
+完成 Phase A–D 重构后，单测（`test_core` 含 `DeviceMesh` / `ParallelPlan` / `CommGroupManager`，`test_qwen4_ops` 含 `Qwen4ParallelPlanner`）、`compute-sanitizer --tool memcheck`（0 errors）以及实机 35B Whole-Step CUDA Graph（`K=7`）验证结果如下：
+
+| 配置（`bench_qwen4_e2e --cuda-graph`） | 解析摘要 | GPU0 / GPU1 权重显存 | 单步耗时 (`ms/step`) | 结论 |
+| :--- | :--- | :--- | :--- | :--- |
+| 默认 Auto / `plan.json` (`T=0.0`) | `vision=pp2(14+13) gdn=tp2 attn=tp2 moe=ep2(128+128) lm_head=tp2 dflash2=tp2` | `10.05 / 10.05 GiB`（KV 池由 `5.09` 增至 `5.47 GiB`） | `9.25 ms`（`draft=0.90, verify=8.18`） | 与重构前一致（零回归），精确 arena 估算释放约 `380 MiB/GPU` 给 KV 池 |
+| 默认 Auto / `plan.json` (`T=1.0, top_p=0.95, top_k=20`) | 同上 | `10.05 / 10.05 GiB` | `9.19 ms`（`draft=0.88, verify=8.12`） | 温度无关 Whole-Step Graph 零回退 |
+| 非对称异构计划 (`moe_routed=ep:152,104`, `vision=pp:20+7`) | `vision=pp2(20+7) ... moe=ep2(152+104)` | `11.64 / 8.47 GiB`（差值 `3.17 GiB`） | `9.38 ms`（`draft=0.90, verify=8.30`） | 验证异构显存按专家与 ViT 层数独立切分及零报错执行 |
+| 复制词表头 + 单卡 ViT (`lm_head=replicated`, `vision=single:0`) | `vision=single:0 ... lm_head=rep` | `10.42 / 10.42 GiB` | `9.70 ms`（`draft=1.10, verify=8.43`） | 跳过 TopK 跨卡包交换，输出与默认 Plan-B 首段一致；验证 `lm_head=tp2` 更优 |
+| 复制 FullAttn (`full_attn=replicated`) | `attn=rep moe=ep2(128+128)` | `10.18 / 10.18 GiB` | `9.24 ms`（`draft=0.88, verify=8.19`） | 短上下文省去 10 次 FullAttn PCIe AllReduce |
+

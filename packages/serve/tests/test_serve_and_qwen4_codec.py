@@ -961,3 +961,98 @@ async def test_sampling_defaults_from_generation_config():
     assert mock_eng.last_sampling.temperature == 1.0
     assert mock_eng.last_sampling.top_p == 0.95
     assert mock_eng.last_sampling.top_k == 20
+
+
+def test_cli_parallel_plan_inspect_and_bindings():
+    """Verify --parallel-plan JSON, --parallel overrides, inspect estimation,
+    and C++ nanobind ParallelPlan loading."""
+    if not Path(MODEL_DIR).is_dir():
+        pytest.skip("Qwen4 checkpoint not present on this machine")
+
+    from edgeng_model_qwen4.codec import Qwen4ModelCodec
+    from edgeng_serve.async_engine import _import_ext
+    from edgeng_serve.cli import load_parallel_plan_inputs, parse_serve_args
+
+    plan_path = (
+        Path(__file__).resolve().parents[3]
+        / "recipes"
+        / "qwen4_moe"
+        / "2x_rtx3080_20g_sm86"
+        / "plan.json"
+    )
+    assert plan_path.is_file()
+
+    # 1. CLI parses --parallel-plan and repeatable --parallel overrides.
+    args, mtype, _, _ = parse_serve_args(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--parallel-plan",
+            str(plan_path),
+            "--parallel",
+            "vision=pp:20+7",
+            "--parallel",
+            "moe_routed=ep:152,104",
+        ]
+    )
+    assert mtype == "qwen4_moe"
+    raw_json, parsed_dict, dev_ids = load_parallel_plan_inputs(
+        args.parallel_plan, args.devices
+    )
+    assert dev_ids == [0, 1]
+    assert args.parallel == ["vision=pp:20+7", "moe_routed=ep:152,104"]
+
+    # 2. C++ nanobind ServingEngineConfig accepts JSON + overrides and rejects invalid specs.
+    ext = _import_ext()
+    scfg = ext.ServingEngineConfig()
+    scfg.load_parallel_plan_json(raw_json)
+    for ov in args.parallel:
+        scfg.apply_parallel_override(ov)
+    with pytest.raises(RuntimeError):
+        scfg.apply_parallel_override("vision=badmode:9")
+
+    # 3. Analytical inspect estimator reflects asymmetric EP + ViT stage split.
+    est = Qwen4ModelCodec.estimate_memory_plan(
+        MODEL_DIR,
+        gpu_total_bytes=[24 * (1024**3), 16 * (1024**3)],
+        max_vram_bytes=0,
+        max_vram_bytes_per_gpu=[22 * (1024**3), 15 * (1024**3)],
+        gpu_memory_utilization=0.90,
+        host_avail_bytes=64 * (1024**3),
+        host_kv_cache_bytes=4 * (1024**3),
+        max_seq_len=0,
+        max_batch_size=2,
+        enable_mtp=True,
+        enable_vision=True,
+        enable_prefix_cache=True,
+        use_cuda_graph=True,
+        model_options={},
+        parallel_plan=parsed_dict,
+        parallel_overrides=args.parallel,
+    )
+    assert est is not None and est["ok"] is True
+    assert "vision=pp2(20+7)" in est["parallel_plan_summary"]
+    assert "moe=ep2(152+104)" in est["parallel_plan_summary"]
+    per_gpu = est["per_gpu_fixed_est_bytes"]
+    assert len(per_gpu) == 2 and per_gpu[0] > per_gpu[1]
+
+    # 4. Fail-fast on invalid expert sum in inspect.
+    bad_est = Qwen4ModelCodec.estimate_memory_plan(
+        MODEL_DIR,
+        gpu_total_bytes=[20 * (1024**3), 20 * (1024**3)],
+        max_vram_bytes=18 * (1024**3),
+        max_vram_bytes_per_gpu=[],
+        gpu_memory_utilization=0.90,
+        host_avail_bytes=64 * (1024**3),
+        host_kv_cache_bytes=0,
+        max_seq_len=0,
+        max_batch_size=1,
+        enable_mtp=False,
+        enable_vision=False,
+        enable_prefix_cache=False,
+        use_cuda_graph=True,
+        model_options={},
+        parallel_plan=None,
+        parallel_overrides=["moe_routed=ep:100,100"],
+    )
+    assert bad_est is not None and bad_est["ok"] is False

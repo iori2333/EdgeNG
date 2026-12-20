@@ -198,8 +198,24 @@ def _add_shared_engine_groups(
     g_mem = parser.add_argument_group("Device & Memory Budget")
     g_mem.add_argument(
         "--devices",
-        default="0,1",
-        help="Comma-separated CUDA device IDs (default: 0,1)",
+        default="",
+        help="Comma-separated CUDA device IDs (defaults to plan.json devices or '0,1')",
+    )
+    g_mem.add_argument(
+        "--parallel-plan",
+        default="",
+        metavar="PATH.json",
+        help="Optional declarative component-level ParallelPlan JSON file",
+    )
+    g_mem.add_argument(
+        "--parallel",
+        action="append",
+        default=[],
+        metavar="COMP=SPEC",
+        help=(
+            "Override one component parallel spec (repeatable, e.g. "
+            "--parallel vision=single:0 --parallel moe_routed=ep:152,104)"
+        ),
     )
     g_mem.add_argument(
         "--max-vram",
@@ -407,6 +423,35 @@ def parse_serve_args(
     return args, model_type, codec_cls, model_options
 
 
+def load_parallel_plan_inputs(
+    plan_path: str,
+    devices_arg: str,
+) -> tuple[str, dict[str, Any], list[int]]:
+    """Load optional ParallelPlan JSON file and resolve effective CUDA device IDs."""
+    raw_json = ""
+    parsed: dict[str, Any] = {}
+    if plan_path:
+        p = Path(plan_path)
+        if not p.is_file():
+            raise SystemExit(f"error: --parallel-plan file not found: {plan_path}")
+        raw_json = p.read_text(encoding="utf-8")
+        try:
+            obj = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"error: invalid JSON in --parallel-plan {plan_path}: {exc}")
+        if not isinstance(obj, dict):
+            raise SystemExit(f"error: --parallel-plan root must be a JSON object: {plan_path}")
+        parsed = obj
+
+    if devices_arg.strip():
+        device_ids = [int(x.strip()) for x in devices_arg.split(",") if x.strip()]
+    elif isinstance(parsed.get("devices"), list) and parsed["devices"]:
+        device_ids = [int(x) for x in parsed["devices"]]
+    else:
+        device_ids = [0, 1]
+    return raw_json, parsed, device_ids
+
+
 def _run_serve(argv: list[str]) -> int:
     import uvicorn
 
@@ -416,7 +461,9 @@ def _run_serve(argv: list[str]) -> int:
     args, model_type, _, model_options = parse_serve_args(argv)
     model_dir = str(Path(args.model_dir).resolve())
     model_name = args.model_name or Path(model_dir).name
-    device_ids = [int(x.strip()) for x in args.devices.split(",") if x.strip()]
+    parallel_json, _, device_ids = load_parallel_plan_inputs(
+        args.parallel_plan, args.devices
+    )
     max_vram_bytes, max_vram_per_gpu = parse_max_vram(args.max_vram)
     host_kv_cache_bytes = parse_byte_size(args.host_kv_cache_size, allow_auto=True)
     max_seq_len = parse_max_seq_len(args.max_seq_len)
@@ -456,11 +503,14 @@ def _run_serve(argv: list[str]) -> int:
         enable_vision=not args.no_vision,
         enable_prefix_cache=not args.no_prefix_cache,
         enable_warmup=not args.no_warmup,
+        parallel_plan_json=parallel_json,
+        parallel_overrides=list(args.parallel or []),
         model_options=model_options,
         plugin_so_path=args.plugin_so,
     )
     engine.start_sync()
     m = engine.get_metrics()
+    pp_summary = m.get("parallel_plan_summary") or ""
     print(
         f"[EdgeNG] Engine ready! GPU0={m['weight_bytes_gpu0']/_GIB:.2f} GiB "
         f"GPU1={m['weight_bytes_gpu1']/_GIB:.2f} GiB | "
@@ -469,7 +519,8 @@ def _run_serve(argv: list[str]) -> int:
         f"({m['kv_pool_gpu_pages']:,} shared pages / {m['kv_pool_gpu_tokens']:,} tok) | "
         f"Host_KV={m['kv_pool_host_bytes']/_GIB:.2f} GiB ({m['kv_pool_host_entries']} snaps, "
         f"{m['kv_pool_host_pages']} pages) | "
-        f"MTP={m['mtp_enabled']} Vision={m['vision_enabled']}",
+        f"MTP={m['mtp_enabled']} Vision={m['vision_enabled']}"
+        + (f" | Plan: {pp_summary}" if pp_summary else ""),
         flush=True,
     )
 
@@ -508,7 +559,9 @@ def _run_inspect(argv: list[str]) -> int:
         codec_cls = get_codec_class(model_type)
     model_options = _collect_model_options(args, codec_cls)
 
-    device_ids = [int(x.strip()) for x in args.devices.split(",") if x.strip()]
+    _, parallel_plan_dict, device_ids = load_parallel_plan_inputs(
+        args.parallel_plan, args.devices
+    )
     max_vram_bytes, max_vram_per_gpu = parse_max_vram(args.max_vram)
     host_kv_cache_bytes = parse_byte_size(args.host_kv_cache_size, allow_auto=True)
     max_seq_len = parse_max_seq_len(args.max_seq_len)
@@ -540,6 +593,8 @@ def _run_inspect(argv: list[str]) -> int:
             enable_prefix_cache=not args.no_prefix_cache,
             use_cuda_graph=not args.no_cuda_graph,
             model_options=model_options,
+            parallel_plan=parallel_plan_dict or None,
+            parallel_overrides=list(args.parallel or []),
         )
 
     report = {
@@ -580,16 +635,28 @@ def _run_inspect(argv: list[str]) -> int:
         return 2
 
     mode_str = "auto" if plan["max_seq_len_auto"] else "explicit"
+    if plan.get("parallel_plan_summary"):
+        print(f"  Parallel Plan : {plan['parallel_plan_summary']}")
     print("")
     print("  Estimated Memory Allocation:")
     print(
         f"    VRAM Target/GPU     : {plan['gpu_target_bytes_min']/_GIB:.2f} / "
         f"{plan['gpu_total_bytes_min']/_GIB:.2f} GiB"
     )
-    print(
-        f"    Fixed (W+ViT+Scr)   : ~{plan['gpu_fixed_est_max']/_GIB:.2f} GiB "
-        f"(+{plan['runtime_headroom_bytes']/_MIB:.0f} MiB graph/runtime headroom)"
-    )
+    per_gpu_fixed = plan.get("per_gpu_fixed_est_bytes")
+    if per_gpu_fixed and len(set(per_gpu_fixed)) > 1:
+        fixed_str = ", ".join(
+            f"GPU{i}={b/_GIB:.2f} GiB" for i, b in enumerate(per_gpu_fixed)
+        )
+        print(
+            f"    Fixed (W+ViT+Scr)   : {fixed_str} "
+            f"(+{plan['runtime_headroom_bytes']/_MIB:.0f} MiB graph/runtime headroom)"
+        )
+    else:
+        print(
+            f"    Fixed (W+ViT+Scr)   : ~{plan['gpu_fixed_est_max']/_GIB:.2f} GiB "
+            f"(+{plan['runtime_headroom_bytes']/_MIB:.0f} MiB graph/runtime headroom)"
+        )
     print(
         f"    Effective Context   : {plan['effective_max_seq_len']:,} tokens ({mode_str}) "
         f"| max_batch_size={plan['max_batch_size']}"

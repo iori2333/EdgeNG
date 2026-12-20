@@ -31,6 +31,12 @@ MODEL_NAME="${MODEL_NAME:-qwen4-35b-a3b-nvfp4}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 DEVICES="${DEVICES:-0,1}"
+PARALLEL_PLAN="${PARALLEL_PLAN:-${SCRIPT_DIR}/plan.json}"
+case "${PARALLEL_PLAN}" in
+  0|off|none|false|auto)
+    PARALLEL_PLAN=""
+    ;;
+esac
 MAX_VRAM="${MAX_VRAM:-18G}"
 HOST_KV_CACHE_SIZE="${HOST_KV_CACHE_SIZE:-auto}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-auto}"
@@ -81,6 +87,7 @@ CMD=(
   --max-batch-size "${MAX_BATCH_SIZE}"
 )
 
+[[ -n "${PARALLEL_PLAN}" && -f "${PARALLEL_PLAN}" ]] && CMD+=(--parallel-plan "${PARALLEL_PLAN}")
 [[ -n "${DRAFT_MODEL_DIR}" ]] && CMD+=(--draft-model-dir "${DRAFT_MODEL_DIR}")
 [[ -n "${MTP_K}" ]] && CMD+=(--mtp-k "${MTP_K}")
 [[ "${ENABLE_MTP}" == "0" ]] && CMD+=(--no-mtp)

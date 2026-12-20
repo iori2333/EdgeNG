@@ -116,6 +116,8 @@ class BaseModelCodec(ABC):
         enable_prefix_cache: bool,
         use_cuda_graph: bool,
         model_options: dict[str, str],
+        parallel_plan: dict[str, Any] | None = None,
+        parallel_overrides: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Return an analytical GPU/Host KV Pool plan for `edgeng inspect`."""
         return None

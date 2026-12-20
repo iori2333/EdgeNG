@@ -47,10 +47,9 @@ Status launch_mhc_post_inject(__nv_bfloat16 *x_hc_inout,
 //    100% GPU-side, zero host sync, directly feeds launch_nvfp4_moe_ffn!
 // ============================================================================
 struct RouterPermuteWorkspace {
-  float *router_logits =
-      nullptr; // optional [16, 256] FP32 scratch for 64-SM fast path
-  int32_t *top8_ids = nullptr;       // [max_tokens, 8]
-  float *top8_weights = nullptr;     // [max_tokens, 8]
+  float *router_logits = nullptr; // optional [16, 256] FP32 scratch for T <= 16
+  int32_t *top8_ids = nullptr;    // [max_tokens, 8]
+  float *top8_weights = nullptr;  // [max_tokens, 8]
   int32_t *expert_counts = nullptr;  // [num_local_experts]
   int32_t *expert_cursors = nullptr; // [num_local_experts]
 };
@@ -78,13 +77,28 @@ struct LocalTopKPacket {
 };
 
 // Reduces local TP2 vocab logits [T, V_local] (BF16) -> LocalTopKPacket[T]
-// (< 264 bytes/token for ultra-fast PCIe exchange between GPU 0 & GPU 1!).
+// (264 bytes/token). Ties favor smaller local indices before remapping.
 // `perm_to_orig`: optional [V_local] vocab permutation table (nullable ->
 // identity + vocab_offset).
 Status launch_tp2_local_topk(const __nv_bfloat16 *logits_bf16,
                              const int32_t *perm_to_orig, int32_t vocab_offset,
                              int32_t num_tokens, int32_t vocab_local,
                              LocalTopKPacket *out_packets, cudaStream_t stream);
+
+// Optional caller-owned scratch, one entry per token. Large shards
+// (16384..131072 logits) use up to 32 CTAs per token when provided.
+struct LocalTopKWorkspace {
+  uint32_t keys[32][kTp2TopK];
+  float maxima[32];
+  float sums[32];
+};
+
+Status launch_tp2_local_topk(const __nv_bfloat16 *logits_bf16,
+                             const int32_t *perm_to_orig, int32_t vocab_offset,
+                             int32_t num_tokens, int32_t vocab_local,
+                             LocalTopKPacket *out_packets,
+                             LocalTopKWorkspace *workspace,
+                             cudaStream_t stream);
 
 // Merges GPU 0 + GPU 1 LocalTopKPackets into exact global greedy/softmax
 // probabilities and executes Device-Side MTP Speculative Rejection Sampling:

@@ -36,6 +36,7 @@ __device__ __forceinline__ float4 ld_global_cs_f4(const float4 *ptr) {
 //   Each thread owns 1 channel inside its head and keeps the 4-tap conv window
 //   in registers across its token chunk.
 // ============================================================================
+template <bool kVerify = false>
 __global__ void gdn_conv_l2norm_gates_kernel(
     const __nv_bfloat16 *__restrict__ qkv_raw,
     const __nv_bfloat16 *__restrict__ a_raw,
@@ -50,9 +51,16 @@ __global__ void gdn_conv_l2norm_gates_kernel(
     const int32_t *__restrict__ d_commit_steps, bool update_conv_state,
     int32_t H_k, int32_t H_v, float l2_eps, float q_scale) {
   constexpr int32_t kD = 128;
+  if constexpr (kVerify) {
+    H_k = 8;
+    H_v = 16;
+    t_chunk_size = 1;
+    update_conv_state = false;
+    d_commit_steps = nullptr;
+  }
   const int32_t head_global = static_cast<int32_t>(blockIdx.x);
   const int32_t t_begin = static_cast<int32_t>(blockIdx.y) * t_chunk_size;
-  const int32_t t_end = min(T, t_begin + t_chunk_size);
+  const int32_t t_end = kVerify ? t_begin + 1 : min(T, t_begin + t_chunk_size);
   if (t_begin >= t_end)
     return;
 
@@ -69,6 +77,8 @@ __global__ void gdn_conv_l2norm_gates_kernel(
 
   // Load 4-tap depthwise conv weights & optional bias once into registers.
   const __nv_bfloat16 *cw = conv_w + static_cast<size_t>(c) * 4;
+  const uint2 wp = *reinterpret_cast<const uint2 *>(cw);
+  cw = reinterpret_cast<const __nv_bfloat16 *>(&wp);
   const float w0 = __bfloat162float(cw[0]);
   const float w1 = __bfloat162float(cw[1]);
   const float w2 = __bfloat162float(cw[2]);
@@ -136,18 +146,13 @@ __global__ void gdn_conv_l2norm_gates_kernel(
       if (lane == 0)
         smem_sq[warp] = sq;
       __syncthreads();
-      if (warp == 0) {
-        float v = (lane < 4) ? smem_sq[lane] : 0.0f;
-#pragma unroll
-        for (int offset = 2; offset > 0; offset >>= 1) {
-          v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
-        }
-        if (lane == 0) {
-          smem_sq[0] = rsqrtf(v + l2_eps) * (is_q ? q_scale : 1.0f);
-        }
-      }
-      __syncthreads();
-      const float norm_val = act * smem_sq[0];
+      // All threads read the same four warp sums. Complete those reads
+      // before warp zero can reuse its slot on the next iteration.
+      const float total = (smem_sq[0] + smem_sq[1]) + (smem_sq[2] + smem_sq[3]);
+      if (t + 1 < t_end)
+        __syncthreads();
+      const float norm_val =
+          act * rsqrtf(total + l2_eps) * (is_q ? q_scale : 1.0f);
       if (is_q) {
         q_f32[(static_cast<size_t>(t) * H_k + local_h) * kD + d] = norm_val;
       } else {
@@ -198,13 +203,84 @@ gdn_commit_conv_state_kernel(const __nv_bfloat16 *__restrict__ qkv_raw,
 }
 
 // ============================================================================
+__device__ __forceinline__ unsigned bf16x2_as_u32(__nv_bfloat162 v) {
+  return *reinterpret_cast<unsigned *>(&v);
+}
+template <int kSteps, int kRows>
+__global__ void
+gdn_verify_kernel(const float *__restrict__ q, const float *__restrict__ k,
+                  const float *__restrict__ v, const float *__restrict__ alpha,
+                  const float *__restrict__ beta,
+                  const float *__restrict__ state, float *__restrict__ out) {
+  const int tid = threadIdx.x;
+  const int warp = tid / 32;
+  const int group = tid % 32 / 4;
+  const int lane = tid % 4;
+  const int hv = blockIdx.y;
+  const int first = blockIdx.x * kRows;
+  const int t = min(group, kSteps - 1);
+  const int off = (t * 8 + hv / 2) * 128;
+  const float *src =
+      warp == kRows / 8 ? k + off
+                        : state + ((hv * 128 + first + warp * 8 + group) * 128);
+  __shared__ float proj[16][kRows + 8];
+  float a[kSteps], b[kSteps], values[kSteps];
+#pragma unroll
+  for (int i = 0; i < kSteps; ++i) {
+    a[i] = alpha[i * 16 + hv];
+    b[i] = beta[i * 16 + hv];
+    values[i] = v[(i * 16 + hv) * 128 + first + tid % kRows];
+  }
+  float acc[4] = {};
+#pragma unroll
+  for (int j = 0; j < 128; j += 16) {
+    const int c = j + lane * 4;
+    const float4 x = *reinterpret_cast<const float4 *>(k + off + c);
+    const float4 y = *reinterpret_cast<const float4 *>(q + off + c);
+    const float4 z = *reinterpret_cast<const float4 *>(src + c);
+    const uint32_t ka[4] = {bf16x2_as_u32(__floats2bfloat162_rn(x.x, x.y)),
+                            bf16x2_as_u32(__floats2bfloat162_rn(y.x, y.y)),
+                            bf16x2_as_u32(__floats2bfloat162_rn(x.z, x.w)),
+                            bf16x2_as_u32(__floats2bfloat162_rn(y.z, y.w))};
+    const uint32_t sb[2] = {bf16x2_as_u32(__floats2bfloat162_rn(z.x, z.y)),
+                            bf16x2_as_u32(__floats2bfloat162_rn(z.z, z.w))};
+    mma_m16n8k16_f32_bf16(acc, ka, sb, acc);
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    proj[group + i / 2 * 8][warp * 8 + lane * 2 + i % 2] = acc[i];
+  __syncthreads();
+  // Track decayed update coefficients without dividing by a gate.
+  if (tid < kRows) {
+    float d[kSteps];
+    float decay = 1.0f;
+#pragma unroll
+    for (int i = 0; i < kSteps; ++i) {
+      decay *= a[i];
+      float pred = proj[i][tid] * decay;
+      float y = proj[i + 8][tid] * decay;
+#pragma unroll
+      for (int j = 0; j < i; ++j)
+        d[j] *= a[i];
+#pragma unroll
+      for (int j = 0; j < i; ++j) {
+        pred += proj[i][kRows + j] * d[j];
+        y += proj[i + 8][kRows + j] * d[j];
+      }
+      d[i] = b[i] * (values[i] - pred);
+      out[(i * 16 + hv) * 128 + first + tid] =
+          y + proj[i + 8][kRows + i] * d[i];
+    }
+  }
+}
+
 // Stage 2A: Low-Latency Register-Resident GDN Recurrence (Decode/Verify/Commit)
 //   - 8 lanes per v-row (3 shuffles/dot), 64 threads/block = 8 v-rows ->
 //     256 blocks for TP2 H_v=16. SMEM-cached Q/K/V for T <= 8.
 //   - WriteState=false enables Read-Only MTP Verify (cuts state BW in HALF!).
 // ============================================================================
-template <bool WriteState, bool WriteOutput>
-__global__ void __launch_bounds__(64, 12) gdn_recurrence_kernel(
+template <bool WriteState, bool WriteOutput, int kSteps = 0>
+__global__ void __launch_bounds__(64, kSteps ? 4 : 12) gdn_recurrence_kernel(
     const float *__restrict__ q_f32, const float *__restrict__ k_f32,
     const float *__restrict__ v_f32, const float *__restrict__ alpha_f32,
     const float *__restrict__ beta_f32, float *__restrict__ state_s,
@@ -214,8 +290,10 @@ __global__ void __launch_bounds__(64, 12) gdn_recurrence_kernel(
   constexpr int32_t kVRowsPerBlock = 8;
   constexpr int32_t kChunkT = 8;
 
-  const int32_t steps =
-      (d_num_steps != nullptr) ? min(max_steps, *d_num_steps) : max_steps;
+  const int32_t steps = kSteps ? kSteps
+                        : (d_num_steps != nullptr)
+                            ? min(max_steps, *d_num_steps)
+                            : max_steps;
   if (steps <= 0)
     return;
 
@@ -260,8 +338,9 @@ __global__ void __launch_bounds__(64, 12) gdn_recurrence_kernel(
       const int32_t c4 = idx & 31;
       const int32_t t = t_base + ct;
       const size_t qk_base = (static_cast<size_t>(t) * H_k + h_k) * 32;
-      s_q[ct][c4] =
-          __ldg(reinterpret_cast<const float4 *>(q_f32) + qk_base + c4);
+      if constexpr (WriteOutput)
+        s_q[ct][c4] =
+            __ldg(reinterpret_cast<const float4 *>(q_f32) + qk_base + c4);
       s_k[ct][c4] =
           __ldg(reinterpret_cast<const float4 *>(k_f32) + qk_base + c4);
     }
@@ -927,30 +1006,20 @@ __global__ void gdn_rmsnorm_gated_quant_kernel(
   }
 
   if constexpr (WriteInt8) {
-    __shared__ float smem_max[16];
+    // Absolute values are non-negative, so unsigned REDUX preserves order.
+    __shared__ unsigned smem_max[32];
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int num_warps = blockDim.x >> 5;
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      local_max =
-          fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
-    }
+    const int num_warps = (blockDim.x + 31) >> 5;
+    const unsigned mask = __activemask();
+    const unsigned bits = __reduce_max_sync(mask, __float_as_uint(local_max));
     if (lane == 0)
-      smem_max[warp] = local_max;
+      smem_max[warp] = bits;
     __syncthreads();
-    if (warp == 0) {
-      float v = (lane < num_warps) ? smem_max[lane] : 0.0f;
-#pragma unroll
-      for (int offset = 8; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
-      }
-      if (lane == 0)
-        smem_max[0] = v;
-    }
-    __syncthreads();
-
-    const float max_val = smem_max[0];
+    unsigned v = lane < num_warps ? smem_max[lane] : 0;
+    if (lane + 16 < num_warps)
+      v = max(v, smem_max[lane + 16]);
+    const float max_val = __uint_as_float(__reduce_max_sync(mask, v));
     const float scale = (max_val > 1e-8f) ? (max_val / 127.0f) : 1.0f;
     const float inv_scale = (max_val > 1e-8f) ? (127.0f / max_val) : 0.0f;
     if (tid == 0) {
@@ -984,23 +1053,30 @@ Status launch_gdn_conv_l2norm_gates(
                          "GDN sm_86 kernel requires head_dim=128, conv_k=4");
   }
   const int32_t total_heads = 2 * cfg.num_k_heads + cfg.num_v_heads;
-  // Keep single-chunk for small T (zero conv_state race on update), and
-  // parallelize across T chunks on long Prefill (T >= 64).
-  int32_t t_chunk = num_tokens;
-  if (num_tokens >= 64) {
-    t_chunk = 16;
-  }
+  // Read-only verification has no history write hazards. Parallelize
+  // independent positions instead of serializing their block reductions.
+  const int32_t t_chunk =
+      num_tokens >= 64 ? 4 : (update_conv_state ? num_tokens : 1);
   const int32_t num_t_chunks = (num_tokens + t_chunk - 1) / t_chunk;
   // Avoid cross-CTA race on conv_state when num_t_chunks > 1: update in-place
   // only for single-chunk Decode/Verify; use explicit commit for multi-chunk.
   const bool inplace_update = update_conv_state && (num_t_chunks == 1);
   dim3 grid(static_cast<unsigned int>(total_heads),
             static_cast<unsigned int>(num_t_chunks));
-  gdn_conv_l2norm_gates_kernel<<<grid, 128, 0, stream>>>(
-      qkv_raw, a_raw, b_raw, conv_state, conv_w, conv_bias, A_log, dt_bias,
-      ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, num_tokens,
-      t_chunk, d_commit_steps, inplace_update, cfg.num_k_heads, cfg.num_v_heads,
-      cfg.l2_norm_eps, cfg.q_scale);
+  if (!update_conv_state && t_chunk == 1 && cfg.num_k_heads == 8 &&
+      cfg.num_v_heads == 16) {
+    gdn_conv_l2norm_gates_kernel<true><<<grid, 128, 0, stream>>>(
+        qkv_raw, a_raw, b_raw, conv_state, conv_w, conv_bias, A_log, dt_bias,
+        ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, num_tokens,
+        t_chunk, d_commit_steps, inplace_update, cfg.num_k_heads,
+        cfg.num_v_heads, cfg.l2_norm_eps, cfg.q_scale);
+  } else {
+    gdn_conv_l2norm_gates_kernel<<<grid, 128, 0, stream>>>(
+        qkv_raw, a_raw, b_raw, conv_state, conv_w, conv_bias, A_log, dt_bias,
+        ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, num_tokens,
+        t_chunk, d_commit_steps, inplace_update, cfg.num_k_heads,
+        cfg.num_v_heads, cfg.l2_norm_eps, cfg.q_scale);
+  }
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   if (update_conv_state && !inplace_update) {
@@ -1071,6 +1147,19 @@ Status launch_gdn_recurrence(const GdnWorkspace &ws, float *state_s,
     gdn_recurrence_kernel<true, true><<<grid_blocks, 64, 0, stream>>>(
         ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, state_s,
         ws.o_f32, num_tokens, d_num_steps, cfg.num_k_heads, cfg.num_v_heads);
+  } else if (!write_state && write_output && !d_num_steps &&
+             cfg.num_v_heads == 16 && cfg.num_k_heads == 8 &&
+             (num_tokens == 6 || num_tokens == 8)) {
+    constexpr int kRows = 32;
+    dim3 grid(128 / kRows, 16);
+    if (num_tokens == 6)
+      gdn_verify_kernel<6, kRows><<<grid, (kRows / 8 + 1) * 32, 0, stream>>>(
+          ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, state_s,
+          ws.o_f32);
+    else
+      gdn_verify_kernel<8, kRows><<<grid, (kRows / 8 + 1) * 32, 0, stream>>>(
+          ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, state_s,
+          ws.o_f32);
   } else if (!write_state && write_output) {
     gdn_recurrence_kernel<false, true><<<grid_blocks, 64, 0, stream>>>(
         ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, state_s,

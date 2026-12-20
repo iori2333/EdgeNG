@@ -2,13 +2,16 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/kernels/sm86/nvfp4_math.cuh"
 
 namespace edgeng::kernels::sm86 {
 
@@ -203,71 +206,160 @@ mhc_post_inject_kernel(__nv_bfloat16 *__restrict__ x_hc,
 // ============================================================================
 // 2. Fused FP32 MoE Top-8 Router + EP2 Local Filter + Permute Builder
 // ============================================================================
-// High-bandwidth 64-SM FP32 Router GEMV for small batches (T <= 16):
-// Grid = num_experts / 4 (64 blocks on 68 SMs!), Block = 128 (4 warps = 4
-// experts/block). Loads router_w ONCE across all T tokens (~2.5 us total!).
-template <int kMaxT>
-__global__ void __launch_bounds__(128, 8)
-    moe_router_small_t_gemv_kernel(const __nv_bfloat16 *__restrict__ x_bf16,
-                                   const __nv_bfloat16 *__restrict__ router_w,
-                                   float *__restrict__ router_logits,
-                                   int32_t num_tokens, int32_t H,
-                                   int32_t num_experts) {
-  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
-  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
-  const int32_t e = static_cast<int32_t>(blockIdx.x) * 4 + warp;
+// One warp per (token, expert). Independent partial sums hide the FFMA
+// latency while the four warps in a CTA share one activation row.
+__global__ void moe_router_small_t_gemv_kernel(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ w,
+    float *__restrict__ logits, int32_t H, int32_t num_experts) {
+  const int lane = threadIdx.x & 31;
+  const int e = blockIdx.x * 4 + (threadIdx.x >> 5);
   if (e >= num_experts)
     return;
-
-  const int32_t vec_h = H >> 3;
-  const auto *w_row =
-      reinterpret_cast<const uint4 *>(router_w + static_cast<size_t>(e) * H);
-  const auto *x_base = reinterpret_cast<const uint4 *>(x_bf16);
-
-  float acc[kMaxT];
-#pragma unroll
-  for (int t = 0; t < kMaxT; ++t)
-    acc[t] = 0.0f;
-
-  for (int32_t i = lane; i < vec_h; i += 32) {
-    uint4 wv;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w)
-                 : "l"(w_row + i));
+  const int tok = blockIdx.y;
+  const auto *x_row = reinterpret_cast<const uint4 *>(x + tok * H);
+  const auto *w_row = reinterpret_cast<const uint4 *>(w + e * H);
+  float dot[4] = {};
+#pragma unroll 4
+  for (int i = lane; i < H / 8; i += 32) {
+    const uint4 xv = x_row[i];
+    const uint4 wv = w_row[i];
+    const auto *xb = reinterpret_cast<const __nv_bfloat162 *>(&xv);
     const auto *wb = reinterpret_cast<const __nv_bfloat162 *>(&wv);
-    float wf[8];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      const float2 f2 = __bfloat1622float2(wb[k]);
-      wf[k * 2 + 0] = f2.x;
-      wf[k * 2 + 1] = f2.y;
+      const float2 xf = __bfloat1622float2(xb[k]);
+      const float2 wf = __bfloat1622float2(wb[k]);
+      dot[k] = fmaf(xf.y, wf.y, fmaf(xf.x, wf.x, dot[k]));
     }
-    for (int32_t t = 0; t < num_tokens; ++t) {
-      const uint4 xv = __ldg(x_base + static_cast<size_t>(t) * vec_h + i);
-      const auto *xb = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+  }
+  float sum = (dot[0] + dot[1]) + (dot[2] + dot[3]);
 #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        const float2 xf = __bfloat1622float2(xb[k]);
-        acc[t] = fmaf(wf[k * 2 + 0], xf.x, acc[t]);
-        acc[t] = fmaf(wf[k * 2 + 1], xf.y, acc[t]);
-      }
+  for (int d = 16; d > 0; d >>= 1)
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, d);
+  if (lane == 0)
+    logits[tok * num_experts + e] = sum;
+}
+
+// Order finite FP32 logits as unsigned integers for SM86 warp REDUX.
+__device__ __forceinline__ uint32_t ordered_logit_key(float v) {
+  const uint32_t bits = __float_as_uint(v);
+  return (v == 0.0f) ? 0x80000000u
+                     : bits ^ ((bits >> 31) ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+__device__ __forceinline__ float logit_from_key(uint32_t key) {
+  return __uint_as_float(key ^ ((key >> 31) ? 0x80000000u : 0xFFFFFFFFu));
+}
+
+struct RouterChoice {
+  int id;
+  float weight;
+};
+
+// Rank the logits before exponentiation. For a renormalized Top-8 the
+// full softmax denominator cancels, so only eight lanes need an exp.
+__device__ __forceinline__ RouterChoice router_select(const float *row,
+                                                      int num_experts,
+                                                      bool renormalize) {
+  constexpr unsigned kMask = 0xFFFFFFFFu;
+  const int lane = threadIdx.x & 31;
+  uint32_t keys[8];
+  float logits[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int e = lane + i * 32;
+    logits[i] = e < num_experts ? row[e] : -FLT_MAX;
+    keys[i] = e < num_experts ? ordered_logit_key(logits[i]) : 0;
+  }
+
+  float mx = 0.0f;
+  float selected = 0.0f;
+  int id = -1;
+#pragma unroll
+  for (int k = 0; k < kRouterTopK; ++k) {
+    uint32_t best = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      best = max(best, keys[i]);
+    best = __reduce_max_sync(kMask, best);
+    int e = 256;
+#pragma unroll
+    for (int i = 7; i >= 0; --i)
+      e = keys[i] == best ? lane + i * 32 : e;
+    e = __reduce_min_sync(kMask, e);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      if (e == lane + i * 32)
+        keys[i] = 0;
+
+    const float v = logit_from_key(best);
+    if (k == 0)
+      mx = v;
+    if (lane == k && best != 0) {
+      id = e;
+      selected = v;
     }
   }
 
-  for (int32_t t = 0; t < num_tokens; ++t) {
-    float v = acc[t];
+  const float p = id >= 0 ? __expf(selected - mx) : 0.0f;
+  float sum = p;
+  if (!renormalize) {
+    sum = 0.0f;
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
-    }
-    if (lane == 0) {
-      router_logits[static_cast<size_t>(t) * num_experts + e] = v;
-    }
+    for (int i = 0; i < 8; ++i)
+      sum += __expf(logits[i] - mx);
+  }
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1)
+    sum += __shfl_xor_sync(kMask, sum, d);
+  return {id, p / sum};
+}
+
+__device__ __forceinline__ void router_top8(const float *row, int num_experts,
+                                            bool renormalize, int32_t *ids,
+                                            float *weights) {
+  const RouterChoice choice = router_select(row, num_experts, renormalize);
+  const int lane = threadIdx.x & 31;
+  if (lane < 8) {
+    ids[lane] = choice.id;
+    weights[lane] = choice.weight;
   }
 }
 
-// Single-block Fused Softmax + Top-8 + EP2 Filter + Prefix-Sum + Permute!
-// Runs in ~3.5 us for T <= 16 (saves an entire launch vs 2-stage permute!).
+// Inclusive scan of 256 expert counts. Publish the exclusive cursors for
+// scatter and the inclusive offsets for the caller in the same pass.
+__device__ __forceinline__ void router_scan_offsets(int *counts, int num_local,
+                                                    int *offsets, int *total) {
+  __shared__ int warp_totals[8];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int count = tid < 256 ? counts[tid] : 0;
+  int sum = count;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int v = __shfl_up_sync(0xFFFFFFFFu, sum, d);
+    if (lane >= d)
+      sum += v;
+  }
+  if (tid < 256 && lane == 31)
+    warp_totals[warp] = sum;
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < 7; ++w)
+    if (w < warp)
+      sum += warp_totals[w];
+  if (tid == 0)
+    offsets[0] = 0;
+  if (tid < num_local) {
+    counts[tid] = sum - count;
+    offsets[tid + 1] = sum;
+    if (tid + 1 == num_local && total != nullptr)
+      *total = sum;
+  }
+  __syncthreads();
+}
+
 __global__ void moe_softmax_top8_ep2_permute_fused_kernel(
     const float *__restrict__ router_logits, int32_t num_tokens,
     int32_t num_experts, int32_t local_e_begin, int32_t num_local_experts,
@@ -279,140 +371,125 @@ __global__ void moe_softmax_top8_ep2_permute_fused_kernel(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  __shared__ int32_t s_top8_e[16][kRouterTopK];
-  __shared__ float s_top8_w[16][kRouterTopK];
-  __shared__ int32_t s_counts[256];
-  __shared__ int32_t s_offsets[256];
-
-  s_counts[tid] = 0;
+  __shared__ int counts[256];
+  if (tid < 256)
+    counts[tid] = 0;
   __syncthreads();
-
-  // Each warp processes tokens t = warp, warp + 8, ... (32 lanes handle 256
-  // experts = 8 experts/lane completely in registers -> 0 SMEM softmax!).
-  for (int32_t t = warp; t < num_tokens; t += 8) {
-    const float *row = router_logits + static_cast<size_t>(t) * num_experts;
-    float my_l[8];
-    int32_t my_e[8];
-    float mx = -FLT_MAX;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int32_t idx = lane + i * 32;
-      const float v = (idx < num_experts) ? row[idx] : -FLT_MAX;
-      my_l[i] = v;
-      my_e[i] = idx;
-      mx = fmaxf(mx, v);
-    }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
-    }
-    float sum_e = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      my_l[i] = (my_e[i] < num_experts) ? __expf(my_l[i] - mx) : 0.0f;
-      sum_e += my_l[i];
-    }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, offset);
-    }
-    const float inv_se = 1.0f / sum_e;
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-      my_l[i] *= inv_se;
-
-    int32_t sel_e[kRouterTopK];
-    float sel_w[kRouterTopK];
-    float w_sum = 0.0f;
-#pragma unroll
-    for (int k = 0; k < kRouterTopK; ++k) {
-      float bp = -1.0f;
-      int32_t be = -1;
-      int bslot = -1;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        if (my_l[i] > bp) {
-          bp = my_l[i];
-          be = my_e[i];
-          bslot = i;
-        }
-      }
-      float wp = bp;
-      int32_t we = be;
-#pragma unroll
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        const float op = __shfl_xor_sync(0xFFFFFFFFu, wp, offset);
-        const int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, we, offset);
-        if (op > wp || (op == wp && oe < we)) {
-          wp = op;
-          we = oe;
-        }
-      }
-      if (be == we && bslot >= 0)
-        my_l[bslot] = -2.0f;
-      sel_e[k] = we;
-      sel_w[k] = wp;
-      w_sum += wp;
-    }
-
-    if (lane < kRouterTopK) {
-      const float inv_w =
-          (renormalize && w_sum > 1e-12f) ? (1.0f / w_sum) : 1.0f;
-      const int32_t eid = sel_e[lane];
-      s_top8_e[t][lane] = eid;
-      s_top8_w[t][lane] = sel_w[lane] * inv_w;
-      const int32_t loc = eid - local_e_begin;
-      if (loc >= 0 && loc < num_local_experts) {
-        atomicAdd(&s_counts[loc], 1);
-      }
-    }
+  int loc = -1, rank = -1;
+  float weight = 0.0f;
+  if (warp < num_tokens) {
+    const RouterChoice choice = router_select(
+        router_logits + warp * num_experts, num_experts, renormalize);
+    loc = choice.id - local_e_begin;
+    weight = choice.weight;
+    if (lane < 8 && loc >= 0 && loc < num_local_experts)
+      rank = atomicAdd(&counts[loc], 1);
   }
   __syncthreads();
-
-  // Parallel prefix sum over s_counts[0..num_local_experts-1].
-  s_offsets[tid] = (tid < num_local_experts) ? s_counts[tid] : 0;
-  __syncthreads();
-  for (int offset = 1; offset < 256; offset <<= 1) {
-    int32_t val = (tid >= offset) ? s_offsets[tid - offset] : 0;
-    __syncthreads();
-    if (tid >= offset)
-      s_offsets[tid] += val;
-    __syncthreads();
+  router_scan_offsets(counts, num_local_experts, expert_offsets,
+                      d_total_local_assignments);
+  if (rank >= 0) {
+    const int dst = counts[loc] + rank;
+    permuted_tok_ids[dst] = warp;
+    permuted_weights[dst] = weight;
   }
+}
 
-  if (tid == 0) {
-    expert_offsets[0] = 0;
-    if (d_total_local_assignments != nullptr) {
-      *d_total_local_assignments =
-          (num_local_experts > 0) ? s_offsets[num_local_experts - 1] : 0;
-    }
-  }
-  if (tid < num_local_experts) {
-    const int32_t excl = (tid == 0) ? 0 : s_offsets[tid - 1];
-    expert_offsets[tid + 1] = s_offsets[tid];
-    s_counts[tid] = excl;
-  }
-  __syncthreads();
-
-  const int32_t total_entries = num_tokens * kRouterTopK;
-  for (int32_t i = tid; i < total_entries; i += blockDim.x) {
-    const int32_t t = i / kRouterTopK;
-    const int32_t k = i % kRouterTopK;
-    const int32_t loc = s_top8_e[t][k] - local_e_begin;
-    if (loc >= 0 && loc < num_local_experts) {
-      const int32_t dst = atomicAdd(&s_counts[loc], 1);
-      permuted_tok_ids[dst] = t;
-      permuted_weights[dst] = s_top8_w[t][k];
+// Permute K identically for both operands. Each lane loads eight contiguous
+// BF16 values and feeds two MMAs without shuffling the fragments.
+template <int kSplits, int kTiles>
+__device__ __forceinline__ void
+router_mma_tile(float (&acc)[kTiles][4], const __nv_bfloat16 *w,
+                const __nv_bfloat16 *x, int token, int num_tokens, int split) {
+  constexpr int kH = 2048;
+  const int col = (threadIdx.x & 3) * 8;
+  // Stagger prefill CTAs across K chunks while keeping both operands
+  // in row-major order. The split-K path already distributes the loads.
+  const int chunk_mask = kSplits == 1 ? ((blockIdx.x * 32) & (kH - 1)) : 0;
+#pragma unroll(kSplits == 1 ? 64 : 8)
+  for (int j = split * 32; j < kH; j += kSplits * 32) {
+    const int k = j ^ chunk_mask;
+    const uint4 a0 = *reinterpret_cast<const uint4 *>(w + col + k);
+    const uint4 a1 = *reinterpret_cast<const uint4 *>(w + 8 * kH + col + k);
+    const uint32_t lo_a[4] = {a0.x, a1.x, a0.y, a1.y};
+    const uint32_t hi_a[4] = {a0.z, a1.z, a0.w, a1.w};
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+      const size_t row = min(token + t * 8, num_tokens - 1);
+      const uint4 b = *reinterpret_cast<const uint4 *>(x + row * kH + col + k);
+      const uint32_t lo_b[2] = {b.x, b.y};
+      const uint32_t hi_b[2] = {b.z, b.w};
+      mma_m16n8k16_f32_bf16(acc[t], lo_a, lo_b, acc[t]);
+      mma_m16n8k16_f32_bf16(acc[t], hi_a, hi_b, acc[t]);
     }
   }
 }
 
-// Single-block-per-token fused FP32 GEMV + Softmax + Top-8 (for Prefill T >
-// 16). Block = 256 threads = 8 warps:
-//   - Load x_bf16 [2048] ONCE into SMEM (4 KB) -> reused across all 256
-//   experts!
-//   - 8 warps loop 32 times (1 expert/warp -> 8 experts/iter -> 256 experts).
-//   - Softmax + 8-round exact Top-8 argmax in SMEM + optional renormalize!
+// A CTA owns 16 experts and splits K across warps for a short verify window.
+__global__ void
+moe_router_small_t_mma_kernel(const __nv_bfloat16 *__restrict__ x,
+                              const __nv_bfloat16 *__restrict__ w,
+                              float *__restrict__ logits, int num_tokens) {
+  constexpr int kSplits = 16;
+  constexpr int kH = 2048;
+  const int warp = threadIdx.x >> 5;
+  const int group = (threadIdx.x & 31) >> 2;
+  const int pair = (threadIdx.x & 3) * 2;
+  const int e = blockIdx.x * 16;
+  const int base = blockIdx.y * 8;
+  float acc[1][4] = {};
+  router_mma_tile<kSplits>(acc, w + (e + group) * kH, x, base + group,
+                           num_tokens, warp);
+  __shared__ float partial[kSplits][128];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    partial[warp][(pair + (i & 1)) * 16 + group + (i / 2) * 8] = acc[0][i];
+  __syncthreads();
+
+  const int tid = threadIdx.x;
+  if (tid < 128 && base + tid / 16 < num_tokens) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s)
+      sum += partial[s][tid];
+    logits[(base + tid / 16) * 256 + e + tid % 16] = sum;
+  }
+}
+
+// Sixteen tokens per CTA. Share each weight fragment across two
+// independent 16x8 products and stage only the logits for warp selection.
+__global__ void moe_router_mma_topk8_kernel(const __nv_bfloat16 *__restrict__ x,
+                                            const __nv_bfloat16 *__restrict__ w,
+                                            int32_t *__restrict__ top8_ids,
+                                            float *__restrict__ top8_weights,
+                                            int32_t num_tokens,
+                                            bool renormalize) {
+  constexpr int kH = 2048;
+  constexpr int kExperts = 256;
+  const int warp = threadIdx.x >> 5;
+  const int group = (threadIdx.x & 31) >> 2;
+  const int pair = (threadIdx.x & 3) * 2;
+  const int base = blockIdx.x * 16;
+  const int e = warp * 16 + group;
+  float acc[2][4] = {};
+  router_mma_tile<1>(acc, w + e * kH, x, base + group, num_tokens, 0);
+  __shared__ float logits[16][kExperts + 8];
+#pragma unroll
+  for (int t = 0; t < 2; ++t) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      logits[t * 8 + pair + j][e] = acc[t][j];
+      logits[t * 8 + pair + j][e + 8] = acc[t][j + 2];
+    }
+  }
+  __syncthreads();
+  const int tok = base + warp;
+  if (tok < num_tokens)
+    router_top8(logits[warp], kExperts, renormalize,
+                top8_ids + tok * kRouterTopK, top8_weights + tok * kRouterTopK);
+}
+
+// Generic router for other hidden sizes and expert counts.
 __global__ void __launch_bounds__(256, 4)
     moe_router_fp32_topk8_kernel(const __nv_bfloat16 *__restrict__ x_bf16,
                                  const __nv_bfloat16 *__restrict__ router_w,
@@ -463,112 +540,11 @@ __global__ void __launch_bounds__(256, 4)
   }
   __syncthreads();
 
-  // Exact Softmax across all `num_experts` (<= 256) in 256 threads.
-  __shared__ float s_red[8];
-  float my_val = (tid < num_experts) ? s_logits[tid] : -FLT_MAX;
-  float mx = my_val;
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
-  }
-  if (lane == 0)
-    s_red[warp] = mx;
-  __syncthreads();
-  if (warp == 0) {
-    float v = (lane < 8) ? s_red[lane] : -FLT_MAX;
-#pragma unroll
-    for (int offset = 4; offset > 0; offset >>= 1) {
-      v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
-    }
-    if (lane == 0)
-      s_red[0] = v;
-  }
-  __syncthreads();
-  const float max_logit = s_red[0];
-
-  float my_prob = (tid < num_experts) ? __expf(my_val - max_logit) : 0.0f;
-  float sum_exp = my_prob;
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    sum_exp += __shfl_xor_sync(0xFFFFFFFFu, sum_exp, offset);
-  }
-  if (lane == 0)
-    s_red[warp] = sum_exp;
-  __syncthreads();
-  if (warp == 0) {
-    float v = (lane < 8) ? s_red[lane] : 0.0f;
-#pragma unroll
-    for (int offset = 4; offset > 0; offset >>= 1) {
-      v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
-    }
-    if (lane == 0)
-      s_red[0] = 1.0f / v;
-  }
-  __syncthreads();
-  if (tid < num_experts) {
-    s_logits[tid] = my_prob * s_red[0];
-  }
-  __syncthreads();
-
-  // Warp 0 selects exact Top-8 (8 passes over 256 entries = 8 entries/lane).
-  if (warp == 0) {
-    float my_p[8];
-    int32_t my_e[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int32_t idx = lane + i * 32;
-      my_p[i] = (idx < num_experts) ? s_logits[idx] : -1.0f;
-      my_e[i] = idx;
-    }
-
-    int32_t sel_e[kRouterTopK];
-    float sel_w[kRouterTopK];
-    float w_sum = 0.0f;
-
-#pragma unroll
-    for (int k = 0; k < kRouterTopK; ++k) {
-      float best_p = -1.0f;
-      int32_t best_e = -1;
-      int best_slot = -1;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        if (my_p[i] > best_p) {
-          best_p = my_p[i];
-          best_e = my_e[i];
-          best_slot = i;
-        }
-      }
-      float wp = best_p;
-      int32_t we = best_e;
-#pragma unroll
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        const float op = __shfl_xor_sync(0xFFFFFFFFu, wp, offset);
-        const int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, we, offset);
-        if (op > wp || (op == wp && oe < we)) {
-          wp = op;
-          we = oe;
-        }
-      }
-      if (best_e == we && best_slot >= 0) {
-        my_p[best_slot] = -2.0f; // mask out selected expert
-      }
-      sel_e[k] = we;
-      sel_w[k] = wp;
-      w_sum += wp;
-    }
-
-    if (lane < kRouterTopK) {
-      const float inv_sum =
-          (renormalize && w_sum > 1e-12f) ? (1.0f / w_sum) : 1.0f;
-      top8_ids[static_cast<size_t>(tok) * kRouterTopK + lane] = sel_e[lane];
-      top8_weights[static_cast<size_t>(tok) * kRouterTopK + lane] =
-          sel_w[lane] * inv_sum;
-    }
-  }
+  if (warp == 0)
+    router_top8(s_logits, num_experts, renormalize,
+                top8_ids + tok * kRouterTopK, top8_weights + tok * kRouterTopK);
 }
 
-// Single-block EP2 filter + histogram + exclusive prefix sum + scatter!
-// Supports up to T = 1024 (8192 top-8 entries) in ~3 us with ZERO host sync!
 __global__ void
 moe_ep2_filter_permute_kernel(const int32_t *__restrict__ top8_ids,
                               const float *__restrict__ top8_weights,
@@ -578,17 +554,61 @@ moe_ep2_filter_permute_kernel(const int32_t *__restrict__ top8_ids,
                               int32_t *__restrict__ permuted_tok_ids,
                               float *__restrict__ permuted_weights,
                               int32_t *__restrict__ d_total_local_assignments) {
-  const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..255
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t total_entries = num_tokens * kRouterTopK;
 
   __shared__ int32_t s_counts[256];
-  __shared__ int32_t s_offsets[256];
+
   if (tid < 256) {
     s_counts[tid] = 0;
   }
   __syncthreads();
 
-  // 1. Count local expert hits.
+  // Keep each histogram insertion's index. The exclusive scan converts it
+  // directly to a scatter address without a second atomic or global read.
+  constexpr int kThreads = 1024;
+  constexpr int kItems = 4;
+  constexpr int kCapacity = kThreads * kItems;
+  if (total_entries <= kCapacity) {
+    __shared__ int tokens[kCapacity];
+    __shared__ float values[kCapacity];
+    int experts[kItems], ranks[kItems];
+    float weights[kItems];
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+      const int i = tid + j * kThreads;
+      experts[j] = i < total_entries ? top8_ids[i] - local_e_begin : -1;
+      weights[j] = i < total_entries ? top8_weights[i] : 0.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+      const int e = experts[j];
+      ranks[j] =
+          e >= 0 && e < num_local_experts ? atomicAdd(&s_counts[e], 1) : -1;
+    }
+    __syncthreads();
+    const int last_count = s_counts[num_local_experts - 1];
+    router_scan_offsets(s_counts, num_local_experts, expert_offsets,
+                        d_total_local_assignments);
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+      if (ranks[j] >= 0) {
+        const int dst = s_counts[experts[j]] + ranks[j];
+        tokens[dst] = (tid + j * kThreads) / kRouterTopK;
+        values[dst] = weights[j];
+      }
+    }
+    __syncthreads();
+    // Drain shared memory in contiguous order.
+    const int size = s_counts[num_local_experts - 1] + last_count;
+    for (int i = tid; i < size; i += kThreads) {
+      permuted_tok_ids[i] = tokens[i];
+      permuted_weights[i] = values[i];
+    }
+    return;
+  }
+
+  // Count local expert hits.
   for (int32_t i = tid; i < total_entries; i += blockDim.x) {
     const int32_t e = top8_ids[i] - local_e_begin;
     if (e >= 0 && e < num_local_experts) {
@@ -597,33 +617,10 @@ moe_ep2_filter_permute_kernel(const int32_t *__restrict__ top8_ids,
   }
   __syncthreads();
 
-  // 2. Inclusive prefix sum over s_counts[0..num_local_experts-1].
-  s_offsets[tid] = (tid < num_local_experts) ? s_counts[tid] : 0;
-  __syncthreads();
-  for (int offset = 1; offset < 256; offset <<= 1) {
-    int32_t val = (tid >= offset) ? s_offsets[tid - offset] : 0;
-    __syncthreads();
-    if (tid >= offset)
-      s_offsets[tid] += val;
-    __syncthreads();
-  }
+  router_scan_offsets(s_counts, num_local_experts, expert_offsets,
+                      d_total_local_assignments);
 
-  // Write expert_offsets[0..num_local_experts] and initialize atomic cursors.
-  if (tid == 0) {
-    expert_offsets[0] = 0;
-    if (d_total_local_assignments != nullptr) {
-      *d_total_local_assignments =
-          (num_local_experts > 0) ? s_offsets[num_local_experts - 1] : 0;
-    }
-  }
-  if (tid < num_local_experts) {
-    const int32_t excl = (tid == 0) ? 0 : s_offsets[tid - 1];
-    expert_offsets[tid + 1] = s_offsets[tid];
-    s_counts[tid] = excl; // reuse s_counts as scatter cursor!
-  }
-  __syncthreads();
-
-  // 3. Scatter local (tok_id, weight) pairs into expert-contiguous order.
+  // Scatter local (tok_id, weight) pairs into expert-contiguous order.
   for (int32_t i = tid; i < total_entries; i += blockDim.x) {
     const int32_t e = top8_ids[i] - local_e_begin;
     if (e >= 0 && e < num_local_experts) {
@@ -637,164 +634,283 @@ moe_ep2_filter_permute_kernel(const int32_t *__restrict__ top8_ids,
 // ============================================================================
 // 3. TP2 Local Top-32 + LogSumExp & Device-Side MTP Rejection Sampling
 // ============================================================================
-// 1 block per token (256 threads): streaming vectorized pass over V_local
-// computes exact max_logit, exact log_sum_exp, and exact Top-32 (logit, id)!
-__global__ void tp2_local_topk_kernel(const __nv_bfloat16 *__restrict__ logits,
-                                      const int32_t *__restrict__ perm_to_orig,
-                                      int32_t vocab_offset, int32_t vocab_local,
-                                      LocalTopKPacket *__restrict__ out_pkts) {
-  const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..255
-  const int32_t lane = tid & 31;
-  const int32_t warp = tid >> 5;
+// A key orders BF16 scores descending and breaks ties by local index.
+// The low word keeps the full index even for the 124160-token shard.
+__device__ __forceinline__ uint64_t topk_key(float v, int idx) {
+  return (static_cast<uint64_t>(ordered_logit_key(v)) << 32) |
+         ~static_cast<uint32_t>(idx);
+}
 
-  const __nv_bfloat16 *row = logits + static_cast<size_t>(tok) * vocab_local;
+__device__ __forceinline__ float topk_value(uint64_t key) {
+  return logit_from_key(key >> 32);
+}
 
-  // Pass 1: exact max_logit & per-thread top-1 candidate? Actually keep a
-  // tiny per-thread top-4 buffer in registers while computing exact max!
-  float lmax = -FLT_MAX;
-  float best_v[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
-  int32_t best_i[4] = {-1, -1, -1, -1};
-
-  auto insert_cand = [&](float v, int32_t idx) {
-    if (v <= best_v[3])
-      return;
-    int pos = 3;
-    while (pos > 0 && v > best_v[pos - 1]) {
-      best_v[pos] = best_v[pos - 1];
-      best_i[pos] = best_i[pos - 1];
-      --pos;
-    }
-    best_v[pos] = v;
-    best_i[pos] = idx;
-  };
-
-  const int32_t vec_n = vocab_local >> 3; // 8 BF16 per uint4
-  const auto *row_v = reinterpret_cast<const uint4 *>(row);
-  for (int32_t i = tid; i < vec_n; i += 256) {
-    const uint4 v = row_v[i];
-    const auto *b = reinterpret_cast<const __nv_bfloat162 *>(&v);
-    const int32_t base = i << 3;
+// Merge two descending 32-element runs. Compare against the reversed
+// second run and finish the upper half of the bitonic merge in registers.
+template <typename Key>
+__device__ __forceinline__ Key topk_merge(Key a, Key b) {
+  const int lane = threadIdx.x & 31;
+  b = __shfl_xor_sync(0xFFFFFFFFu, b, 31);
+  a = a > b ? a : b;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const float2 f2 = __bfloat1622float2(b[k]);
-      lmax = fmaxf(lmax, fmaxf(f2.x, f2.y));
-      insert_cand(f2.x, base + k * 2 + 0);
-      insert_cand(f2.y, base + k * 2 + 1);
+  for (int d = 16; d; d >>= 1) {
+    const Key other = __shfl_xor_sync(0xFFFFFFFFu, a, d);
+    if ((a < other) != ((lane & d) != 0))
+      a = other;
+  }
+  return a;
+}
+
+template <typename Key> __device__ __forceinline__ Key topk_sort(Key v) {
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int size = 2; size <= 32; size <<= 1) {
+#pragma unroll
+    for (int d = size >> 1; d; d >>= 1) {
+      const Key other = __shfl_xor_sync(0xFFFFFFFFu, v, d);
+      const bool ascending = ((lane & size) != 0) != ((lane & d) != 0);
+      if ((v < other) != ascending)
+        v = other;
     }
   }
-  for (int32_t i = (vec_n << 3) + tid; i < vocab_local; i += 256) {
-    const float val = __bfloat162float(row[i]);
-    lmax = fmaxf(lmax, val);
-    insert_cand(val, i);
-  }
+  return v;
+}
 
-  __shared__ float s_red[8];
-  float mx = lmax;
+// Use a vector load only on aligned, full tiles. Bounds and alignment
+// checks also cover odd row strides and small vocabularies.
+template <bool kFullTiles>
+__device__ __forceinline__ void topk_load(const __nv_bfloat16 *row, int idx,
+                                          int n, float (&v)[8]) {
+  if (kFullTiles ||
+      (idx + 8 <= n && (reinterpret_cast<uintptr_t>(row) & 15) == 0)) {
+    const uint4 packed = *reinterpret_cast<const uint4 *>(row + idx);
+    const auto *b = reinterpret_cast<const __nv_bfloat162 *>(&packed);
 #pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
+    for (int j = 0; j < 4; ++j) {
+      const float2 pair = __bfloat1622float2(b[j]);
+      v[j * 2] = pair.x;
+      v[j * 2 + 1] = pair.y;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      v[j] = idx + j < n ? __bfloat162float(row[idx + j]) : -CUDART_INF_F;
   }
+}
+
+__device__ __forceinline__ float topk_max(const float (&v)[8]) {
+  return fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])),
+               fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+}
+
+template <int kWarps = 32, typename Key>
+__device__ __forceinline__ Key topk_block_merge(Key run, Key runs[][32]) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int stride = kWarps / 2; stride; stride >>= 1) {
+    if (warp >= stride && warp < 2 * stride)
+      runs[warp][lane] = run;
+    __syncthreads();
+    if (warp < stride)
+      run = topk_merge(run, runs[warp + stride][lane]);
+  }
+  return run;
+}
+
+// Each thread contributes a distinct maximum. Their 32nd key gives a
+// lower bound on the actual 32nd key, even when all winners share a lane.
+template <bool kFullTiles>
+__global__ void __launch_bounds__(1024)
+    tp2_local_topk_kernel(const __nv_bfloat16 *__restrict__ logits,
+                          const int32_t *__restrict__ perm_to_orig,
+                          int32_t vocab_offset, int32_t vocab_local,
+                          LocalTopKPacket *__restrict__ out_pkts) {
+  constexpr unsigned kMask = 0xFFFFFFFFu;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const auto *row = logits + static_cast<size_t>(blockIdx.x) * vocab_local;
+  __shared__ uint64_t runs[32][32];
+  __shared__ float sums[32];
+  __shared__ uint64_t cutoff;
+  __shared__ float max_logit;
+  uint64_t best = 0;
+#pragma unroll 4
+  for (int i = tid * 8; i < vocab_local; i += 8192) {
+    float v[8];
+    topk_load<kFullTiles>(row, i, vocab_local, v);
+    // The end of the vector is a conservative tie-break for its maximum.
+    const uint64_t key = topk_key(topk_max(v), i + 7);
+    best = best > key ? best : key;
+  }
+  best = topk_block_merge(topk_sort(best), runs);
+  if (tid == 0)
+    max_logit = topk_value(best);
+  if (tid == kTp2TopK - 1)
+    cutoff = best;
+  __syncthreads();
+
+  uint64_t run = 0;
+  float sums4[4] = {};
+  const float threshold = cutoff ? topk_value(cutoff) : -CUDART_INF_F;
+  const int last = cutoff ? static_cast<int>(~cutoff) : INT_MAX;
+#pragma unroll 2
+  for (int base = warp * 256; base < vocab_local; base += 8192) {
+    const int i = base + lane * 8;
+    float v[8];
+    topk_load<kFullTiles>(row, i, vocab_local, v);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      sums4[j % 4] += __expf(v[j] - max_logit);
+    const float mx = topk_max(v);
+    if (!__any_sync(kMask, mx > threshold || (mx == threshold && i <= last)))
+      continue;
+    // Skip all columns without candidates. Use a register select for
+    // each surviving column instead of indexing a local array.
+    unsigned hits = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      if (v[j] > threshold || (v[j] == threshold && i + j <= last))
+        hits |= 1u << j;
+    hits = __reduce_or_sync(kMask, hits);
+    while (hits) {
+      const int j = __ffs(hits) - 1;
+      float value = v[0];
+#pragma unroll
+      for (int k = 1; k < 8; ++k)
+        if (j == k)
+          value = v[k];
+      const uint64_t key =
+          kFullTiles || i + j < vocab_local ? topk_key(value, i + j) : 0;
+      run = topk_merge(run, topk_sort(key));
+      hits &= hits - 1;
+    }
+  }
+  float sum = (sums4[0] + sums4[1]) + (sums4[2] + sums4[3]);
+#pragma unroll
+  for (int d = 16; d; d >>= 1)
+    sum += __shfl_down_sync(kMask, sum, d);
   if (lane == 0)
-    s_red[warp] = mx;
-  __syncthreads();
+    sums[warp] = sum;
+
+  run = topk_block_merge(run, runs);
   if (warp == 0) {
-    float v = (lane < 8) ? s_red[lane] : -FLT_MAX;
+    LocalTopKPacket &out = out_pkts[blockIdx.x];
+    const int idx = static_cast<int>(~run);
+    out.topk_ids[lane] =
+        run == 0 ? -1 : (perm_to_orig ? perm_to_orig[idx] : vocab_offset + idx);
+    out.topk_logits[lane] = run == 0 ? -FLT_MAX : topk_value(run);
+    sum = sums[lane];
 #pragma unroll
-    for (int offset = 4; offset > 0; offset >>= 1) {
-      v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
-    }
-    if (lane == 0)
-      s_red[0] = v;
-  }
-  __syncthreads();
-  const float max_logit = s_red[0];
-
-  // Pass 2: exact sum(exp(x - max_logit)) for exact global LogSumExp!
-  float lsum = 0.0f;
-  for (int32_t i = tid; i < vec_n; i += 256) {
-    const uint4 v = row_v[i];
-    const auto *b = reinterpret_cast<const __nv_bfloat162 *>(&v);
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const float2 f2 = __bfloat1622float2(b[k]);
-      lsum += __expf(f2.x - max_logit) + __expf(f2.y - max_logit);
-    }
-  }
-  for (int32_t i = (vec_n << 3) + tid; i < vocab_local; i += 256) {
-    lsum += __expf(__bfloat162float(row[i]) - max_logit);
-  }
-
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, offset);
-  }
-  if (lane == 0)
-    s_red[warp] = lsum;
-  __syncthreads();
-  if (warp == 0) {
-    float v = (lane < 8) ? s_red[lane] : 0.0f;
-#pragma unroll
-    for (int offset = 4; offset > 0; offset >>= 1) {
-      v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
-    }
-    if (lane == 0)
-      s_red[0] = max_logit + logf(fmaxf(v, 1e-30f));
-  }
-
-  // Merge 256 * 4 = 1024 thread candidates -> exact Top-32 in SMEM!
-  __shared__ float s_cand_v[1024];
-  __shared__ int32_t s_cand_i[1024];
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    s_cand_v[tid * 4 + k] = best_v[k];
-    s_cand_i[tid * 4 + k] = best_i[k];
-  }
-  __syncthreads();
-
-  if (warp == 0) {
-    // 32 lanes each scan 32 candidates per round for 32 rounds -> exact Top-32!
-    for (int32_t r = 0; r < kTp2TopK; ++r) {
-      float bv = -FLT_MAX;
-      int32_t bi = -1;
-      int32_t bpos = -1;
-      for (int32_t idx = lane; idx < 1024; idx += 32) {
-        const float cv = s_cand_v[idx];
-        if (cv > bv) {
-          bv = cv;
-          bi = s_cand_i[idx];
-          bpos = idx;
-        }
-      }
-      float wv = bv;
-      int32_t wi = bi;
-      int32_t wpos = bpos;
-#pragma unroll
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, offset);
-        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, offset);
-        const int32_t op = __shfl_xor_sync(0xFFFFFFFFu, wpos, offset);
-        if (ov > wv || (ov == wv && oi < wi)) {
-          wv = ov;
-          wi = oi;
-          wpos = op;
-        }
-      }
-      if (lane == 0) {
-        if (wpos >= 0)
-          s_cand_v[wpos] = -FLT_MAX;
-        int32_t global_id = -1;
-        if (wi >= 0) {
-          global_id = (perm_to_orig != nullptr) ? perm_to_orig[wi]
-                                                : (vocab_offset + wi);
-        }
-        out_pkts[tok].topk_logits[r] = wv;
-        out_pkts[tok].topk_ids[r] = global_id;
-      }
-    }
+    for (int d = 16; d; d >>= 1)
+      sum += __shfl_down_sync(kMask, sum, d);
     if (lane == 0) {
-      out_pkts[tok].log_sum_exp = s_red[0];
-      out_pkts[tok].max_logit = max_logit;
+      out.max_logit = max_logit;
+      out.log_sum_exp = isfinite(max_logit) ? max_logit + logf(sum) : max_logit;
+    }
+  }
+}
+
+// The 32 vectors with the largest maxima cover all winners. For equal
+// maxima, all indices of an earlier vector precede any later vector.
+// Within one tile a BF16 sort key and a local index fit in 32 bits.
+__device__ __forceinline__ uint32_t topk_tile_key(float v, int idx) {
+  return (ordered_logit_key(v) & 0xffff0000u) | (0xffffu - idx);
+}
+
+__device__ __forceinline__ float topk_tile_value(uint32_t key) {
+  const uint32_t bits =
+      (key & 0xffff0000u) ^ ((key >> 31) ? 0x80000000u : 0xffff0000u);
+  return __uint_as_float(bits);
+}
+
+constexpr int kTopKTile = 4096;
+
+__global__ void
+tp2_topk_tiles_kernel(const __nv_bfloat16 *__restrict__ logits, int vocab,
+                      LocalTopKWorkspace *__restrict__ workspace) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int base = blockIdx.x * kTopKTile;
+  const auto *row = logits + static_cast<size_t>(blockIdx.y) * vocab + base;
+  const int n = min(vocab - base, kTopKTile);
+  __shared__ uint32_t runs[16][32];
+  __shared__ float sums[16];
+  __shared__ uint32_t vectors[32];
+  __shared__ float mx;
+  float v[8];
+  topk_load<false>(row, tid * 8, n, v);
+  const uint32_t key = tid * 8 < n ? topk_tile_key(topk_max(v), tid * 8) : 0;
+  uint32_t best = topk_block_merge<16>(topk_sort(key), runs);
+  if (warp == 0)
+    vectors[lane] = best;
+  if (tid == 0)
+    mx = topk_tile_value(best);
+  __syncthreads();
+
+  float sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    sum += __expf(v[j] - mx);
+#pragma unroll
+  for (int d = 16; d; d >>= 1)
+    sum += __shfl_down_sync(0xffffffffu, sum, d);
+  if (lane == 0)
+    sums[warp] = sum;
+
+  uint32_t run = 0;
+  if (warp < 8) {
+    const int i = (~vectors[lane] & 0xffff) + warp;
+    run = topk_sort(i < n ? topk_tile_key(__bfloat162float(row[i]), i) : 0);
+  }
+  run = topk_block_merge<8>(run, runs);
+  if (warp == 0) {
+    auto &out = workspace[blockIdx.y];
+    out.keys[blockIdx.x][lane] = run;
+    sum = lane < 16 ? sums[lane] : 0.0f;
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+      sum += __shfl_down_sync(0xffffffffu, sum, d);
+    if (!lane) {
+      out.maxima[blockIdx.x] = mx;
+      out.sums[blockIdx.x] = isfinite(mx) ? sum : 0.0f;
+    }
+  }
+}
+
+// Tile order and rank preserve the global tie-break without widening
+// the key. Recover the original index only for the final 32 winners.
+__global__ void
+tp2_topk_merge_kernel(const LocalTopKWorkspace *__restrict__ workspace,
+                      const int32_t *__restrict__ perm_to_orig, int offset,
+                      int tiles, LocalTopKPacket *__restrict__ packets) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const auto &parts = workspace[blockIdx.x];
+  __shared__ uint32_t runs[32][32];
+  const uint32_t key = warp < tiles ? parts.keys[warp][lane] : 0;
+  uint32_t run = key ? (key & 0xffff0000u) | (0xffffu - tid) : 0;
+  run = topk_block_merge(run, runs);
+  if (warp == 0) {
+    const int rank = ~run & 0xffff;
+    const int tile = rank / 32;
+    const int i = tile * kTopKTile + (~parts.keys[tile][rank % 32] & 0xffff);
+    auto &out = packets[blockIdx.x];
+    out.topk_ids[lane] = perm_to_orig ? perm_to_orig[i] : offset + i;
+    out.topk_logits[lane] = topk_tile_value(run);
+    const float mx = __shfl_sync(0xffffffffu, topk_tile_value(run), 0);
+    float sum = lane < tiles
+                    ? parts.sums[lane] * __expf(parts.maxima[lane] - mx)
+                    : 0.0f;
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+      sum += __shfl_down_sync(0xffffffffu, sum, d);
+    if (!lane) {
+      out.max_logit = mx;
+      out.log_sum_exp = isfinite(mx) ? mx + logf(sum) : mx;
     }
   }
 }
@@ -1011,29 +1127,30 @@ Status launch_moe_router_ep2_permute(
     RouterPermuteWorkspace &ws, cudaStream_t stream) {
   if (num_tokens <= 0)
     return Status::ok();
-  if (num_total_experts > 256 || (num_total_experts % ep_size) != 0 ||
+  if (ep_size <= 0 || ep_rank < 0 || ep_rank >= ep_size ||
+      num_total_experts <= 0 || num_total_experts > 256 ||
+      (num_total_experts % ep_size) != 0 || hidden_size <= 0 ||
       (hidden_size % 8) != 0) {
     return Status::error(-1, "Invalid MoE router dimensions");
   }
   const int32_t num_local = num_total_experts / ep_size;
   const int32_t local_begin = ep_rank * num_local;
 
-  // Fast 64-SM parallel Router path for Decode & MTP Verify (T <= 16):
-  // saturates 64 SMs reading router_w ONCE across all T tokens (~6 us total!).
+  const bool use_mma = hidden_size == 2048 && num_total_experts == 256;
   if (num_tokens <= 16 && ws.router_logits != nullptr) {
-    const int32_t gemv_blocks = (num_total_experts + 3) / 4;
-    if (num_tokens <= 8) {
-      moe_router_small_t_gemv_kernel<8><<<gemv_blocks, 128, 0, stream>>>(
-          x_bf16, router_w, ws.router_logits, num_tokens, hidden_size,
-          num_total_experts);
+    if (num_tokens >= 4 && use_mma) {
+      dim3 grid(16, (num_tokens + 7) / 8);
+      moe_router_small_t_mma_kernel<<<grid, 512, 0, stream>>>(
+          x_bf16, router_w, ws.router_logits, num_tokens);
     } else {
-      moe_router_small_t_gemv_kernel<16><<<gemv_blocks, 128, 0, stream>>>(
-          x_bf16, router_w, ws.router_logits, num_tokens, hidden_size,
-          num_total_experts);
+      dim3 grid((num_total_experts + 3) / 4, num_tokens);
+      moe_router_small_t_gemv_kernel<<<grid, 128, 0, stream>>>(
+          x_bf16, router_w, ws.router_logits, hidden_size, num_total_experts);
     }
     EDGENG_CUDA_CHECK(cudaGetLastError());
 
-    moe_softmax_top8_ep2_permute_fused_kernel<<<1, 256, 0, stream>>>(
+    moe_softmax_top8_ep2_permute_fused_kernel<<<1, num_tokens <= 8 ? 256 : 512,
+                                                0, stream>>>(
         ws.router_logits, num_tokens, num_total_experts, local_begin, num_local,
         renormalize_topk, expert_offsets_out, permuted_tok_ids_out,
         permuted_weights_out, d_total_local_assignments);
@@ -1041,14 +1158,20 @@ Status launch_moe_router_ep2_permute(
     return Status::ok();
   }
 
-  const size_t smem_bytes =
-      static_cast<size_t>(hidden_size) * sizeof(__nv_bfloat16);
-  moe_router_fp32_topk8_kernel<<<num_tokens, 256, smem_bytes, stream>>>(
-      x_bf16, router_w, ws.top8_ids, ws.top8_weights, hidden_size,
-      num_total_experts, renormalize_topk);
+  if (use_mma) {
+    moe_router_mma_topk8_kernel<<<(num_tokens + 15) / 16, 512, 0, stream>>>(
+        x_bf16, router_w, ws.top8_ids, ws.top8_weights, num_tokens,
+        renormalize_topk);
+  } else {
+    const size_t smem_bytes =
+        static_cast<size_t>(hidden_size) * sizeof(__nv_bfloat16);
+    moe_router_fp32_topk8_kernel<<<num_tokens, 256, smem_bytes, stream>>>(
+        x_bf16, router_w, ws.top8_ids, ws.top8_weights, hidden_size,
+        num_total_experts, renormalize_topk);
+  }
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
-  moe_ep2_filter_permute_kernel<<<1, 256, 0, stream>>>(
+  moe_ep2_filter_permute_kernel<<<1, 1024, 0, stream>>>(
       ws.top8_ids, ws.top8_weights, num_tokens, local_begin, num_local,
       expert_offsets_out, permuted_tok_ids_out, permuted_weights_out,
       d_total_local_assignments);
@@ -1060,11 +1183,39 @@ Status launch_tp2_local_topk(const __nv_bfloat16 *logits_bf16,
                              const int32_t *perm_to_orig, int32_t vocab_offset,
                              int32_t num_tokens, int32_t vocab_local,
                              LocalTopKPacket *out_packets,
+                             LocalTopKWorkspace *workspace,
+                             cudaStream_t stream) {
+  if (workspace && num_tokens > 0 && num_tokens <= 65535 &&
+      vocab_local >= 16384 && vocab_local <= 32 * kTopKTile) {
+    const int tiles = (vocab_local + kTopKTile - 1) / kTopKTile;
+    tp2_topk_tiles_kernel<<<dim3(tiles, num_tokens), 512, 0, stream>>>(
+        logits_bf16, vocab_local, workspace);
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+    tp2_topk_merge_kernel<<<num_tokens, 1024, 0, stream>>>(
+        workspace, perm_to_orig, vocab_offset, tiles, out_packets);
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+    return Status::ok();
+  }
+  return launch_tp2_local_topk(logits_bf16, perm_to_orig, vocab_offset,
+                               num_tokens, vocab_local, out_packets, stream);
+}
+
+Status launch_tp2_local_topk(const __nv_bfloat16 *logits_bf16,
+                             const int32_t *perm_to_orig, int32_t vocab_offset,
+                             int32_t num_tokens, int32_t vocab_local,
+                             LocalTopKPacket *out_packets,
                              cudaStream_t stream) {
   if (num_tokens <= 0 || vocab_local <= 0)
     return Status::ok();
-  tp2_local_topk_kernel<<<num_tokens, 256, 0, stream>>>(
-      logits_bf16, perm_to_orig, vocab_offset, vocab_local, out_packets);
+  // One warp reads 32 vectors of eight BF16 values per iteration.
+  if (vocab_local % 256 == 0 &&
+      (reinterpret_cast<uintptr_t>(logits_bf16) & 15) == 0) {
+    tp2_local_topk_kernel<true><<<num_tokens, 1024, 0, stream>>>(
+        logits_bf16, perm_to_orig, vocab_offset, vocab_local, out_packets);
+  } else {
+    tp2_local_topk_kernel<false><<<num_tokens, 1024, 0, stream>>>(
+        logits_bf16, perm_to_orig, vocab_offset, vocab_local, out_packets);
+  }
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }

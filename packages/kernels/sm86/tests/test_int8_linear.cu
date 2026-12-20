@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +38,10 @@ void test_fused_rmsnorm_quant(int32_t M, int32_t H, bool with_residual,
     v = __float2bfloat16(dist(rng));
   for (auto &v : h_gamma)
     v = __float2bfloat16(dist(rng) * 0.25f);
+
+  // The zero row must emit zero codes and a unit scale.
+  std::fill_n(h_x.begin(), H, __float2bfloat16(0.0f));
+  std::fill_n(h_res.begin(), H, __float2bfloat16(0.0f));
 
   // CPU FP32 reference.
   std::vector<float> ref_norm(static_cast<size_t>(M) * H);
@@ -91,6 +96,19 @@ void test_fused_rmsnorm_quant(int32_t M, int32_t H, bool with_residual,
       cudaMemcpy(h_q.data(), d_q, h_q.size(), cudaMemcpyDeviceToHost));
   EDGENG_CUDA_ABORT(cudaMemcpy(h_s.data(), d_s, h_s.size() * sizeof(float),
                                cudaMemcpyDeviceToHost));
+
+  check(h_s[0] == 1.0f && std::all_of(h_q.begin(), h_q.begin() + H,
+                                      [](int8_t x) { return x == 0; }),
+        "zero RMSNorm row mismatch");
+  for (int m = 1; m < M; ++m) {
+    float peak = 0.0f;
+    for (int k = 0; k < H; ++k)
+      peak = std::max(peak, std::fabs(ref_norm[m * H + k]));
+    // The generic residual path reloads the rounded BF16 sum.
+    const float tol = with_residual && H != 2048 ? 0.005f : 1e-5f;
+    check(std::fabs(h_s[m] * 127.0f - peak) <= tol * peak,
+          "RMSNorm scale mismatch");
+  }
 
   double dot = 0.0, nr = 0.0, ng = 0.0;
   for (int32_t m = 0; m < M; ++m) {
@@ -204,6 +222,9 @@ void test_int8_linear_case(const char *name, int32_t M, int32_t N, int32_t K,
   const size_t sk_elems = static_cast<size_t>(8) * std::max(M, 8) * N;
   EDGENG_CUDA_ABORT(cudaMalloc(&d_splitk, sk_elems * sizeof(float)));
 
+  // Detect unwritten Split-K slices even on a freshly allocated buffer.
+  EDGENG_CUDA_ABORT(cudaMemset(d_splitk, 0x42, sk_elems * sizeof(float)));
+
   Sm86Int8LinearWeights weights{};
   weights.out_features = N;
   weights.in_features = K;
@@ -282,20 +303,156 @@ void test_int8_linear_case(const char *name, int32_t M, int32_t N, int32_t K,
   cudaFree(d_splitk);
 }
 
+// Compare the whole low-rank residual update to double-precision products
+// using the supplied per-channel weights, without activation quantization.
+void test_mhc_int8_pre_mix(int m, bool with_bias) {
+  constexpr int H = 8192, R = 256;
+  constexpr float eps = 1e-6f;
+  const float offset = with_bias ? 1.0f : 0.0f;
+  std::mt19937 rng(318 + m);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::uniform_int_distribution<int> weight(-127, 127);
+  std::vector<__nv_bfloat16> x(m * H), gamma(H), inject(4 * H), bias(H + R);
+  std::vector<int8_t> w(2 * R * H);
+  std::vector<float> scales(H + R);
+  for (auto &v : x)
+    v = __float2bfloat16(normal(rng));
+  if (m > 1)
+    std::fill_n(x.begin(), H, __float2bfloat16(0.0f));
+  for (auto &v : gamma)
+    v = __float2bfloat16(1.0f - offset + 0.2f * normal(rng));
+  for (auto &v : inject)
+    v = __float2bfloat16(normal(rng) * 0.01f);
+  for (auto &v : bias)
+    v = __float2bfloat16(with_bias ? normal(rng) * 0.1f : 0.0f);
+  for (auto &v : w)
+    v = static_cast<int8_t>(weight(rng));
+  for (int i = 0; i < H + R; ++i)
+    scales[i] = (1.0f + float(i % 8) * 0.05f) * (i < R ? 0.00013f : 0.0007f);
+
+  std::vector<void *> buffers;
+  auto allocate = [&]<typename T>(T *&ptr, size_t n, const T *src = nullptr) {
+    EDGENG_CUDA_ABORT(cudaMalloc(&ptr, n * sizeof(T)));
+    buffers.push_back(ptr);
+    if (src)
+      EDGENG_CUDA_ABORT(
+          cudaMemcpy(ptr, src, n * sizeof(T), cudaMemcpyHostToDevice));
+  };
+  __nv_bfloat16 *dx, *dg, *di, *db, *sub;
+  float *ds, *alpha;
+  int8_t *dw;
+  allocate(dx, x.size(), x.data());
+  allocate(dg, H, gamma.data());
+  allocate(di, 4 * H, inject.data());
+  allocate(db, H + R, bias.data());
+  allocate(dw, w.size(), w.data());
+  allocate(ds, H + R, scales.data());
+  allocate(sub, m * H / 4);
+  allocate(alpha, m * 4);
+  Sm86MhcWorkspace ws{};
+  allocate(ws.norm_int8, m * H);
+  allocate(ws.norm_scales, m);
+  allocate(ws.down_bf16, m * R);
+  const Sm86Int8LinearWeights down{R, H, dw, ds, with_bias ? db : nullptr};
+  const Sm86Int8LinearWeights up{H, R, dw + R * H, ds + R,
+                                 with_bias ? db + R : nullptr};
+  check(launch_mhc_int8_pre_mix(dx, dg, di, down, up, sub, alpha, m, eps,
+                                offset, ws, nullptr)
+            .is_ok(),
+        "launch mHC pre-mix");
+  std::vector<__nv_bfloat16> out(x.size()), primary(m * H / 4);
+  std::vector<float> coeff(m * 4);
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(out.data(), dx, out.size() * 2, cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(primary.data(), sub, primary.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(coeff.data(), alpha, coeff.size() * 4,
+                               cudaMemcpyDeviceToHost));
+  for (void *p : buffers)
+    EDGENG_CUDA_ABORT(cudaFree(p));
+
+  double sim = 1.0, max_err = 0.0;
+  std::vector<double> norm(H), low(R);
+  for (int t = 0; t < m; ++t) {
+    double sq = 0;
+    for (int i = 0; i < H; ++i) {
+      const double h = __bfloat162float(x[t * H + i]);
+      sq += h * h;
+    }
+    const double inv = 1.0 / std::sqrt(sq / H + eps);
+    for (int i = 0; i < H; ++i)
+      norm[i] = __bfloat162float(x[t * H + i]) * inv *
+                (__bfloat162float(gamma[i]) + offset);
+    for (int j = 0; j < 4; ++j) {
+      double dot = 0.0;
+      for (int i = 0; i < H; ++i)
+        dot += norm[i] * __bfloat162float(inject[j * H + i]);
+      const double err = std::abs(dot - coeff[t * 4 + j]);
+      check(err < 1e-5, "mHC injection coefficient mismatch");
+      max_err = std::max(max_err, err);
+    }
+    for (int j = 0; j < R; ++j) {
+      double dot = 0.0;
+      for (int i = 0; i < H; ++i)
+        dot += norm[i] * w[j * H + i];
+      low[j] = dot * scales[j] + __bfloat162float(bias[j]);
+    }
+    double ref2 = 0, got2 = 0, cross = 0;
+    for (int i = 0; i < H; ++i) {
+      double dot = 0.0;
+      for (int j = 0; j < R; ++j)
+        dot += low[j] * w[R * H + i * R + j];
+      const double ref = dot * scales[R + i] + __bfloat162float(bias[R + i]) +
+                         __bfloat162float(x[t * H + i]);
+      const double got = __bfloat162float(out[t * H + i]);
+      if (i < H / 4)
+        check(got == __bfloat162float(primary[t * (H / 4) + i]),
+              "mHC primary stream mismatch");
+      cross += ref * got;
+      ref2 += ref * ref;
+      got2 += got * got;
+    }
+    if (ref2 == 0.0)
+      check(got2 == 0.0, "nonzero mHC output for zero input");
+    else {
+      const double cosine = cross / std::sqrt(ref2 * got2);
+      check(cosine > 0.9995, "mHC residual mismatch");
+      sim = std::min(sim, cosine);
+    }
+  }
+  std::printf(
+      "[PASS] mHC INT8 M=%d bias=%d | min_cos=%.7f max_alpha_error=%.2e\n", m,
+      with_bias, sim, max_err);
+}
+
 } // namespace
 
 int main() {
+  test_mhc_int8_pre_mix(1, false);
+  test_mhc_int8_pre_mix(6, false);
+  test_mhc_int8_pre_mix(8, true);
+
   // 1. Fused RMSNorm + INT8 Quant (H=2048 register-resident & H=8192 mHC).
   test_fused_rmsnorm_quant(8, 2048, false, 1.0f);
   test_fused_rmsnorm_quant(8, 2048, true, 1.0f);
   test_fused_rmsnorm_quant(4, 8192, false, 0.0f);
+  test_fused_rmsnorm_quant(4, 8192, true, 1.0f);
 
-  // 2. Small-M dp4a GEMV (M=1, M=6, M=8), short-K mHC Up, & Split-K mHC down.
+  // 2. Small-M DP4A, mHC projections and generic Split-K.
   test_int8_linear_case("GEMV M=1 N=2048 K=2048", 1, 2048, 2048, false, false);
   test_int8_linear_case("GEMV M=6 N=6176 K=2048+res", 6, 6176, 2048, true,
                         true);
+  test_int8_linear_case("mHC Up M=6 N=8192 K=256", 6, 8192, 256, true, true);
   test_int8_linear_case("ShortK M=6 N=1024 K=256", 6, 1024, 256, true, true);
-  test_int8_linear_case("SplitK M=8 N=256 K=8192", 8, 256, 8192, false, true);
+  test_int8_linear_case("mHC Up M=1 N=8192 K=256", 1, 8192, 256, false, false);
+  test_int8_linear_case("mHC Up M=5 N=8192 K=256", 5, 8192, 256, true, false);
+  test_int8_linear_case("mHC Up M=8 N=8192 K=256", 8, 8192, 256, false, true);
+  test_int8_linear_case("mHC Down M=1 N=256 K=8192", 1, 256, 8192, false,
+                        false);
+  test_int8_linear_case("mHC Down M=6 N=256 K=8192", 6, 256, 8192, true, true);
+  test_int8_linear_case("mHC Down M=8 N=256 K=8192", 8, 256, 8192, false, true);
+  test_int8_linear_case("SplitK M=6 N=256 K=4160", 6, 256, 4160, true, false);
+  test_int8_linear_case("GEMV M=3 N=2048 K=1088", 3, 2048, 1088, true, false);
 
   // 3. Large-M mma.m16n8k32 INT8 TC GEMM (BM=64 and BM=128 paths + non-multiple
   // M).

@@ -10,7 +10,7 @@
 namespace edgeng::kernels::sm86 {
 
 // Plain row-major Per-Channel Symmetric INT8 linear weight view.
-// Shared across BOTH small-M dp4a Split-K GEMV (M <= 8) and large-M
+// Shared across small-M DP4A / MMA kernels (M <= 8) and large-M
 // mma.m16n8k32 INT8 Tensor Core GEMM (M > 8) with zero duplicate storage.
 struct Sm86Int8LinearWeights {
   int32_t out_features = 0; // N (must be multiple of 16)
@@ -22,8 +22,8 @@ struct Sm86Int8LinearWeights {
 };
 
 // Scratch workspace for Split-K small-M GEMV (static address, Graph-safe).
-// Required size: max_small_m * max_out_features * sizeof(float) (e.g. 8 * 8192
-// * 4 = 256 KB; only touched when Split-K > 1, e.g., skinny N <= 512).
+// Each split uses M * N floats. The dispatcher caps the number of splits
+// by available capacity. The two mHC projections do not use this scratch.
 struct Int8LinearWorkspace {
   float *splitk_acc = nullptr;
   size_t splitk_acc_elems = 0;
@@ -56,7 +56,7 @@ Status fused_rmsnorm_quant_int8(const __nv_bfloat16 *x_bf16,
 //   out_bf16 [M, N] = (x_int8 * x_scales) @ (W_int8 * w_scales)^T
 //                     [+ bias] [+ residual_add]
 // Automatically dispatches:
-//   - M <= 8:  High-bandwidth dp4a Split-K GEMV (hits ~85%+ GDDR6X Roofline)
+//   - M <= 8:  DP4A GEMV or register-only INT8 MMA for mHC Up
 //   - M >  8:  Multi-stage cp.async + ldmatrix + mma.m16n8k32 INT8 TC GEMM
 // 100% CUDA Graph capturable (zero dynamic allocations, zero host sync).
 Status launch_int8_linear(const int8_t *x_int8, const float *x_scales,
@@ -64,5 +64,23 @@ Status launch_int8_linear(const int8_t *x_int8, const float *x_scales,
                           const __nv_bfloat16 *residual_add, int32_t M,
                           const Sm86Int8LinearWeights &weights,
                           const Int8LinearWorkspace *ws, cudaStream_t stream);
+
+// Scratch for M <= 8, allocated once per stream.
+struct Sm86MhcWorkspace {
+  int8_t *norm_int8 = nullptr;        // [M, 8192]
+  float *norm_scales = nullptr;       // [M]
+  __nv_bfloat16 *down_bf16 = nullptr; // [M, 256]
+};
+
+// W8A8 hyper-connection for H=2048, four streams and rank 256.
+// Normalize x_hc with (norm_weight + weight_offset), project down and up,
+// add the result in place, and copy stream zero to sub_in. The four
+// injection coefficients use the unquantized normalized input.
+Status launch_mhc_int8_pre_mix(
+    __nv_bfloat16 *x_hc, const __nv_bfloat16 *norm_weight,
+    const __nv_bfloat16 *block_inject_w, const Sm86Int8LinearWeights &down,
+    const Sm86Int8LinearWeights &up, __nv_bfloat16 *sub_in, float *alpha_inj,
+    int32_t num_tokens, float eps, float weight_offset,
+    const Sm86MhcWorkspace &ws, cudaStream_t stream);
 
 } // namespace edgeng::kernels::sm86

@@ -377,6 +377,7 @@ int main() {
   test_gdn_scenario("Decode T=1 (UpdateAll)", 1, 1, false);
   test_gdn_scenario("MTP K=5 Verify->Commit(4)", 6, 4, true);
   test_gdn_scenario("MTP K=7 Verify->Commit(2)", 8, 2, true);
+  test_gdn_scenario("Short chunk T=7 (UpdateAll)", 7, 7, false);
   test_gdn_scenario("Prefill T=128 (Chunk32 TC)", 128, 128, false);
   test_gdn_scenario("Prefill T=107 (PartialChk)", 107, 107, false);
   std::printf("test_gdn ALL PASSED\n");

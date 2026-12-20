@@ -150,10 +150,9 @@ void test_mhc() {
   cudaFree(d_sg);
 }
 
-void test_router_ep2_permute() {
-  constexpr int32_t kT = 8;
-  constexpr int32_t kH = 2048;
-  constexpr int32_t kE = 256;
+void test_router_ep2_permute(int kT, bool renormalize, int kH = 2048,
+                             int kE = 256) {
+  const int local = kE / 2;
   std::mt19937 rng(777);
   std::normal_distribution<float> dist(0.0f, 0.2f);
 
@@ -163,14 +162,18 @@ void test_router_ep2_permute() {
   for (auto &v : h_rw)
     v = __float2bfloat16(dist(rng));
 
-  // CPU exact FP32 router + softmax + top-8 + EP2 split verification.
+  // Include a tied row in each multi-token scenario.
+  if (kT > 1)
+    std::fill_n(h_x.begin(), kH, __float2bfloat16(0.0f));
+
+  // CPU reference router + softmax + top-8 + EP2 split verification.
   std::vector<std::vector<std::pair<int32_t, float>>> ref_top8(kT);
   int32_t ref_rank0_cnt = 0, ref_rank1_cnt = 0;
   for (int t = 0; t < kT; ++t) {
-    std::vector<float> logits(kE);
-    float mx = -1e30f;
+    std::vector<double> logits(kE);
+    double mx = -1e30f;
     for (int e = 0; e < kE; ++e) {
-      float acc = 0.0f;
+      double acc = 0.0f;
       for (int k = 0; k < kH; ++k) {
         acc += __bfloat162float(h_x[t * kH + k]) *
                __bfloat162float(h_rw[e * kH + k]);
@@ -178,22 +181,26 @@ void test_router_ep2_permute() {
       logits[e] = acc;
       mx = std::max(mx, acc);
     }
-    float sum = 0.0f;
+    double sum = 0.0f;
     for (auto &v : logits) {
       v = std::exp(v - mx);
       sum += v;
     }
     std::vector<int32_t> ord(kE);
     std::iota(ord.begin(), ord.end(), 0);
-    std::partial_sort(ord.begin(), ord.begin() + 8, ord.end(),
-                      [&](int a, int b) { return logits[a] > logits[b]; });
-    float wsum = 0.0f;
+    std::partial_sort(
+        ord.begin(), ord.begin() + 8, ord.end(), [&](int a, int b) {
+          return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+        });
+    double wsum = 0.0f;
     for (int i = 0; i < 8; ++i)
       wsum += logits[ord[i]] / sum;
     for (int i = 0; i < 8; ++i) {
       int32_t eid = ord[i];
-      ref_top8[t].push_back({eid, (logits[eid] / sum) / wsum});
-      if (eid < 128)
+      ref_top8[t].push_back(
+          {eid, static_cast<float>((logits[eid] / sum) /
+                                   (renormalize ? wsum : 1.0))});
+      if (eid < local)
         ++ref_rank0_cnt;
       else
         ++ref_rank1_cnt;
@@ -206,7 +213,7 @@ void test_router_ep2_permute() {
   RouterPermuteWorkspace ws{};
   EDGENG_CUDA_ABORT(cudaMalloc(&d_x, h_x.size() * 2));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_rw, h_rw.size() * 2));
-  EDGENG_CUDA_ABORT(cudaMalloc(&d_off, 129 * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_off, (local + 1) * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_ptok, kT * 8 * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_pw, kT * 8 * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_tot, 4));
@@ -221,26 +228,53 @@ void test_router_ep2_permute() {
 
   int32_t total_both = 0;
   for (int rank = 0; rank < 2; ++rank) {
-    check(launch_moe_router_ep2_permute(d_x, d_rw, kT, kH, kE, rank, 2, true,
-                                        d_off, d_ptok, d_pw, d_tot, ws, nullptr)
+    check(launch_moe_router_ep2_permute(d_x, d_rw, kT, kH, kE, rank, 2,
+                                        renormalize, d_off, d_ptok, d_pw, d_tot,
+                                        ws, nullptr)
               .is_ok(),
           "router ep2 permute");
     EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
 
-    std::vector<int32_t> h_off(129);
+    std::vector<int32_t> h_off(local + 1);
     int32_t h_tot = 0;
-    EDGENG_CUDA_ABORT(
-        cudaMemcpy(h_off.data(), d_off, 129 * 4, cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(cudaMemcpy(h_off.data(), d_off, (local + 1) * 4,
+                                 cudaMemcpyDeviceToHost));
     EDGENG_CUDA_ABORT(cudaMemcpy(&h_tot, d_tot, 4, cudaMemcpyDeviceToHost));
-    check(h_tot == h_off[128], "total_local_assignments mismatch");
+    check(h_tot == h_off[local], "total_local_assignments mismatch");
     check(h_tot == (rank == 0 ? ref_rank0_cnt : ref_rank1_cnt),
           "EP2 rank assignment count mismatch");
+    std::vector<int32_t> tok(h_tot);
+    std::vector<float> weights(h_tot);
+    if (h_tot > 0) {
+      EDGENG_CUDA_ABORT(
+          cudaMemcpy(tok.data(), d_ptok, h_tot * 4, cudaMemcpyDeviceToHost));
+      EDGENG_CUDA_ABORT(
+          cudaMemcpy(weights.data(), d_pw, h_tot * 4, cudaMemcpyDeviceToHost));
+    }
+    check(h_off.front() == 0 && std::is_sorted(h_off.begin(), h_off.end()),
+          "invalid expert offsets");
+    for (int e = 0; e < local; ++e) {
+      std::vector<bool> seen(kT);
+      for (int i = h_off[e]; i < h_off[e + 1]; ++i) {
+        const int t = tok[i];
+        check(t >= 0 && t < kT && !seen[t],
+              "invalid or duplicate routed token");
+        seen[t] = true;
+        const auto &ref = ref_top8[t];
+        auto it = std::find_if(ref.begin(), ref.end(), [&](const auto &entry) {
+          return entry.first == rank * local + e;
+        });
+        check(it != ref.end(), "routed expert mismatch");
+        check(std::fabs(it->second - weights[i]) < 2e-5f,
+              "router weight mismatch");
+      }
+    }
     total_both += h_tot;
   }
   check(total_both == kT * 8, "EP2 rank0 + rank1 != T * 8");
-  std::printf("[PASS] Fused Router Top-8 + EP2 Permute (T=%d, E=256) | "
+  std::printf("[PASS] Fused Router Top-8 + EP2 Permute (T=%d, E=%d) | "
               "rank0=%d rank1=%d sum=%d\n",
-              kT, ref_rank0_cnt, ref_rank1_cnt, total_both);
+              kT, kE, ref_rank0_cnt, ref_rank1_cnt, total_both);
 
   cudaFree(d_x);
   cudaFree(d_rw);
@@ -251,6 +285,89 @@ void test_router_ep2_permute() {
   cudaFree(ws.router_logits);
   cudaFree(ws.top8_ids);
   cudaFree(ws.top8_weights);
+}
+
+void test_tp2_packet(int vocab, bool permute, bool tiled = false) {
+  constexpr int kT = 3;
+  constexpr int kOffset = 250000;
+  std::mt19937 rng(4242);
+  std::normal_distribution<float> dist(0.0f, 2.0f);
+  std::vector<__nv_bfloat16> logits(kT * vocab);
+  std::vector<int32_t> perm(vocab);
+  for (int i = 0; i < vocab; ++i) {
+    logits[i] = __float2bfloat16(dist(rng));
+    logits[vocab + i] = __float2bfloat16(-1.0f);
+    logits[2 * vocab + i] = __float2bfloat16(-20.0f);
+    perm[i] = vocab - 1 - i;
+  }
+  // Concentrate the winners in a single thread of the old vector scan.
+  for (int k = 0; k < kTp2TopK; ++k) {
+    const int i = (k / 8) * 2048 + k % 8;
+    if (i < vocab)
+      logits[2 * vocab + i] = __float2bfloat16(32.0f - k);
+  }
+  // Exercise an entirely masked tile and a winner in the last partial tile.
+  if (tiled && vocab > 16384) {
+    for (int i = 4096; i < 8192; ++i)
+      logits[i] = __float2bfloat16(-INFINITY);
+    logits[vocab - 1] = __float2bfloat16(12.0f);
+  }
+  __nv_bfloat16 *d_logits;
+  int32_t *d_perm = nullptr;
+  LocalTopKPacket *d_packets;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_logits, logits.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_packets, kT * sizeof(LocalTopKPacket)));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_logits, logits.data(), logits.size() * 2,
+                               cudaMemcpyHostToDevice));
+  if (permute) {
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_perm, vocab * 4));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpy(d_perm, perm.data(), vocab * 4, cudaMemcpyHostToDevice));
+  }
+  LocalTopKWorkspace *parts = nullptr;
+  if (tiled)
+    EDGENG_CUDA_ABORT(cudaMalloc(&parts, kT * sizeof(LocalTopKWorkspace)));
+  check(launch_tp2_local_topk(d_logits, d_perm, kOffset, kT, vocab, d_packets,
+                              parts, nullptr)
+            .is_ok(),
+        "local topk");
+  LocalTopKPacket packets[kT];
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(packets, d_packets, sizeof(packets), cudaMemcpyDeviceToHost));
+  for (int t = 0; t < kT; ++t) {
+    const auto &pkt = packets[t];
+    auto value = [&](int i) { return __bfloat162float(logits[t * vocab + i]); };
+    std::vector<int> order(vocab);
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + std::min(vocab, kTp2TopK),
+                      order.end(), [&](int i, int j) {
+                        return value(i) == value(j) ? i < j
+                                                    : value(i) > value(j);
+                      });
+    const double mx = value(order[0]);
+    double sum = 0.0;
+    for (int i = 0; i < vocab; ++i)
+      sum += std::exp(value(i) - mx);
+    check(pkt.max_logit == mx, "local max mismatch");
+    check(std::abs(pkt.log_sum_exp - (mx + std::log(sum))) < 5e-6,
+          "local LSE mismatch");
+    for (int k = 0; k < kTp2TopK; ++k) {
+      if (k >= vocab) {
+        check(pkt.topk_ids[k] == -1, "missing topk padding");
+        continue;
+      }
+      const int i = order[k];
+      check(pkt.topk_ids[k] == (permute ? perm[i] : kOffset + i),
+            "local topk ID mismatch");
+      check(pkt.topk_logits[k] == value(i), "local topk score mismatch");
+    }
+  }
+  cudaFree(d_logits);
+  cudaFree(parts);
+  cudaFree(d_packets);
+  cudaFree(d_perm);
+  std::printf("[PASS] TP2 Top-32 packet V=%d permute=%d scratch=%d\n", vocab,
+              permute, tiled);
 }
 
 void test_tp2_topk_and_mtp_sample() {
@@ -295,13 +412,32 @@ void test_tp2_topk_and_mtp_sample() {
   EDGENG_CUDA_ABORT(
       cudaMemcpy(d_l1, h_l1.data(), h_l1.size() * 2, cudaMemcpyHostToDevice));
 
-  check(launch_tp2_local_topk(d_l0, nullptr, 0, kW, kVLocal, d_p0, nullptr)
-            .is_ok(),
-        "topk rank0");
+  // Both ranks reuse one workspace in stream order. Capture the tiled
+  // selection and merge stages to verify the inference replay path.
+  LocalTopKWorkspace *parts;
+  EDGENG_CUDA_ABORT(cudaMalloc(&parts, kW * sizeof(LocalTopKWorkspace)));
+  cudaStream_t stream;
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  EDGENG_CUDA_ABORT(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  EDGENG_CUDA_ABORT(
+      cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
   check(
-      launch_tp2_local_topk(d_l1, nullptr, kVLocal, kW, kVLocal, d_p1, nullptr)
+      launch_tp2_local_topk(d_l0, nullptr, 0, kW, kVLocal, d_p0, parts, stream)
           .is_ok(),
-      "topk rank1");
+      "topk rank0");
+  check(launch_tp2_local_topk(d_l1, nullptr, kVLocal, kW, kVLocal, d_p1, parts,
+                              stream)
+            .is_ok(),
+        "topk rank1");
+  EDGENG_CUDA_ABORT(cudaStreamEndCapture(stream, &graph));
+  EDGENG_CUDA_ABORT(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  EDGENG_CUDA_ABORT(cudaGraphLaunch(exec, stream));
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream));
+  EDGENG_CUDA_ABORT(cudaGraphExecDestroy(exec));
+  EDGENG_CUDA_ABORT(cudaGraphDestroy(graph));
+  EDGENG_CUDA_ABORT(cudaStreamDestroy(stream));
+  EDGENG_CUDA_ABORT(cudaFree(parts));
 
   // Case A: 3 drafts match, 4th disagrees -> expect 4 accepted (3 + 1
   // correction).
@@ -362,7 +498,25 @@ void test_tp2_topk_and_mtp_sample() {
 
 int main() {
   test_mhc();
-  test_router_ep2_permute();
+  test_router_ep2_permute(1, true);
+  test_router_ep2_permute(6, true);
+  test_router_ep2_permute(8, true);
+  test_router_ep2_permute(13, false);
+  test_router_ep2_permute(17, false);
+  test_router_ep2_permute(32, true);
+  test_router_ep2_permute(512, true);
+  test_router_ep2_permute(513, false);
+  test_router_ep2_permute(19, true, 512, 70);
+  test_tp2_packet(16384, false);
+  test_tp2_packet(13, false);
+  test_tp2_packet(1001, true);
+  test_tp2_packet(8193, false);
+  test_tp2_packet(124160, true);
+  test_tp2_packet(16384, false, true);
+  test_tp2_packet(124160, true, true);
+  test_tp2_packet(131073, true, true);
+  test_tp2_packet(16385, false, true);
+  test_tp2_packet(131072, false, true);
   test_tp2_topk_and_mtp_sample();
   std::printf("test_mhc_router_sample ALL PASSED\n");
   return 0;

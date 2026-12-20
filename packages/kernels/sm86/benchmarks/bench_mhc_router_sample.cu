@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
+#include <vector>
 
 #include "edgeng/common/cuda_utils.h"
 #include "edgeng/kernels/sm86/mhc_router_sample.h"
@@ -38,6 +40,7 @@ int main() {
   int32_t *d_off, *d_ptok, *d_tot, *d_draft, *d_acc, *d_nacc;
   uint32_t *d_stop;
   LocalTopKPacket *d_p0, *d_p1;
+  LocalTopKWorkspace *d_parts;
   RouterPermuteWorkspace rws{};
 
   EDGENG_CUDA_ABORT(cudaMalloc(&d_xhc, static_cast<size_t>(kMaxT) * kH4 * 2));
@@ -64,6 +67,7 @@ int main() {
   EDGENG_CUDA_ABORT(cudaMalloc(&d_acc, 8 * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_nacc, 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_stop, 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_parts, 8 * sizeof(LocalTopKWorkspace)));
 
   EDGENG_CUDA_ABORT(
       cudaMemset(d_xhc, 0x3c, static_cast<size_t>(kMaxT) * kH4 * 2));
@@ -78,8 +82,18 @@ int main() {
       cudaMemset(d_peer, 0x3c, static_cast<size_t>(kMaxT) * kH * 2));
   EDGENG_CUDA_ABORT(
       cudaMemset(d_sh, 0x3c, static_cast<size_t>(kMaxT) * kH * 2));
-  EDGENG_CUDA_ABORT(cudaMemset(d_rw, 0x3c, 256ULL * kH * 2));
-  EDGENG_CUDA_ABORT(cudaMemset(d_logits, 0x3c, 8ULL * 124160 * 2));
+  std::mt19937 rng(42);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto init_random = [&](__nv_bfloat16 *ptr, size_t count) {
+    std::vector<__nv_bfloat16> data(count);
+    for (auto &v : data)
+      v = __float2bfloat16(dist(rng));
+    EDGENG_CUDA_ABORT(cudaMemcpy(ptr, data.data(),
+                                 count * sizeof(__nv_bfloat16),
+                                 cudaMemcpyHostToDevice));
+  };
+  init_random(d_rw, 256ULL * kH);
+  init_random(d_logits, 8ULL * 124160);
   EDGENG_CUDA_ABORT(cudaMemset(d_sg, 0, kMaxT * 4));
   EDGENG_CUDA_ABORT(cudaMemset(d_draft, 0, 8 * 4));
 
@@ -111,6 +125,7 @@ int main() {
                                  kH, stream.get());
         },
         100);
+    init_random(d_sub, static_cast<size_t>(T) * kH);
     std::snprintf(buf, sizeof(buf), "Router FP32 Top8 + EP2 Perm (T=%d)", T);
     bench(
         buf,
@@ -135,6 +150,23 @@ int main() {
                               stream.get());
       },
       100);
+  bench(
+      "TP2 Tiled Top32 + LSE (T=1, V=16384)",
+      [&]() {
+        launch_tp2_local_topk(d_logits, nullptr, 0, 1, 16384, d_p0, d_parts,
+                              stream.get());
+      },
+      100);
+  bench(
+      "TP2 Tiled Top32 + LSE (T=6, V=124160)",
+      [&]() {
+        launch_tp2_local_topk(d_logits, nullptr, 0, 6, 124160, d_p0, d_parts,
+                              stream.get());
+      },
+      100);
+  die_if_err(launch_tp2_local_topk(d_logits, nullptr, 124160, 6, 124160, d_p1,
+                                   stream.get()),
+             "rank 1 topk");
   bench(
       "TP2 Merge + MTP RejectSample (K=5)",
       [&]() {
@@ -162,6 +194,7 @@ int main() {
   cudaFree(rws.router_logits);
   cudaFree(rws.top8_ids);
   cudaFree(rws.top8_weights);
+  cudaFree(d_parts);
   cudaFree(d_p0);
   cudaFree(d_p1);
   cudaFree(d_draft);

@@ -9,6 +9,7 @@
 
 #include "edgeng/common/cuda_utils.h"
 #include "edgeng/kernels/sm86/int8_linear.h"
+#include "edgeng/kernels/sm86/mhc_router_sample.h"
 
 namespace {
 
@@ -113,7 +114,7 @@ int main() {
       {"GDN TP2 QKVZAB   M=6 ", 6, 6176, 2048},
       {"GDN TP2 QKVZAB   M=8 ", 8, 6176, 2048},
       {"FullAttn TP2 QKV M=6 ", 6, 4608, 2048},
-      {"mHC Down SplitK  M=6 ", 6, 256, 8192},
+      {"mHC Down         M=6 ", 6, 256, 8192},
       {"mHC Up           M=6 ", 6, 8192, 256},
       {"LMHead Draft 16K M=1 ", 1, 16384, 2048},
       {"LMHead Full 124K M=6 ", 6, 124160, 2048},
@@ -149,6 +150,9 @@ int main() {
   fill_pseudo_random_s8<<<256, 256>>>(d_w, max_w_bytes, 0x1111u);
   fill_pseudo_random_s8<<<256, 256>>>(d_x, static_cast<size_t>(kMaxM) * kMaxK,
                                       0x2222u);
+  EDGENG_CUDA_ABORT(
+      cudaMemset(d_x_bf16, 0x3c, static_cast<size_t>(kMaxM) * kMaxK * 2));
+  EDGENG_CUDA_ABORT(cudaMemset(d_w_bf16, 0x3c, max_w_bytes * 2));
   std::vector<float> h_ones(kMaxN, 0.01f);
   EDGENG_CUDA_ABORT(cudaMemcpy(d_ws, h_ones.data(), kMaxN * sizeof(float),
                                cudaMemcpyHostToDevice));
@@ -270,18 +274,18 @@ int main() {
     cudaGraphDestroy(graph);
   }
 
-  // Benchmark Fused RMSNorm + INT8 Quant (H=2048).
-  {
+  // Cover both the register-resident and generic RMSNorm paths.
+  for (int32_t H : {2048, 8192}) {
     __nv_bfloat16 *d_gamma = nullptr, *d_res = nullptr;
-    EDGENG_CUDA_ABORT(cudaMalloc(&d_gamma, 2048 * 2));
-    EDGENG_CUDA_ABORT(cudaMalloc(&d_res, 512ULL * 2048 * 2));
-    EDGENG_CUDA_ABORT(cudaMemset(d_gamma, 0x3c, 2048 * 2));
-    EDGENG_CUDA_ABORT(cudaMemset(d_res, 0x3c, 512ULL * 2048 * 2));
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_gamma, H * 2));
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_res, 512ULL * H * 2));
+    EDGENG_CUDA_ABORT(cudaMemset(d_gamma, 0x3c, H * 2));
+    EDGENG_CUDA_ABORT(cudaMemset(d_res, 0x3c, 512ULL * H * 2));
 
     for (int32_t M : {1, 6, 512}) {
       for (int i = 0; i < 10; ++i) {
         die_if_err(fused_rmsnorm_quant_int8(d_x_bf16, d_res, d_gamma, d_x, d_xs,
-                                            M, 2048, 1e-6f, 1.0f, stream.get()),
+                                            M, H, 1e-6f, 1.0f, stream.get()),
                    "warmup rmsnorm");
       }
       EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
@@ -289,7 +293,7 @@ int main() {
       for (int i = 0; i < 50; ++i) {
         EDGENG_CUDA_ABORT(cudaEventRecord(start.get(), stream.get()));
         die_if_err(fused_rmsnorm_quant_int8(d_x_bf16, d_res, d_gamma, d_x, d_xs,
-                                            M, 2048, 1e-6f, 1.0f, stream.get()),
+                                            M, H, 1e-6f, 1.0f, stream.get()),
                    "bench rmsnorm");
         EDGENG_CUDA_ABORT(cudaEventRecord(stop.get(), stream.get()));
         EDGENG_CUDA_ABORT(cudaEventSynchronize(stop.get()));
@@ -297,11 +301,90 @@ int main() {
         EDGENG_CUDA_ABORT(cudaEventElapsedTime(&ms, start.get(), stop.get()));
         tot_ms += ms;
       }
-      std::printf("  FusedRMSNorm+Res+Quant M=%-4d H=2048 : %6.2f us\n", M,
+      std::printf("  FusedRMSNorm+Res+Quant M=%-4d H=%d : %6.2f us\n", M, H,
                   (tot_ms / 50.0) * 1000.0);
     }
     cudaFree(d_gamma);
     cudaFree(d_res);
+  }
+
+  // Time complete mHC paths in one graph. Restore the same uniform input
+  // outside each measurement. Give the separate path its normalized BF16
+  // view for free, as the standalone RMSNorm only emits INT8 and scales.
+  constexpr int kWidth = 8192, kRank = 256;
+  constexpr float kEps = 1e-6f;
+  const auto *gamma = d_w_bf16;
+  const auto *inject = d_w_bf16 + kWidth;
+  auto *norm = d_out + 16 * kWidth;
+  auto *mix = d_out + 24 * kWidth;
+  auto *sub = d_out + 32 * kWidth;
+  auto *alpha = d_sk;
+  const Sm86Int8LinearWeights down{kRank, kWidth, d_w, d_ws, nullptr};
+  const Sm86Int8LinearWeights up{kWidth, kRank, d_w + kRank * kWidth,
+                                 d_ws + kRank, nullptr};
+  Sm86MhcWorkspace mhc{d_x, d_xs, d_out};
+  auto *low_q = d_x + 8 * kWidth;
+  auto *low_scales = d_xs + 8;
+  const float h = __bfloat162float(__ushort_as_bfloat16(0x3c3c));
+  std::vector<__nv_bfloat16> normed(
+      8 * kWidth, __float2bfloat16(h * h / std::sqrt(h * h + kEps)));
+  EDGENG_CUDA_ABORT(cudaMemcpy(norm, normed.data(), normed.size() * 2,
+                               cudaMemcpyHostToDevice));
+  for (int m : {1, 6, 8}) {
+    for (bool fused : {false, true}) {
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      EDGENG_CUDA_ABORT(cudaStreamBeginCapture(
+          stream.get(), cudaStreamCaptureModeThreadLocal));
+      if (fused) {
+        die_if_err(launch_mhc_int8_pre_mix(d_x_bf16, gamma, inject, down, up,
+                                           sub, alpha, m, kEps, 0.0f, mhc,
+                                           stream.get()),
+                   "fused mHC");
+      } else {
+        die_if_err(fused_rmsnorm_quant_int8(d_x_bf16, nullptr, gamma,
+                                            mhc.norm_int8, mhc.norm_scales, m,
+                                            kWidth, kEps, 0.0f, stream.get()),
+                   "mHC norm");
+        die_if_err(launch_int8_linear(mhc.norm_int8, mhc.norm_scales,
+                                      mhc.down_bf16, nullptr, m, down, nullptr,
+                                      stream.get()),
+                   "mHC down");
+        die_if_err(quantize_bf16_weights_per_channel_int8(mhc.down_bf16, low_q,
+                                                          low_scales, m, kRank,
+                                                          stream.get()),
+                   "mHC quant");
+        die_if_err(launch_int8_linear(low_q, low_scales, mix, nullptr, m, up,
+                                      nullptr, stream.get()),
+                   "mHC up");
+        die_if_err(launch_mhc_pre_mix(d_x_bf16, mix, norm, inject, sub, alpha,
+                                      m, 2048, stream.get()),
+                   "mHC mix");
+      }
+      EDGENG_CUDA_ABORT(cudaStreamEndCapture(stream.get(), &graph));
+      EDGENG_CUDA_ABORT(
+          cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      double us = 0.0;
+      constexpr int kIters = 100;
+      for (int i = -10; i < kIters; ++i) {
+        EDGENG_CUDA_ABORT(
+            cudaMemsetAsync(d_x_bf16, 0x3c, m * kWidth * 2, stream.get()));
+        EDGENG_CUDA_ABORT(
+            cudaMemsetAsync(d_flush, i & 255, kFlushBytes, stream.get()));
+        EDGENG_CUDA_ABORT(cudaEventRecord(start.get(), stream.get()));
+        EDGENG_CUDA_ABORT(cudaGraphLaunch(exec, stream.get()));
+        EDGENG_CUDA_ABORT(cudaEventRecord(stop.get(), stream.get()));
+        EDGENG_CUDA_ABORT(cudaEventSynchronize(stop.get()));
+        float ms;
+        EDGENG_CUDA_ABORT(cudaEventElapsedTime(&ms, start.get(), stop.get()));
+        if (i >= 0)
+          us += ms * 1000.0;
+      }
+      std::printf("  mHC INT8 PreMix M=%d %-8s : %6.2f us\n", m,
+                  fused ? "fused" : "separate", us / kIters);
+      EDGENG_CUDA_ABORT(cudaGraphExecDestroy(exec));
+      EDGENG_CUDA_ABORT(cudaGraphDestroy(graph));
+    }
   }
 
   cudaFree(d_flush);

@@ -260,5 +260,20 @@ T=6 时统一展开因子曾导致约 0.12 µs 回退，恢复 Split-K 路径的
 1. **稳态 Decode 阶段（`B=4, K=1`, `11.44 ms/step`）**：93.4% GPU 活跃时间中，40L NVFP4 MoE（`2.37 ms`，98% DRAM 带宽）、W8A8 Linear + LMHead（`~2.2 ms`，85–98% DRAM 带宽）、84 次双卡 PCIe AllReduce（`1.56 ms`，PCIe 延迟下界）与 86 次 mHC 混合（`1.62 ms`）合计占去 `>75%` 耗时；剩余 `0.77 ms` 为三段 CPU-GPU 同步切换（Verify->CatchUp->Draft->Verify）。
 2. **冷前缀高负载场景（`ColdPrefix-C4`）**：4 路无共享前缀 6K 提示需合计 `~4.0 s` Prefill 计算（`~5,900 tok/s` 受双卡 Prefill 算力及 80 次大张量 PCIe AllReduce 限制），占总耗时 80%；在真实单人 Agent 场景中该瓶颈已被 Prefix Cache 消除（TTFT `1,000 ms -> 30–58 ms`），后续如需进一步改善多路冷长输入并存时的首字延迟与流式平滑度，可在 `IServingBackend` 演进为分块交错 Chunked Prefill。
 
+### 9.5 Claude Code 2.1.352 实机全链路接入验证
+
+完成对 Claude Code 2.1.352 真实线协议的适配（支持 `temperature: null`、`thinking.type="adaptive"`、`output_config.effort` 覆盖 `off / low / medium / high / xhigh / max` 且 `disabled` 优先，以及 `message_start / message_delta` 准确上报 Anthropic 标准 `input_tokens` 与 `cache_read_input_tokens`），在双卡 RTX 3080 20GB 上通过本地 `claude -p` 实机跑通全流程（全程 10 次请求均速 **`315.98 tok/s`**，MTP 接收率 **`62.9%`**）：
+
+- **四档思考强度切换（同一质数求和题，无工具）**：
+  - `MAX_THINKING_TOKENS=0` (`effort=off`)：`0` thinking chars，`271` 输出 tokens，总耗时 `888.6 ms`（TTFT `44.6 ms`）
+  - `--effort low` (`effort=low`)：`309` thinking chars，`549` 输出 tokens，总耗时 `1,769.9 ms`（TTFT `35.4 ms`）
+  - `--effort high` (`effort=high`)：`384` thinking chars，`588` 输出 tokens，总耗时 `1,854.0 ms`（TTFT `35.6 ms`）
+  - `--effort max` (`effort=xhigh`)：`481` thinking chars，`686` 输出 tokens，总耗时 `2,133.0 ms`（TTFT `35.2 ms`）
+- **并行与多轮真实工具调用**：
+  - 单轮并行调用 `Read(AGENTS.md)` + `Bash(git rev-parse --short HEAD)` 并准确汇总结果（2 轮共 `1.18 s`，第 2 轮缓存命中 `59.0%`）；
+  - 完整非 `--bare` 模式（`~12.5K` 系统提示 + `Read/Glob/Grep/Bash`）：Session 1 冷启动调用 `Grep` 精准定位 `kMaxBatchSlots = 4`（`runner.cu:28`），Turn 2 前缀缓存命中 **`12,547 / 13,584 (92.4%)`**，TTFT 从 **`2,172.7 ms` 降至 `223.0 ms`（`9.7×`）**；
+  - 跨会话 Prefix Cache 复用：新开 Session 2 首轮直接命中 **`10,990 / 12,486 (88.0%)`**（TTFT `283.2 ms`），调用带整型参数 `limit: 20` 的 `Read(CMakeLists.txt)`，Turn 2 命中 **`12,537 / 12,865 (97.5%)`**（TTFT **`90.3 ms`，较冷启动 `24.1×`**），整次 2 轮完整工具闭环仅耗时 **`0.75 s`**。
+
+
 
 

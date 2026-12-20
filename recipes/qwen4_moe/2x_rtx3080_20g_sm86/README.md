@@ -9,13 +9,14 @@ Launch recipe for serving `nvidia/Qwen4-35B-A3B-NVFP4` (40L hybrid `30 GDN : 10 
 - **Parallelism**:
   - TP2 for GDN (30L), Full Sparse Attention (10L + 1L MTP), and W8A8/INT4-G64 LMHead
   - EP2 for NVFP4 Routed Experts (`128` local experts/GPU) and MTP W8A8 Experts
+  - PP2 for 27L ViT (`blocks 0..13` on GPU 0, `blocks 14..26` + PatchMerger on GPU 1; single host-staged handoff avoids 55 PCIe AllReduces and balances VRAM within `~22 MiB`)
   - Zero-NCCL `host_mapped_shm` PCIe communicator (full-duplex split-CTA + Copy Engine async D2H push)
 - **Default Memory Layout (`--max-vram 18G --max-batch-size 4 --max-seq-len auto`)**:
-  - GPU 0 fixed weights + 27L ViT + scratch: `~12.60 GiB` (peak runtime VRAM `~17.61 GiB` / `18,037 MiB`)
-  - GPU 1 fixed weights + scratch: `~11.71 GiB` (peak runtime VRAM `~16.35 GiB` / `16,747 MiB`)
-  - Unified GPU Physical KV Pool: `4.89 GiB/GPU` (`49,300` shared 16-token pages / `788,800` tokens across active slots and GPU prefix cache, plus 8 hot GDN snapshots)
-  - Auto-derived `effective_max_seq_len`: `788,736` tokens
-  - Tier-2 Pinned Host KV Pool (`--host-kv-cache-size auto`): `~6.0 GiB` (`~25` GDN snapshots, `~25,000` deduped pages / `~400K` tokens)
+  - GPU 0 fixed weights + ViT stage 0 + scratch: `~11.90 GiB` (runtime VRAM `~17.57 GiB` / `17,987 MiB`)
+  - GPU 1 fixed weights + ViT stage 1 + scratch: `~11.92 GiB` (runtime VRAM `~17.59 GiB` / `18,009 MiB`)
+  - Unified GPU Physical KV Pool: `5.57 GiB/GPU` (`56,841` shared 16-token pages / `909,456` tokens across active slots and GPU prefix cache, plus 8 hot GDN snapshots)
+  - Auto-derived `effective_max_seq_len`: `909,312` tokens
+  - Tier-2 Pinned Host KV Pool (`--host-kv-cache-size auto`): `~6.0 GiB` (`~24-25` GDN snapshots, `~25,000` deduped pages / `~400K` tokens)
 
 ## Quick Start
 

@@ -27,7 +27,7 @@ C++ AsyncServingEngine Thread               Python AsyncIO Event Loop (FastAPI /
 - **`SamplingParams`**：`temperature`、`top_p`、`top_k`、`max_tokens`、`thinking_budget`、`mtp_k`、`seed`、`stop_token_ids`。
 - **`OwnedImageInput`**：`image_hash`（64-bit 哈希，用于 prefix cache 隔离）、`grid_thw`、`token_offset`、`num_tokens`，以及经 `nb::ndarray` 零拷贝传入的 BF16 `pixels_bf16`。
 - **`TokenEvent` & `ServingMetrics`**：携带 `token_ids`、`finish_reason`、`prompt_tokens`、`cached_tokens`、`completion_tokens`；监控指标含 `avg_decode_tps`、`mtp_accept_rate`、`prefix_cache_hits` 以及内存规划结果 `effective_max_seq_len`、`kv_pool_gpu_*`、`kv_pool_host_*`。
-- **`AsyncServingEngine`**：导出 `start(cfg, plugin_so_path)`、`stop()`、`event_fd()`、`submit()`、`cancel()`、`drain_events()`、`metrics()`；阻塞接口均使用 `nb::call_guard<nb::gil_scoped_release>()` 释放 GIL。
+- **`AsyncServingEngine`**：导出 `start(cfg, plugin_so_path)`、`stop()`、`event_fd()`、`submit()`、`cancel()`、`cancel_all()`、`drain_events()`、`metrics()`；阻塞接口均使用 `nb::call_guard<nb::gil_scoped_release>()` 释放 GIL，其中 `cancel_all()` 为无锁原子操作以支持 `SIGINT`/`SIGTERM` 信号处理函数安全调用。
 
 ---
 
@@ -121,5 +121,7 @@ edgeng serve --model-dir /path/to/model --max-vram 18G --host-kv-cache-size 8G -
 1. **Anthropic SSE 事件序**：依次发送 `message_start`（携带精确 `input_tokens` 与 `cache_read_input_tokens`）、`ping`、`content_block_start`、`content_block_delta`、`content_block_stop`、`message_delta(stop_reason, usage)`、`message_stop`，并保持 block `index` 单调递增。
 2. **可空字段与优先级处理**：兼容 `temperature: null`、`max_tokens: null`；当请求同时包含 `thinking: {type:"disabled"}` 与 `output_config: {effort:"high"}` 时，以 `disabled` 优先。
 3. **`stop_reason` 映射**：响应包含 tool call 时返回 `"tool_use"`；正常停止返回 `"end_turn"`；达到长度上限返回 `"max_tokens"`。
-4. **客户端断连取消**：检测到连接断开后调用 `engine.cancel(req_id)`，在下一个 decode step 释放对应槽位。
+4. **客户端断连取消与 `SIGINT` 优雅退出**：
+   - `run_canonical_stream()` 通过非阻塞 `request.is_disconnected()` 轮询同时覆盖 `stream=false` 与 `stream=true`（含长 prefill 等待阶段）；流式响应使用 `ClosingStreamingResponse` 配合 `anyio.CancelScope(shield=True)` 在断连时确定性关闭嵌套异步生成器并立即调用 C++ `cancel(req_id)`；
+   - `edgeng serve` 通过自定义 `uvicorn.Server.handle_exit()` 在首次 `SIGINT`/`SIGTERM` 时立即调用无锁 `engine.cancel_all()` 中止在途 GPU 任务并唤醒挂起协程，确保在途推理负载下约 `1 s` 内完成退出与资源回收。
 5. **跨 token UTF-8 缓冲**：维护未闭合字节缓冲，仅在凑齐完整 UTF-8 字符时输出增量，避免多字节字符截断产生 `U+FFFD`。

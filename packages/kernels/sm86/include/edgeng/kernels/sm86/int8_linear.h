@@ -65,22 +65,43 @@ Status launch_int8_linear(const int8_t *x_int8, const float *x_scales,
                           const Sm86Int8LinearWeights &weights,
                           const Int8LinearWorkspace *ws, cudaStream_t stream);
 
-// Scratch for M <= 8, allocated once per stream.
+// Scratch for W8A8 mHC, allocated once per stream (max_tokens >= num_tokens).
 struct Sm86MhcWorkspace {
-  int8_t *norm_int8 = nullptr;        // [M, 8192]
-  float *norm_scales = nullptr;       // [M]
-  __nv_bfloat16 *down_bf16 = nullptr; // [M, 256]
+  int8_t *norm_int8 = nullptr;        // [max_tokens, 8192]
+  float *norm_scales = nullptr;       // [max_tokens]
+  __nv_bfloat16 *down_bf16 = nullptr; // [max_tokens, 256]
 };
 
 // W8A8 hyper-connection for H=2048, four streams and rank 256.
 // Normalize x_hc with (norm_weight + weight_offset), project down and up,
 // add the result in place, and copy stream zero to sub_in. The four
 // injection coefficients use the unquantized normalized input.
+// Supports both Decode/Verify (num_tokens <= 8) and Prefill (num_tokens > 8).
 Status launch_mhc_int8_pre_mix(
     __nv_bfloat16 *x_hc, const __nv_bfloat16 *norm_weight,
     const __nv_bfloat16 *block_inject_w, const Sm86Int8LinearWeights &down,
     const Sm86Int8LinearWeights &up, __nv_bfloat16 *sub_in, float *alpha_inj,
     int32_t num_tokens, float eps, float weight_offset,
+    const Sm86MhcWorkspace &ws, cudaStream_t stream);
+
+// Cross-sublayer fused PostInject(sublayer i) + PreMix(sublayer i+1) for
+// H=2048, four streams and rank 256.
+// Combines sub_out (+ optional peer_out + optional sigmoid(shared_gate_logit) *
+// shared_out), injects into x_hc_in using prev_alpha_inj, writes the updated
+// residual streams to x_hc_out (in-place when x_hc_out == x_hc_in, or
+// ping-pong when x_hc_out != x_hc_in for 5-CTA parallel norm/inject at M <= 8),
+// and runs sublayer i+1 W8A8 PreMix (norm+quant+next_alpha_inj, down, up+add,
+// stream-0 copy to next_sub_in). Supports both Decode/Verify (M <= 8) and
+// Prefill (M > 8).
+Status launch_mhc_post_inject_and_pre_mix(
+    const __nv_bfloat16 *x_hc_in, __nv_bfloat16 *x_hc_out,
+    const __nv_bfloat16 *sub_out, const __nv_bfloat16 *peer_out,
+    const __nv_bfloat16 *shared_out, const float *shared_gate_logit,
+    const float *prev_alpha_inj, const __nv_bfloat16 *next_norm_weight,
+    const __nv_bfloat16 *next_block_inject_w,
+    const Sm86Int8LinearWeights &next_down,
+    const Sm86Int8LinearWeights &next_up, __nv_bfloat16 *next_sub_in,
+    float *next_alpha_inj, int32_t num_tokens, float eps, float weight_offset,
     const Sm86MhcWorkspace &ws, cudaStream_t stream);
 
 } // namespace edgeng::kernels::sm86

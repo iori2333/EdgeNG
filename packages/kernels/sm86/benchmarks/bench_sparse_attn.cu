@@ -152,14 +152,17 @@ int main() {
     int32_t kv_len;
     int32_t T;
     bool sparse;
+    bool shared_sparse;
   };
   const std::vector<DecodeCase> cases = {
-      {"Dense  Decode  2K  (T=1)", 2048, 1, false},
-      {"Dense  Verify  2K  (T=6)", 2048, 6, false},
-      {"Sparse Decode 32K  (T=1)", 32768, 1, true},
-      {"Sparse Verify 32K  (T=6)", 32768, 6, true},
-      {"Sparse Decode 128K (T=1)", 131072, 1, true},
-      {"Sparse Verify 128K (T=6)", 131072, 6, true},
+      {"Dense  Decode  2K  (T=1)", 2048, 1, false, false},
+      {"Dense  Verify  2K  (T=6)", 2048, 6, false, false},
+      {"Sparse Decode 32K  (T=1)", 32768, 1, true, false},
+      {"Sparse Verify 32K  (T=6)", 32768, 6, true, false},
+      {"Sparse Shared 32K  (T=6)", 32768, 6, true, true},
+      {"Sparse Decode 128K (T=1)", 131072, 1, true, false},
+      {"Sparse Verify 128K (T=6)", 131072, 6, true, false},
+      {"Sparse Shared 128K (T=6)", 131072, 6, true, true},
   };
 
   for (const auto &c : cases) {
@@ -169,16 +172,17 @@ int main() {
         cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
     for (int l = 0; l < kNumLayers; ++l) {
       if (c.sparse) {
-        die_if_err(launch_indexer_topk_blocks(
-                       d_q_idx, d_q_idx_sc, nullptr, d_k_comp, d_k_comp_sc, c.T,
-                       c.kv_len / 4, 512, 32, ws, cfg, stream.get()),
+        die_if_err(launch_indexer_topk_blocks(d_q_idx, d_q_idx_sc, nullptr,
+                                              d_k_comp, d_k_comp_sc, c.T,
+                                              c.kv_len / 4, 512, 32, ws, cfg,
+                                              stream.get(), c.shared_sparse),
                    "indexer");
       }
       die_if_err(launch_int8_kv_flash_decode(
                      d_q_i8, d_q_sc, d_gate, kvs[l], d_pt, c.kv_len,
                      c.sparse ? ws.selected_blocks : nullptr,
                      c.sparse ? 512 : 0, c.T, nullptr, d_out_i8, d_out_sc, ws,
-                     cfg, stream.get()),
+                     cfg, stream.get(), c.shared_sparse),
                  "decode");
     }
     EDGENG_CUDA_ABORT(cudaStreamEndCapture(stream.get(), &graph));

@@ -387,6 +387,94 @@ int main() {
     }
   }
 
+  // Benchmark cross-sublayer fused PostInject + PreMix (ping-pong & in-place)
+  // vs unfused PostInject + PreMix for Decode/Verify (M=1,6,8) & Prefill (512).
+  __nv_bfloat16 *d_xhc_b = nullptr, *d_sub_o = nullptr, *d_peer_o = nullptr,
+                *d_sh_o = nullptr;
+  float *d_prev_a = nullptr, *d_sh_g = nullptr;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_xhc_b, 512ULL * kWidth * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_sub_o, 512ULL * 2048 * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_peer_o, 512ULL * 2048 * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_sh_o, 512ULL * 2048 * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_prev_a, 512ULL * 4 * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_sh_g, 512ULL * 4));
+  EDGENG_CUDA_ABORT(cudaMemset(d_xhc_b, 0x3c, 512ULL * kWidth * 2));
+  EDGENG_CUDA_ABORT(cudaMemset(d_sub_o, 0x3c, 512ULL * 2048 * 2));
+  EDGENG_CUDA_ABORT(cudaMemset(d_peer_o, 0x3c, 512ULL * 2048 * 2));
+  EDGENG_CUDA_ABORT(cudaMemset(d_sh_o, 0x3c, 512ULL * 2048 * 2));
+  std::vector<float> h_pa(512 * 4, 0.25f);
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_prev_a, h_pa.data(), h_pa.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemset(d_sh_g, 0, 512ULL * 4));
+  // Allocate larger sub_in and alpha for M=512.
+  __nv_bfloat16 *d_sub_512 = nullptr;
+  float *d_alpha_512 = nullptr;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_sub_512, 512ULL * 2048 * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_alpha_512, 512ULL * 4 * 4));
+
+  for (int m : {1, 6, 8, 512}) {
+    for (int mode = 0; mode < 3; ++mode) {
+      if (m == 512 && mode == 1)
+        continue; // M > 8 uses single-CTA for both ping-pong & in-place
+      const char *label = (mode == 0)   ? "unfused"
+                          : (mode == 1) ? "fused_pp"
+                                        : "fused_ip";
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      EDGENG_CUDA_ABORT(cudaStreamBeginCapture(
+          stream.get(), cudaStreamCaptureModeThreadLocal));
+      if (mode == 0) {
+        die_if_err(launch_mhc_post_inject(d_x_bf16, d_sub_o, d_peer_o, d_sh_o,
+                                          d_sh_g, d_prev_a, m, 2048,
+                                          stream.get()),
+                   "unfused post");
+        die_if_err(launch_mhc_int8_pre_mix(d_x_bf16, gamma, inject, down, up,
+                                           d_sub_512, d_alpha_512, m, kEps,
+                                           1.0f, mhc, stream.get()),
+                   "unfused pre");
+      } else {
+        __nv_bfloat16 *dst = (mode == 1) ? d_xhc_b : d_x_bf16;
+        die_if_err(launch_mhc_post_inject_and_pre_mix(
+                       d_x_bf16, dst, d_sub_o, d_peer_o, d_sh_o, d_sh_g,
+                       d_prev_a, gamma, inject, down, up, d_sub_512,
+                       d_alpha_512, m, kEps, 1.0f, mhc, stream.get()),
+                   "fused post+pre");
+      }
+      EDGENG_CUDA_ABORT(cudaStreamEndCapture(stream.get(), &graph));
+      EDGENG_CUDA_ABORT(
+          cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      double us = 0.0;
+      const int kIters = (m >= 512) ? 30 : 100;
+      for (int i = -10; i < kIters; ++i) {
+        EDGENG_CUDA_ABORT(
+            cudaMemsetAsync(d_x_bf16, 0x3c, m * kWidth * 2, stream.get()));
+        EDGENG_CUDA_ABORT(
+            cudaMemsetAsync(d_flush, i & 255, kFlushBytes, stream.get()));
+        EDGENG_CUDA_ABORT(cudaEventRecord(start.get(), stream.get()));
+        EDGENG_CUDA_ABORT(cudaGraphLaunch(exec, stream.get()));
+        EDGENG_CUDA_ABORT(cudaEventRecord(stop.get(), stream.get()));
+        EDGENG_CUDA_ABORT(cudaEventSynchronize(stop.get()));
+        float ms;
+        EDGENG_CUDA_ABORT(cudaEventElapsedTime(&ms, start.get(), stop.get()));
+        if (i >= 0)
+          us += ms * 1000.0;
+      }
+      std::printf("  mHC Post+PreMix M=%-3d %-8s : %6.2f us\n", m, label,
+                  us / kIters);
+      EDGENG_CUDA_ABORT(cudaGraphExecDestroy(exec));
+      EDGENG_CUDA_ABORT(cudaGraphDestroy(graph));
+    }
+  }
+
+  cudaFree(d_sub_512);
+  cudaFree(d_alpha_512);
+  cudaFree(d_xhc_b);
+  cudaFree(d_sub_o);
+  cudaFree(d_peer_o);
+  cudaFree(d_sh_o);
+  cudaFree(d_prev_a);
+  cudaFree(d_sh_g);
+
   cudaFree(d_flush);
   cudaFree(d_w_bf16);
   cudaFree(d_x_bf16);

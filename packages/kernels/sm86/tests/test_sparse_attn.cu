@@ -29,7 +29,8 @@ float sigmoid_host(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
                                 int32_t num_q_tokens, bool use_prefill_tc,
-                                bool use_sparse_blocks) {
+                                bool use_sparse_blocks,
+                                bool shared_sparse_blocks = false) {
   SparseAttnConfig cfg{}; // TP2: H_q=8, H_kv=1, D=256, rotary=64
   const int32_t H_q = cfg.num_q_heads;
   const int32_t H_kv = cfg.num_kv_heads;
@@ -283,10 +284,10 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
               .is_ok(),
           "prefill tc attn");
   } else {
-    check(launch_int8_kv_flash_decode(d_q_slice, d_qsc_slice, d_gate, kv, d_pt,
-                                      kv_len, d_sel, num_sel_blocks,
-                                      num_q_tokens, d_out_bf16, d_out_i8,
-                                      d_out_sc, ws, cfg, nullptr)
+    check(launch_int8_kv_flash_decode(
+              d_q_slice, d_qsc_slice, d_gate, kv, d_pt, kv_len, d_sel,
+              num_sel_blocks, num_q_tokens, d_out_bf16, d_out_i8, d_out_sc, ws,
+              cfg, nullptr, shared_sparse_blocks)
               .is_ok(),
           "flash decode");
   }
@@ -348,13 +349,14 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
   cudaFree(d_out_sc);
 }
 
-void test_indexer_topk(const char *label, int32_t num_blocks) {
+void test_indexer_topk(const char *label, int32_t num_blocks,
+                       bool shared_union = false) {
   SparseAttnConfig cfg{};
   constexpr int32_t kT = 4;
   constexpr int32_t kTopK = 512;
   constexpr int32_t kLocalKeep = 32;
 
-  std::mt19937 rng(2026 + num_blocks);
+  std::mt19937 rng(2026 + num_blocks + (shared_union ? 99 : 0));
   std::uniform_int_distribution<int> i8_dist(-64, 64);
 
   std::vector<int8_t> h_q(kT * 4 * 128), h_k(num_blocks * 128);
@@ -365,14 +367,15 @@ void test_indexer_topk(const char *label, int32_t num_blocks) {
   for (auto &v : h_k)
     v = static_cast<int8_t>(i8_dist(rng));
 
-  // Inject 100 needle blocks with very high dot product against token 0!
+  // Inject 100 needle blocks (split across token 0 and token 3 in shared mode).
   std::unordered_set<int32_t> needles;
   const int32_t stride = std::max(1, (num_blocks - kLocalKeep - 32) / 100);
   for (int i = 0; i < 100; ++i) {
     int32_t b = 17 + i * stride;
     needles.insert(b);
+    const int32_t src_tok = (shared_union && (i & 1)) ? 3 : 0;
     for (int d = 0; d < 128; ++d) {
-      h_k[b * 128 + d] = h_q[0 * 512 + d];
+      h_k[b * 128 + d] = h_q[src_tok * 512 + d];
     }
     h_ks[b] = 0.25f;
   }
@@ -405,7 +408,8 @@ void test_indexer_topk(const char *label, int32_t num_blocks) {
   // Run TWICE back-to-back to verify self-resetting scratch for Graph replay!
   for (int rep = 0; rep < 2; ++rep) {
     check(launch_indexer_topk_blocks(d_q, d_qs, d_qw, d_k, d_ks, kT, num_blocks,
-                                     kTopK, kLocalKeep, ws, cfg, nullptr)
+                                     kTopK, kLocalKeep, ws, cfg, nullptr,
+                                     shared_union)
               .is_ok(),
           "indexer topk");
   }
@@ -446,13 +450,16 @@ void test_indexer_topk(const char *label, int32_t num_blocks) {
 } // namespace
 
 int main() {
-  test_indexer_topk("Indexer Top-512 (16K ctx)", 4096);
-  test_indexer_topk("Indexer Top-512 (128K MultiSM)", 32768);
+  test_indexer_topk("Indexer Top-512 (16K ctx)", 4096, false);
+  test_indexer_topk("Indexer Top-512 (128K MultiSM)", 32768, false);
+  test_indexer_topk("Indexer Top-512 (128K Shared)", 32768, true);
   test_qknorm_mrope_and_attn("Dense Decode  (KV=517, T=1)", 517, 1, false,
                              false);
   test_qknorm_mrope_and_attn("Dense Verify  (KV=517, T=6)", 517, 6, false,
                              false);
-  test_qknorm_mrope_and_attn("Sparse Verify (KV=517, T=6)", 517, 6, false,
+  test_qknorm_mrope_and_attn("Sparse Verify (KV=517, T=6)", 517, 6, false, true,
+                             false);
+  test_qknorm_mrope_and_attn("Sparse Shared (KV=517, T=6)", 517, 6, false, true,
                              true);
   test_qknorm_mrope_and_attn("Prefill INT8TC (KV=100,T=100)", 100, 100, true,
                              false);

@@ -149,3 +149,14 @@ T=6 时统一展开因子曾导致约 0.12 µs 回退，恢复 Split-K 路径的
 | GDN Verify (RO) | 30L, T=8 | 8.67/L | **7.50/L** | 1.16× | `gdn_verify_kernel<8,32>` 同上 |
 | mHC INT8 PreMix | M=1 / M=6 / M=8 | 22.20 / 22.47 / 23.17 (拆分) | **15.25 / 15.69 / 17.04** | **1.36–1.46×** | `launch_mhc_int8_pre_mix`：`mhc_norm_quant_inject` (`3.94 us`) + `int8_gemv_longk` + 融合 SMEM 量化/INT8 MMA Up/残差加/stream0 拷贝的 `int8_gemv_mma_shortk<true>` (`6.40 us`, `46.3%` DRAM) |
 | Router Fused Top-8 + EP2 | T ≤ 16 | 2 遍写/散射 | **单遍直接散射** | — | `moe_softmax_top8_ep2_permute_fused_kernel` 保留首遍直方图槽位，消除二次全局扫描 |
+
+## 第四轮：跨子层 mHC 融合、GDN Chunk-32 重构与 TC Indexer Shared Sparse Verify
+
+基于第三轮 `ncu` 诊断结果，针对剩余高 ROI 瓶颈完成第四轮优化（全部通过 6 项 CTest 及 `memcheck / racecheck / synccheck` 9/9 零错误/零 hazard 检验，并修复了 `int8_kv_flash_decode_combine_multi_sm_kernel` 中全 CTA `__threadfence()` 与 `combine_sync` 复位竞态）：
+
+| 路径 | 形状 | 优化前 µs | 第四轮 µs | 加速 | 关键改写与 `ncu` 指标 |
+|---|---|---:|---:|---:|---|
+| GDN Chunk-32 Prefill (30L) | T=512 | 6870 (229.0/L) | **3349 (111.65/L)** | **2.05×** | `wy_prep` 4-warp 分治 32×32 下三角求逆 + `float4` V 加载 + 单遍 128 列 `ldmatrix.x4`（`63.36 -> 30.34 us`, barrier stall `33.3% -> 7.9%`, 0 spill）；`state_gemm` `kVB=32` 64 块满波 + 寄存器常驻 FP32 `S[32,128]` + `cp.async.cg` 双缓冲 + 寄存器预取 `q/k` + XOR `ldmatrix.x4`（`127.81 -> 44.80 us`, `2.85×`, `long_scoreboard` `54.9% -> 8.7%`, bank conflicts `-9.3×`, 0 spill） |
+| mHC 跨子层 Post+PreMix | M=1 / M=6 / M=8 | 18.36 / 18.43 / 19.77 | **15.95 / 16.26 / 17.51** | **1.13–1.15×** | `launch_mhc_post_inject_and_pre_mix` 融合 `PostInject(i)` 与 `NormQuantInject(i+1)`（ping-pong 5-CTA 与 in-place 单 CTA），单步 80 子层省去 80 次 `x_hc` 往返与 80 个 Graph 节点（与拆分版逐比特误差 `0.00`）；同时补齐 `M > 8` Prefill 路径（`M=512: 217.3 -> 206.3 us`） |
+| Sparse Verify 128K (10L, Per-Token) | T=6 | 551.6 (同频) | **408.1** | **1.35×** | 新增 `indexer_score_tc_kernel`（`mma.m16n8k32.s32.s8` + `cp.async.cg` + 2 次 shuffle 4-head 归约），打破标量 `__dp4a` 算力墙（`29.0 -> 15.3 us/L`, 0 spill） |
+| Sparse Verify 128K (10L, Shared Union) | T=6 | 551.6 (同频) | **350.5 (~312 boost)** | **1.57×** | `shared_across_tokens` Indexer 联合选块 + `int8_kv_flash_decode_tc_split_kernel<true, false, kMTiles>` 跨 6 个 Verify Token 单次加载 512 个稀疏 KV 块（保留逐 Token 精确因果掩码，128K 下 6 Token 仅 1.27× 单 Token Decode） |

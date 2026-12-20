@@ -84,36 +84,43 @@ Status launch_qknorm_mrope_int8_kv_append(
 // Stage 2 (Long Context > 2048): Sparse Indexer INT8 Scoring + Top-K Block
 // Selection. Always includes the most recent `local_keep_blocks` (e.g. 32 = 128
 // tokens) + highest-scoring historical blocks up to `top_k_blocks` (512).
+// When `shared_across_tokens` is true (MTP Verify T=2..8), pools max score
+// across tokens and outputs a single shared block list [1, top_k_blocks] in
+// ws.selected_blocks for batched shared-block FlashDecoding!
 //   q_idx_i8:     [T, 4, 128] INT8
 //   q_idx_scales: [T, 4] FP32
 //   q_idx_w:      [T, 4] FP32 (per-head indexer weights, nullable -> 1.0)
 //   k_comp_i8:    [num_comp_blocks, 128] INT8 (4-token compressed keys)
 //   k_comp_scale: [num_comp_blocks] FP32
-//   selected_out: [T, top_k_blocks] int32 (compressed block indices)
+//   selected_out: [T (or 1 if shared_across_tokens), top_k_blocks] int32
 Status launch_indexer_topk_blocks(
     const int8_t *q_idx_i8, const float *q_idx_scales, const float *q_idx_w,
     const int8_t *k_comp_i8, const float *k_comp_scale, int32_t num_tokens,
     int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
-    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream);
+    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
+    bool shared_across_tokens = false);
 
-// Stage 3A (Decode T=1 & MTP Verify T=2..8): Split-KV INT8 dp4a FlashDecoding
-// with GQA 8:1 KV-share + Fused Sigmoid Output Gate + Optional Dynamic INT8
-// Quantization for W8A8 o_proj!
-//   page_table:      [max_pages] int32 (logical page -> physical page)
-//   kv_len:          total valid KV tokens (including current T tokens)
-//   selected_blocks: nullable [T, num_selected_blocks] int32; when non-null,
-//                    attends sparsely ONLY to those 4-token compressed blocks!
-//   q_gate:          [T, H_q, D] BF16 (Sigmoid output gate, nullable)
-//   out_bf16:        [T, H_q * D] BF16 (nullable)
-//   out_int8:        [T, H_q * D] INT8 (nullable)
-//   out_scales:      [T] FP32 (required when out_int8 != nullptr)
+// Stage 3A (Decode T=1 & MTP Verify T=2..8): Split-KV Dual-INT8 TC
+// FlashDecoding with GQA 8:1 KV-share + Fused Sigmoid Output Gate + Optional
+// Dynamic INT8 Quantization for W8A8 o_proj!
+//   page_table:             [max_pages] int32 (logical page -> physical page)
+//   kv_len:                 total valid KV tokens (including current T tokens)
+//   selected_blocks:        nullable [T (or 1 if shared_selected_blocks),
+//                           num_selected_blocks] int32; when non-null, attends
+//                           sparsely ONLY to those 4-token compressed blocks!
+//   shared_selected_blocks: when true (and T <= 8), shares selected_blocks[0..]
+//                           across all T verify tokens to load KV cache ONCE!
+//   q_gate:                 [T, H_q, D] BF16 (Sigmoid output gate, nullable)
+//   out_bf16:               [T, H_q * D] BF16 (nullable)
+//   out_int8:               [T, H_q * D] INT8 (nullable)
+//   out_scales:             [T] FP32 (required when out_int8 != nullptr)
 Status launch_int8_kv_flash_decode(
     const int8_t *q_i8, const float *q_scales, const __nv_bfloat16 *q_gate,
     const PagedInt8KvCache &kv, const int32_t *page_table, int32_t kv_len,
     const int32_t *selected_blocks, int32_t num_selected_blocks,
     int32_t num_tokens, __nv_bfloat16 *out_bf16, int8_t *out_int8,
     float *out_scales, SparseAttnWorkspace &ws, const SparseAttnConfig &cfg,
-    cudaStream_t stream);
+    cudaStream_t stream, bool shared_selected_blocks = false);
 
 // Stage 3B (Prefill T >= 16): Causal FlashAttention-2 with sm_86 INT8 Tensor
 // Core QK^T (mma.m16n8k32.s32.s8, 238 TOPS!) + BF16 TC PV + Fused Sigmoid Gate.

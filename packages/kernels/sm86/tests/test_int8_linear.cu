@@ -11,6 +11,7 @@
 
 #include "edgeng/common/cuda_utils.h"
 #include "edgeng/kernels/sm86/int8_linear.h"
+#include "edgeng/kernels/sm86/mhc_router_sample.h"
 
 namespace {
 
@@ -425,12 +426,155 @@ void test_mhc_int8_pre_mix(int m, bool with_bias) {
       with_bias, sim, max_err);
 }
 
+void test_mhc_post_inject_and_pre_mix(int m, bool ping_pong, bool with_peer,
+                                      bool with_shared) {
+  constexpr int H = 8192, D = 2048, R = 256;
+  constexpr float eps = 1e-6f;
+  constexpr float offset = 1.0f;
+  std::mt19937 rng(777 + m * 17 + (ping_pong ? 1 : 0) + (with_peer ? 2 : 0) +
+                   (with_shared ? 4 : 0));
+  std::normal_distribution<float> normal(0.0f, 0.8f);
+  std::uniform_int_distribution<int> weight(-127, 127);
+
+  std::vector<__nv_bfloat16> x(m * H), sub_out(m * D), peer_out(m * D),
+      shared_out(m * D), gamma(H), inject(4 * H), bias(H + R);
+  std::vector<float> prev_alpha(m * 4), gate_logit(m), scales(H + R);
+  std::vector<int8_t> w(2 * R * H);
+  for (auto &v : x)
+    v = __float2bfloat16(normal(rng));
+  for (auto &v : sub_out)
+    v = __float2bfloat16(normal(rng) * 0.5f);
+  for (auto &v : peer_out)
+    v = __float2bfloat16(normal(rng) * 0.5f);
+  for (auto &v : shared_out)
+    v = __float2bfloat16(normal(rng) * 0.5f);
+  for (auto &v : prev_alpha)
+    v = 0.25f + 0.1f * normal(rng);
+  for (auto &v : gate_logit)
+    v = normal(rng);
+  for (auto &v : gamma)
+    v = __float2bfloat16(0.2f * normal(rng));
+  for (auto &v : inject)
+    v = __float2bfloat16(normal(rng) * 0.01f);
+  for (auto &v : bias)
+    v = __float2bfloat16(normal(rng) * 0.05f);
+  for (auto &v : w)
+    v = static_cast<int8_t>(weight(rng));
+  for (int i = 0; i < H + R; ++i)
+    scales[i] = (1.0f + float(i % 8) * 0.05f) * (i < R ? 0.00013f : 0.0007f);
+
+  std::vector<void *> buffers;
+  auto allocate = [&]<typename T>(T *&ptr, size_t n, const T *src = nullptr) {
+    EDGENG_CUDA_ABORT(cudaMalloc(&ptr, n * sizeof(T)));
+    buffers.push_back(ptr);
+    if (src)
+      EDGENG_CUDA_ABORT(
+          cudaMemcpy(ptr, src, n * sizeof(T), cudaMemcpyHostToDevice));
+  };
+
+  __nv_bfloat16 *dx_ref, *dx_in, *dx_out, *d_sub, *d_peer, *d_sh, *dg, *di, *db,
+      *sub_ref, *sub_fused;
+  float *d_pa, *d_gl, *ds, *alpha_ref, *alpha_fused;
+  int8_t *dw;
+  allocate(dx_ref, x.size(), x.data());
+  allocate(dx_in, x.size(), x.data());
+  dx_out = dx_in;
+  if (ping_pong)
+    allocate(dx_out, x.size());
+  allocate(d_sub, sub_out.size(), sub_out.data());
+  allocate(d_peer, peer_out.size(), peer_out.data());
+  allocate(d_sh, shared_out.size(), shared_out.data());
+  allocate(d_pa, prev_alpha.size(), prev_alpha.data());
+  allocate(d_gl, gate_logit.size(), gate_logit.data());
+  allocate(dg, H, gamma.data());
+  allocate(di, 4 * H, inject.data());
+  allocate(db, H + R, bias.data());
+  allocate(dw, w.size(), w.data());
+  allocate(ds, H + R, scales.data());
+  allocate(sub_ref, m * D);
+  allocate(sub_fused, m * D);
+  allocate(alpha_ref, m * 4);
+  allocate(alpha_fused, m * 4);
+
+  Sm86MhcWorkspace ws{};
+  allocate(ws.norm_int8, m * H);
+  allocate(ws.norm_scales, m);
+  allocate(ws.down_bf16, m * R);
+  const Sm86Int8LinearWeights down{R, H, dw, ds, db};
+  const Sm86Int8LinearWeights up{H, R, dw + R * H, ds + R, db + R};
+
+  // Reference: unfused launch_mhc_post_inject + launch_mhc_int8_pre_mix.
+  check(launch_mhc_post_inject(dx_ref, d_sub, with_peer ? d_peer : nullptr,
+                               with_shared ? d_sh : nullptr,
+                               with_shared ? d_gl : nullptr, d_pa, m, D,
+                               nullptr)
+            .is_ok(),
+        "ref post_inject");
+  check(launch_mhc_int8_pre_mix(dx_ref, dg, di, down, up, sub_ref, alpha_ref, m,
+                                eps, offset, ws, nullptr)
+            .is_ok(),
+        "ref pre_mix");
+
+  // Fused cross-sublayer kernel.
+  check(launch_mhc_post_inject_and_pre_mix(
+            dx_in, dx_out, d_sub, with_peer ? d_peer : nullptr,
+            with_shared ? d_sh : nullptr, with_shared ? d_gl : nullptr, d_pa,
+            dg, di, down, up, sub_fused, alpha_fused, m, eps, offset, ws,
+            nullptr)
+            .is_ok(),
+        "fused post_inject_and_pre_mix");
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+
+  std::vector<__nv_bfloat16> h_xref(x.size()), h_xfused(x.size()),
+      h_sref(m * D), h_sfused(m * D);
+  std::vector<float> h_aref(m * 4), h_afused(m * 4);
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_xref.data(), dx_ref, h_xref.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_xfused.data(), dx_out, h_xfused.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_sref.data(), sub_ref, h_sref.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_sfused.data(), sub_fused, h_sfused.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_aref.data(), alpha_ref, h_aref.size() * 4,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_afused.data(), alpha_fused,
+                               h_afused.size() * 4, cudaMemcpyDeviceToHost));
+  for (void *p : buffers)
+    EDGENG_CUDA_ABORT(cudaFree(p));
+
+  float max_x_err = 0.0f, max_s_err = 0.0f, max_a_err = 0.0f;
+  for (size_t i = 0; i < h_xref.size(); ++i)
+    max_x_err = std::max(max_x_err, std::fabs(__bfloat162float(h_xref[i]) -
+                                              __bfloat162float(h_xfused[i])));
+  for (size_t i = 0; i < h_sref.size(); ++i)
+    max_s_err = std::max(max_s_err, std::fabs(__bfloat162float(h_sref[i]) -
+                                              __bfloat162float(h_sfused[i])));
+  for (size_t i = 0; i < h_aref.size(); ++i)
+    max_a_err = std::max(max_a_err, std::fabs(h_aref[i] - h_afused[i]));
+
+  std::printf("[PASS] mHC Fused Post+Pre M=%-2d pp=%d peer=%d sh=%d | "
+              "x_err=%.2e sub_err=%.2e alpha_err=%.2e\n",
+              m, ping_pong, with_peer, with_shared, max_x_err, max_s_err,
+              max_a_err);
+  check(max_x_err <= 0.02f, "fused Post+Pre x_hc mismatch");
+  check(max_s_err <= 0.02f, "fused Post+Pre sub_in mismatch");
+  check(max_a_err <= 1e-4f, "fused Post+Pre alpha_inj mismatch");
+}
+
 } // namespace
 
 int main() {
   test_mhc_int8_pre_mix(1, false);
   test_mhc_int8_pre_mix(6, false);
   test_mhc_int8_pre_mix(8, true);
+  test_mhc_int8_pre_mix(64, true);
+
+  test_mhc_post_inject_and_pre_mix(1, true, true, true);
+  test_mhc_post_inject_and_pre_mix(6, true, true, true);
+  test_mhc_post_inject_and_pre_mix(6, false, true, true);
+  test_mhc_post_inject_and_pre_mix(8, true, false, false);
+  test_mhc_post_inject_and_pre_mix(64, false, true, true);
 
   // 1. Fused RMSNorm + INT8 Quant (H=2048 register-resident & H=8192 mHC).
   test_fused_rmsnorm_quant(8, 2048, false, 1.0f);

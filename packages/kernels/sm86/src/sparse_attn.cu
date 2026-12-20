@@ -265,12 +265,16 @@ constexpr int32_t kIdxScratchStride = 272;
 //   - Coalesced 128-byte global stores via s_scores[8][32]!
 //   - Fuses exact per-token [min, max] reduction over [0 .. hist_end - 1] via
 //     zero-init-compatible uint32 atomicMax into idx_scratch!
-__global__ void __launch_bounds__(256, 4) indexer_score_kernel(
-    const int8_t *__restrict__ q_idx_i8, const float *__restrict__ q_idx_scales,
-    const float *__restrict__ q_idx_w, const int8_t *__restrict__ k_comp_i8,
-    const float *__restrict__ k_comp_scale, float *__restrict__ scores_out,
-    uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
-    int32_t num_comp_blocks, int32_t hist_end) {
+template <bool kSharedUnion = false>
+__global__ void __launch_bounds__(256, 4)
+    indexer_score_kernel(const int8_t *__restrict__ q_idx_i8,
+                         const float *__restrict__ q_idx_scales,
+                         const float *__restrict__ q_idx_w,
+                         const int8_t *__restrict__ k_comp_i8,
+                         const float *__restrict__ k_comp_scale,
+                         float *__restrict__ scores_out,
+                         uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
+                         int32_t num_comp_blocks, int32_t hist_end) {
   constexpr int32_t kSteps = 1; // 32 compressed blocks/CTA -> 4-8 blocks/SM!
   const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..255
   const int32_t warp = tid >> 5;                         // 0..7
@@ -279,11 +283,13 @@ __global__ void __launch_bounds__(256, 4) indexer_score_kernel(
   const int32_t sub_lane = tid & 7;                      // 0..7
   const int32_t cta_blk_base = static_cast<int32_t>(blockIdx.x) * (32 * kSteps);
 
-  // Preload all 4 steps of k_comp_i8 (4x uint4 = 64B/lane -> hides DRAM!).
+  // Preload all steps of k_comp_i8 (uint4/lane -> hides DRAM!).
   uint4 k16[kSteps];
   float ks[kSteps];
+  float best_union[kSteps];
 #pragma unroll
   for (int s = 0; s < kSteps; ++s) {
+    best_union[s] = -1.0f;
     const int32_t blk = cta_blk_base + s * 32 + sub_id;
     if (blk < num_comp_blocks) {
       k16[s] = __ldg(reinterpret_cast<const uint4 *>(
@@ -355,44 +361,307 @@ __global__ void __launch_bounds__(256, 4) indexer_score_kernel(
             }
           }
           if (sub_lane == 0) {
-            s_scores[t][sub_id] = total_score;
+            if constexpr (kSharedUnion) {
+              best_union[s] = fmaxf(best_union[s], total_score);
+            } else {
+              s_scores[t][sub_id] = total_score;
+            }
           }
         }
       }
-      __syncthreads();
+      if constexpr (!kSharedUnion) {
+        __syncthreads();
 
-      // Warp `warp` (0..chunk_t-1) stores 32 coalesced floats & tracks min/max!
-      if (warp < chunk_t && (blk_base + lane) < num_comp_blocks) {
-        const float sc = s_scores[warp][lane];
-        scores_out[static_cast<size_t>(tok_base + warp) * num_comp_blocks +
-                   blk_base + lane] = sc;
+        // Warp `warp` (0..chunk_t-1) stores 32 coalesced floats & tracks
+        // min/max!
+        if (warp < chunk_t && (blk_base + lane) < num_comp_blocks) {
+          const float sc = s_scores[warp][lane];
+          scores_out[static_cast<size_t>(tok_base + warp) * num_comp_blocks +
+                     blk_base + lane] = sc;
+          if (blk_base + lane < hist_end) {
+            t_min = fminf(t_min, sc);
+            t_max = fmaxf(t_max, sc);
+          }
+        }
+        if (s + 1 < kSteps) {
+          __syncthreads();
+        }
+      }
+    }
+
+    // Fused 1-atomic-per-CTA global [min, max] update (non-negative float)!
+    if constexpr (!kSharedUnion) {
+      if (idx_scratch != nullptr && warp < chunk_t) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          t_min = fminf(t_min, __shfl_xor_sync(0xFFFFFFFFu, t_min, offset));
+          t_max = fmaxf(t_max, __shfl_xor_sync(0xFFFFFFFFu, t_max, offset));
+        }
+        if (lane == 0 && t_max >= 0.0f) {
+          const size_t sb =
+              static_cast<size_t>(tok_base + warp) * kIdxScratchStride;
+          const uint32_t inv_min = 0x7F7FFFFFu - __float_as_uint(t_min);
+          atomicMax(&idx_scratch[sb + 256], inv_min);
+          atomicMax(&idx_scratch[sb + 257], __float_as_uint(t_max));
+        }
+      }
+    }
+    if (tok_base + 8 < num_tokens) {
+      __syncthreads();
+    }
+  }
+
+  if constexpr (kSharedUnion) {
+    float u_min = FLT_MAX;
+    float u_max = -1.0f;
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      const int32_t blk_base = cta_blk_base + s * 32;
+      if (sub_lane == 0 && (blk_base + sub_id) < num_comp_blocks) {
+        s_scores[0][sub_id] = fmaxf(0.0f, best_union[s]);
+      }
+      __syncthreads();
+      if (warp == 0 && (blk_base + lane) < num_comp_blocks) {
+        const float sc = s_scores[0][lane];
+        scores_out[blk_base + lane] = sc;
         if (blk_base + lane < hist_end) {
-          t_min = fminf(t_min, sc);
-          t_max = fmaxf(t_max, sc);
+          u_min = fminf(u_min, sc);
+          u_max = fmaxf(u_max, sc);
         }
       }
       if (s + 1 < kSteps) {
         __syncthreads();
       }
     }
-
-    // Fused 1-atomic-per-CTA global [min, max] update (non-negative float)!
-    if (idx_scratch != nullptr && warp < chunk_t) {
+    if (idx_scratch != nullptr && warp == 0) {
 #pragma unroll
       for (int offset = 16; offset > 0; offset >>= 1) {
-        t_min = fminf(t_min, __shfl_xor_sync(0xFFFFFFFFu, t_min, offset));
-        t_max = fmaxf(t_max, __shfl_xor_sync(0xFFFFFFFFu, t_max, offset));
+        u_min = fminf(u_min, __shfl_xor_sync(0xFFFFFFFFu, u_min, offset));
+        u_max = fmaxf(u_max, __shfl_xor_sync(0xFFFFFFFFu, u_max, offset));
       }
-      if (lane == 0 && t_max >= 0.0f) {
-        const size_t sb =
-            static_cast<size_t>(tok_base + warp) * kIdxScratchStride;
-        const uint32_t inv_min = 0x7F7FFFFFu - __float_as_uint(t_min);
-        atomicMax(&idx_scratch[sb + 256], inv_min);
-        atomicMax(&idx_scratch[sb + 257], __float_as_uint(t_max));
+      if (lane == 0 && u_max >= 0.0f) {
+        const uint32_t inv_min = 0x7F7FFFFFu - __float_as_uint(u_min);
+        atomicMax(&idx_scratch[256], inv_min);
+        atomicMax(&idx_scratch[257], __float_as_uint(u_max));
       }
     }
-    if (tok_base + 8 < num_tokens) {
-      __syncthreads();
+  }
+}
+
+// INT8 Tensor Core Indexer Scoring (mma.m16n8k32.s32.s8, 238 TOPS!) for
+// T <= 8 (Decode T=1 & MTP Verify T=2..8, both per-token and shared-union!).
+// Replaces compute-bound scalar __dp4a (~29 us @ 128K T=6) with DRAM-bound
+// Tensor Core scoring (~7-9 us @ 128K) + 2-shuffle 4-head reduction!
+template <bool kSharedUnion, int32_t kMTiles>
+__global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
+    const int8_t *__restrict__ q_idx_i8, const float *__restrict__ q_idx_scales,
+    const float *__restrict__ q_idx_w, const int8_t *__restrict__ k_comp_i8,
+    const float *__restrict__ k_comp_scale, float *__restrict__ scores_out,
+    uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
+    int32_t num_comp_blocks, int32_t hist_end) {
+  constexpr int32_t kM = kMTiles * 16; // 16 (T<=4) or 32 (T=5..8)
+  constexpr int32_t kN = 64;           // 64 compressed blocks/CTA
+  constexpr int32_t kK = 128;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..127
+  const int32_t warp_id = tid >> 5;                      // 0..3
+  const int32_t lane = tid & 31;
+  const int32_t group_id = lane >> 2; // 0..7
+  const int32_t tid_g = lane & 3;     // 0..3
+  const int32_t blk_base = static_cast<int32_t>(blockIdx.x) * kN;
+
+  __shared__ alignas(16) int8_t s_Q[kM * kK]; // 2..4 KB (swizzle c ^ (r & 7))
+  __shared__ alignas(16) int8_t s_K[kN * kK]; // 8 KB    (swizzle c ^ (r & 7))
+  __shared__ float s_qs[kM];
+  __shared__ float s_qw[kM];
+  __shared__ float s_ks[kN];
+  __shared__ float s_scores[kSharedUnion ? 1 : 8][kN];
+
+  const uint32_t sQ_u32 = smem_u32(s_Q);
+  const uint32_t sK_u32 = smem_u32(s_K);
+
+  // 1. Async-load Q_idx [kM, 128] and K_comp [64, 128] via cp.async.cg!
+  for (int32_t idx = tid; idx < kM * (kK / 16); idx += 128) {
+    const int32_t r = idx >> 3;
+    const int32_t c = idx & 7;
+    const int32_t sw_c = c ^ (r & 7);
+    const int32_t tok = r >> 2;
+    if (tok < num_tokens) {
+      cp_async_cg_16(sQ_u32 + static_cast<uint32_t>(r * kK + (sw_c << 4)),
+                     q_idx_i8 + static_cast<size_t>(r) * kK + (c << 4));
+    } else {
+      *reinterpret_cast<uint4 *>(s_Q + r * kK + (sw_c << 4)) =
+          make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  if (tid < kM) {
+    const int32_t tok = tid >> 2;
+    if (tok < num_tokens) {
+      s_qs[tid] = __ldg(q_idx_scales + tid);
+      s_qw[tid] = (q_idx_w != nullptr) ? __ldg(q_idx_w + tid) : 1.0f;
+    } else {
+      s_qs[tid] = 0.0f;
+      s_qw[tid] = 0.0f;
+    }
+  }
+#pragma unroll
+  for (int step = 0; step < 4; ++step) {
+    const int32_t idx = step * 128 + tid;
+    const int32_t r = idx >> 3;
+    const int32_t c = idx & 7;
+    const int32_t sw_c = c ^ (r & 7);
+    const int32_t blk = blk_base + r;
+    if (blk < num_comp_blocks) {
+      cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kK + (sw_c << 4)),
+                     k_comp_i8 + static_cast<size_t>(blk) * kK + (c << 4));
+    } else {
+      *reinterpret_cast<uint4 *>(s_K + r * kK + (sw_c << 4)) =
+          make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  if (tid < kN) {
+    const int32_t blk = blk_base + tid;
+    s_ks[tid] = (blk < num_comp_blocks) ? __ldg(k_comp_scale + blk) : 0.0f;
+  }
+  cp_async_commit();
+  cp_async_wait<0>();
+  __syncthreads();
+
+  // 2. INT8 Tensor Core Q_idx @ K_comp^T (only 4 k-steps of 32 INT8s!).
+  const int32_t n_off = warp_id * 16;
+  const int32_t a_lane_r = lane & 15;
+  const int32_t a_lane_c = lane >> 4;
+  const int32_t b_lane_r = n_off + (((lane >> 4) << 3) | (lane & 7));
+  const int32_t b_lane_c = (lane >> 3) & 1;
+
+  int32_t acc[kMTiles][2][4];
+#pragma unroll
+  for (int mi = 0; mi < kMTiles; ++mi) {
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+      acc[mi][ni][0] = 0;
+      acc[mi][ni][1] = 0;
+      acc[mi][ni][2] = 0;
+      acc[mi][ni][3] = 0;
+    }
+  }
+
+#pragma unroll
+  for (int k_step = 0; k_step < 4; ++k_step) {
+    const int32_t c_base = k_step << 1;
+    uint32_t b4[4];
+    ldmatrix_x4_attn(
+        b4, sK_u32 + static_cast<uint32_t>(
+                         b_lane_r * kK +
+                         (((c_base | b_lane_c) ^ (b_lane_r & 7)) << 4)));
+    const uint32_t b0[2] = {b4[0], b4[1]};
+    const uint32_t b1[2] = {b4[2], b4[3]};
+#pragma unroll
+    for (int mi = 0; mi < kMTiles; ++mi) {
+      const int32_t ar = mi * 16 + a_lane_r;
+      uint32_t a4[4];
+      ldmatrix_x4_attn(
+          a4, sQ_u32 + static_cast<uint32_t>(
+                           ar * kK + (((c_base | a_lane_c) ^ (ar & 7)) << 4)));
+      mma_m16n8k32_s32_s8(acc[mi][0], a4, b0, acc[mi][0]);
+      mma_m16n8k32_s32_s8(acc[mi][1], a4, b1, acc[mi][1]);
+    }
+  }
+
+  // 3. Fused ReLU + 2-shuffle 4-head sum (group_id & 3 = head 0..3!).
+  float best_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int ni = 0; ni < 2; ++ni) {
+#pragma unroll
+    for (int co = 0; co < 2; ++co) {
+      const int32_t col = n_off + ni * 8 + (tid_g << 1) + co;
+      const float ks_v = s_ks[col];
+#pragma unroll
+      for (int mi = 0; mi < kMTiles; ++mi) {
+        const int32_t r_top = mi * 16 + group_id;
+        const int32_t r_bot = r_top + 8;
+        float v_top =
+            s_qw[r_top] * fmaxf(0.0f, static_cast<float>(acc[mi][ni][co]) *
+                                          (s_qs[r_top] * ks_v));
+        float v_bot =
+            s_qw[r_bot] * fmaxf(0.0f, static_cast<float>(acc[mi][ni][2 + co]) *
+                                          (s_qs[r_bot] * ks_v));
+        v_top += __shfl_xor_sync(0xFFFFFFFFu, v_top, 4);
+        v_top += __shfl_xor_sync(0xFFFFFFFFu, v_top, 8);
+        v_bot += __shfl_xor_sync(0xFFFFFFFFu, v_bot, 4);
+        v_bot += __shfl_xor_sync(0xFFFFFFFFu, v_bot, 8);
+        if constexpr (kSharedUnion) {
+          float mv = fmaxf(v_top, v_bot);
+          mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 16));
+          best_u[ni * 2 + co] = fmaxf(best_u[ni * 2 + co], mv);
+        } else {
+          if ((group_id & 3) == 0) {
+            const int32_t t_top = mi * 4 + (group_id >> 2);
+            const int32_t t_bot = t_top + 2;
+            if (t_top < num_tokens)
+              s_scores[t_top][col] = v_top;
+            if (t_bot < num_tokens)
+              s_scores[t_bot][col] = v_bot;
+          }
+        }
+      }
+      if constexpr (kSharedUnion) {
+        if (group_id == 0) {
+          s_scores[0][col] = best_u[ni * 2 + co];
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // 4. Coalesced 256B stores + fused [min, max] atomicMax into idx_scratch!
+  if constexpr (kSharedUnion) {
+    if (tid < kN) {
+      const int32_t blk = blk_base + tid;
+      float sc = 0.0f;
+      if (blk < num_comp_blocks) {
+        sc = s_scores[0][tid];
+        scores_out[blk] = sc;
+      }
+      if (idx_scratch != nullptr) {
+        float wmin = (blk < hist_end) ? sc : FLT_MAX;
+        float wmax = (blk < hist_end) ? sc : -1.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          wmin = fminf(wmin, __shfl_xor_sync(0xFFFFFFFFu, wmin, offset));
+          wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, offset));
+        }
+        if (lane == 0 && wmax >= 0.0f) {
+          atomicMax(&idx_scratch[256], 0x7F7FFFFFu - __float_as_uint(wmin));
+          atomicMax(&idx_scratch[257], __float_as_uint(wmax));
+        }
+      }
+    }
+  } else {
+    // 2 warps per token row (32 cols/warp) -> 2 tokens per pass across 4 warps!
+    const int32_t half_blk = (warp_id & 1) * 32 + lane;
+    const int32_t blk = blk_base + half_blk;
+    for (int32_t t = (warp_id >> 1); t < num_tokens; t += 2) {
+      float sc = 0.0f;
+      if (blk < num_comp_blocks) {
+        sc = s_scores[t][half_blk];
+        scores_out[static_cast<size_t>(t) * num_comp_blocks + blk] = sc;
+      }
+      if (idx_scratch != nullptr) {
+        float wmin = (blk < hist_end) ? sc : FLT_MAX;
+        float wmax = (blk < hist_end) ? sc : -1.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          wmin = fminf(wmin, __shfl_xor_sync(0xFFFFFFFFu, wmin, offset));
+          wmax = fmaxf(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, offset));
+        }
+        if (lane == 0 && wmax >= 0.0f) {
+          const size_t sb = static_cast<size_t>(t) * kIdxScratchStride;
+          atomicMax(&idx_scratch[sb + 256],
+                    0x7F7FFFFFu - __float_as_uint(wmin));
+          atomicMax(&idx_scratch[sb + 257], __float_as_uint(wmax));
+        }
+      }
     }
   }
 }
@@ -998,7 +1267,7 @@ __global__ void __launch_bounds__(512, 1)
 //   - Sparse Decode/Verify: IsSparse=true, kMTiles=1 (per-token Top-K blocks).
 //   - Normalized FP16 split_o + multi-SM Combine/Gate/Atomic-Last-CTA Quant!
 // ============================================================================
-template <bool IsSparse, int32_t kMTiles>
+template <bool IsSparse, bool PerTokenGrid, int32_t kMTiles>
 __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
     int8_kv_flash_decode_tc_split_kernel(
         const int8_t *__restrict__ q_i8, const float *__restrict__ q_scales,
@@ -1017,11 +1286,9 @@ __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
   constexpr float kLog2e = 1.4426950408889634074f;
 
   const int32_t split_id = static_cast<int32_t>(blockIdx.x);
-  const bool per_token_grid = IsSparse || (gridDim.y > 1u);
-  const int32_t tok_base =
-      per_token_grid ? static_cast<int32_t>(blockIdx.y) : 0;
+  const int32_t tok_base = PerTokenGrid ? static_cast<int32_t>(blockIdx.y) : 0;
   const int32_t h_kv = static_cast<int32_t>(blockIdx.z);
-  const int32_t num_q_rows = per_token_grid ? 8 : (num_tokens * 8);
+  const int32_t num_q_rows = PerTokenGrid ? 8 : (num_tokens * 8);
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
@@ -1573,6 +1840,8 @@ __global__ void __launch_bounds__(256, 4)
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     if (lane == 0)
       s_red[warp] = mx;
+    // Flush ALL 256 threads' bf16_dst stores to L2 before signaling completion!
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
       float hmax = 0.0f;
@@ -1584,17 +1853,19 @@ __global__ void __launch_bounds__(256, 4)
       __threadfence();
       const uint32_t done = atomicAdd(&combine_sync[tok * 2 + 1], 1u) + 1u;
       s_is_last = (static_cast<int32_t>(done) == H_q) ? 1 : 0;
-    }
-    __syncthreads();
-
-    if (s_is_last) {
-      const float gmax =
-          __uint_as_float(ld_global_cg_u32(&combine_sync[tok * 2 + 0]));
-      if (tid == 0) {
+      if (s_is_last) {
+        const float gmax =
+            __uint_as_float(ld_global_cg_u32(&combine_sync[tok * 2 + 0]));
+        s_red[0] = gmax;
         combine_sync[tok * 2 + 0] = 0u;
         combine_sync[tok * 2 + 1] = 0u;
         out_scales[tok] = (gmax > 1e-8f) ? (gmax / 127.0f) : 1.0f;
       }
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+      const float gmax = s_red[0];
       const float inv_scale = (gmax > 1e-8f) ? (127.0f / gmax) : 0.0f;
       const int32_t hidden = H_q * kD;
       const size_t tok_base = static_cast<size_t>(tok) * hidden;
@@ -2309,7 +2580,8 @@ Status launch_indexer_topk_blocks(
     const int8_t *q_idx_i8, const float *q_idx_scales, const float *q_idx_w,
     const int8_t *k_comp_i8, const float *k_comp_scale, int32_t num_tokens,
     int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
-    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream) {
+    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
+    bool shared_across_tokens) {
   if (num_tokens <= 0 || num_comp_blocks <= 0)
     return Status::ok();
   if (cfg.indexer_n_heads != 4 || cfg.indexer_head_dim != 128) {
@@ -2319,6 +2591,8 @@ Status launch_indexer_topk_blocks(
     return Status::error(-1, "num_comp_blocks exceeds workspace capacity");
   }
 
+  const bool shared_union = shared_across_tokens && (num_tokens > 1);
+  const int32_t out_rows = shared_union ? 1 : num_tokens;
   const int32_t keep_local = std::min(local_keep_blocks, top_k_blocks);
   const int32_t hist_end = std::max(0, num_comp_blocks - keep_local);
   const int32_t hist_k = std::max(0, top_k_blocks - keep_local);
@@ -2326,11 +2600,47 @@ Status launch_indexer_topk_blocks(
       (ws.idx_scratch != nullptr && num_comp_blocks > top_k_blocks &&
        hist_k > 0 && hist_end > 8192);
 
-  const int32_t sblocks = (num_comp_blocks + 31) / 32;
-  indexer_score_kernel<<<sblocks, 256, 0, stream>>>(
-      q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale, ws.idx_scores,
-      use_multi_sm ? ws.idx_scratch : nullptr, num_tokens, num_comp_blocks,
-      hist_end);
+  uint32_t *score_scratch = use_multi_sm ? ws.idx_scratch : nullptr;
+  if (num_tokens <= 8 && num_tokens >= 2) {
+    // INT8 Tensor Core Indexer Scoring (238 TOPS!) for MTP Verify T=2..8!
+    const int32_t tc_blocks = (num_comp_blocks + 63) / 64;
+    if (shared_union) {
+      if (num_tokens <= 4) {
+        indexer_score_tc_kernel<true, 1><<<tc_blocks, 128, 0, stream>>>(
+            q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
+            hist_end);
+      } else {
+        indexer_score_tc_kernel<true, 2><<<tc_blocks, 128, 0, stream>>>(
+            q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
+            hist_end);
+      }
+    } else {
+      if (num_tokens <= 4) {
+        indexer_score_tc_kernel<false, 1><<<tc_blocks, 128, 0, stream>>>(
+            q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
+            hist_end);
+      } else {
+        indexer_score_tc_kernel<false, 2><<<tc_blocks, 128, 0, stream>>>(
+            q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
+            hist_end);
+      }
+    }
+  } else {
+    const int32_t sblocks = (num_comp_blocks + 31) / 32;
+    if (shared_union) {
+      indexer_score_kernel<true><<<sblocks, 256, 0, stream>>>(
+          q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+          ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end);
+    } else {
+      indexer_score_kernel<false><<<sblocks, 256, 0, stream>>>(
+          q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+          ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end);
+    }
+  }
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   if (use_multi_sm) {
@@ -2338,7 +2648,7 @@ Status launch_indexer_topk_blocks(
     constexpr int32_t kChunkSize = 1024;
     const int32_t num_chunks = (hist_end + kChunkSize - 1) / kChunkSize;
     dim3 hgrid(static_cast<unsigned int>(num_chunks),
-               static_cast<unsigned int>(num_tokens));
+               static_cast<unsigned int>(out_rows));
     indexer_hist_multi_sm_kernel<<<hgrid, 256, 0, stream>>>(
         ws.idx_scores, ws.idx_scratch, num_comp_blocks, hist_end, hist_k,
         kChunkSize, num_chunks);
@@ -2352,15 +2662,15 @@ Status launch_indexer_topk_blocks(
   }
 
   if (hist_end <= 8192) {
-    indexer_topk_hist_kernel<4><<<num_tokens, 512, 0, stream>>>(
+    indexer_topk_hist_kernel<4><<<out_rows, 512, 0, stream>>>(
         ws.idx_scores, ws.selected_blocks, num_comp_blocks, top_k_blocks,
         local_keep_blocks);
   } else if (hist_end <= 32768) {
-    indexer_topk_hist_kernel<16><<<num_tokens, 512, 0, stream>>>(
+    indexer_topk_hist_kernel<16><<<out_rows, 512, 0, stream>>>(
         ws.idx_scores, ws.selected_blocks, num_comp_blocks, top_k_blocks,
         local_keep_blocks);
   } else {
-    indexer_topk_hist_kernel<0><<<num_tokens, 512, 0, stream>>>(
+    indexer_topk_hist_kernel<0><<<out_rows, 512, 0, stream>>>(
         ws.idx_scores, ws.selected_blocks, num_comp_blocks, top_k_blocks,
         local_keep_blocks);
   }
@@ -2374,7 +2684,7 @@ Status launch_int8_kv_flash_decode(
     const int32_t *selected_blocks, int32_t num_selected_blocks,
     int32_t num_tokens, __nv_bfloat16 *out_bf16, int8_t *out_int8,
     float *out_scales, SparseAttnWorkspace &ws, const SparseAttnConfig &cfg,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool shared_selected_blocks) {
   if (num_tokens <= 0 || kv_len <= 0)
     return Status::ok();
   if (cfg.head_dim != 256 || (cfg.num_q_heads / cfg.num_kv_heads) != 8) {
@@ -2391,45 +2701,59 @@ Status launch_int8_kv_flash_decode(
   __half *split_o_f16 = reinterpret_cast<__half *>(ws.split_o);
   int32_t num_splits = 1;
 
-  if (!is_sparse && num_tokens <= 8) {
+  const bool batched_shared =
+      (num_tokens <= 8) && (!is_sparse || shared_selected_blocks);
+
+  if (batched_shared) {
     // Unified Dual-INT8 Tensor Core Split-KV Decode (T=1) & Batched Verify
-    // (T=2..8): loads KV cache ONCE for all T verify tokens!
-    // Target 32-64 splits (1-2 tiles/split @ 2K -> full 68-SM saturation!).
+    // (T=2..8, Dense OR Shared-Block Sparse!): loads KV ONCE for all T tokens!
     const int32_t target_splits =
         std::max(16, (64 + cfg.num_kv_heads - 1) / cfg.num_kv_heads);
     num_splits = std::min({target_splits, total_tiles, ws.max_splits});
     dim3 grid(static_cast<unsigned int>(num_splits), 1u,
               static_cast<unsigned int>(cfg.num_kv_heads));
     const int32_t m_tiles = (num_tokens * 8 + 15) / 16;
-    if (m_tiles == 1) {
-      int8_kv_flash_decode_tc_split_kernel<false, 1><<<grid, 128, 0, stream>>>(
-          q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-          page_table, nullptr, 0, kv_len, num_tokens, num_splits,
-          cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
-          ws.split_m, ws.split_l);
-    } else if (m_tiles == 2) {
-      int8_kv_flash_decode_tc_split_kernel<false, 2><<<grid, 256, 0, stream>>>(
-          q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-          page_table, nullptr, 0, kv_len, num_tokens, num_splits,
-          cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
-          ws.split_m, ws.split_l);
-    } else if (m_tiles == 3) {
-      int8_kv_flash_decode_tc_split_kernel<false, 3><<<grid, 384, 0, stream>>>(
-          q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-          page_table, nullptr, 0, kv_len, num_tokens, num_splits,
-          cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
-          ws.split_m, ws.split_l);
+    auto dispatch_batched = [&]<bool kSp>() {
+      const int32_t *sb = kSp ? selected_blocks : nullptr;
+      const int32_t nsb = kSp ? num_selected_blocks : 0;
+      if (m_tiles == 1) {
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 1>
+            <<<grid, 128, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+      } else if (m_tiles == 2) {
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 2>
+            <<<grid, 256, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+      } else if (m_tiles == 3) {
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 3>
+            <<<grid, 384, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+      } else {
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 4>
+            <<<grid, 512, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+      }
+    };
+    if (is_sparse) {
+      dispatch_batched.template operator()<true>();
     } else {
-      int8_kv_flash_decode_tc_split_kernel<false, 4><<<grid, 512, 0, stream>>>(
-          q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-          page_table, nullptr, 0, kv_len, num_tokens, num_splits,
-          cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
-          ws.split_m, ws.split_l);
+      dispatch_batched.template operator()<false>();
     }
   } else {
-    // Sparse Decode (T=1) & Sparse Verify (T=2..8) on Dual-INT8 Tensor Core!
-    // Align total blocks to 68-SM waves (e.g. T=1 -> 64 splits = 1 wave;
-    // T=6 -> 22 splits = 132 blocks = 2 full balanced waves of 2 blocks/SM!).
+    // Per-token Sparse Decode (T=1) & Per-token Sparse Verify (T=2..8) on
+    // Dual-INT8 Tensor Core!
     const int32_t groups = num_tokens * cfg.num_kv_heads;
     int32_t target_splits =
         (num_tokens == 1) ? (64 / cfg.num_kv_heads) : (136 / groups);
@@ -2440,17 +2764,19 @@ Status launch_int8_kv_flash_decode(
               static_cast<unsigned int>(num_tokens),
               static_cast<unsigned int>(cfg.num_kv_heads));
     if (is_sparse) {
-      int8_kv_flash_decode_tc_split_kernel<true, 1><<<grid, 128, 0, stream>>>(
-          q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-          page_table, selected_blocks, num_selected_blocks, kv_len, num_tokens,
-          num_splits, cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale,
-          split_o_f16, ws.split_m, ws.split_l);
+      int8_kv_flash_decode_tc_split_kernel<true, true, 1>
+          <<<grid, 128, 0, stream>>>(
+              q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
+              page_table, selected_blocks, num_selected_blocks, kv_len,
+              num_tokens, num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+              cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
     } else {
-      int8_kv_flash_decode_tc_split_kernel<false, 1><<<grid, 128, 0, stream>>>(
-          q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-          page_table, nullptr, 0, kv_len, num_tokens, num_splits,
-          cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
-          ws.split_m, ws.split_l);
+      int8_kv_flash_decode_tc_split_kernel<false, true, 1>
+          <<<grid, 128, 0, stream>>>(
+              q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
+              page_table, nullptr, 0, kv_len, num_tokens, num_splits,
+              cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
+              ws.split_m, ws.split_l);
     }
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());

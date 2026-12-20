@@ -628,6 +628,8 @@ Status DFlash2RankRuntime::init_runtime(
                                            kT * kernels::sm86::kDFlash2MaxTopK);
   ws.unary_logits = arena_alloc_typed<float>(
       scratch_arena, kT * kernels::sm86::kDFlash2MaxTopK);
+  ws.q_rows = arena_alloc_typed<float>(scratch_arena,
+                                       kT * kernels::sm86::kDFlash2MaxTopK);
   ws.edge_scores = arena_alloc_typed<float>(
       scratch_arena,
       kT * kernels::sm86::kDFlash2MaxTopK * kernels::sm86::kDFlash2MaxTopK);
@@ -813,7 +815,7 @@ Status DFlash2RankRuntime::draft_step(
     const DFlash2PacketExchanger &pkt_exchanger, ICommunicator *comm,
     const kernels::sm86::Int8LinearWorkspace *lin_ws, const float *d_rand_u,
     float temperature, int32_t *d_draft_tokens_out, float *d_draft_probs_out,
-    cudaStream_t stream) {
+    cudaStream_t stream, const float *d_temperatures) {
   if (!active || batch_size <= 0 || block_size < 2)
     return Status::ok();
 
@@ -1027,7 +1029,7 @@ Status DFlash2RankRuntime::draft_step(
       p0, p1, blk_h_sel, d_anchor_tokens, codebooks.pred_device_ptr(),
       codebooks.succ_device_ptr(), d_rand_u, batch_size, gamma,
       cfg.selector_rank, cfg.selector_top_k, cfg.output_multiplier, temperature,
-      ws, d_draft_tokens_out, d_draft_probs_out, stream);
+      ws, d_draft_tokens_out, d_draft_probs_out, stream, d_temperatures);
 }
 
 } // namespace edgeng::models::qwen4_moe

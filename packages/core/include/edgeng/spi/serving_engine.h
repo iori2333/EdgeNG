@@ -128,6 +128,8 @@ struct BatchedStepItem {
   int32_t slot_id = 0;
   float temperature = 0.0f;
   int32_t mtp_k = 0;
+  float top_p = 1.0f;
+  int32_t top_k = 0;
 };
 
 // Model-specific serving backend SPI implemented in packages/models/<model>/.
@@ -164,18 +166,18 @@ public:
                               const std::vector<int32_t> &prompt_ids,
                               const std::vector<OwnedImageInput> &images,
                               float temperature, uint64_t seed,
-                              BackendStepOutput &out) {
+                              BackendStepOutput &out, float /*top_p*/ = 1.0f,
+                              int32_t /*top_k*/ = 0) {
     return prefill(prompt_ids, images, temperature, seed, out);
   }
   // Optional chunked-prefill SPI for interleaving long cold prefills with
   // active decode batches (eliminates multi-second HoL stalls on streaming
   // requests while keeping single-request and warm-cache waves full-speed).
   virtual bool supports_chunked_prefill() const { return false; }
-  virtual Status
-  begin_prefill_slot(int32_t /*slot_id*/,
-                     const std::vector<int32_t> & /*prompt_ids*/,
-                     const std::vector<OwnedImageInput> & /*images*/,
-                     float /*temperature*/, uint64_t /*seed*/) {
+  virtual Status begin_prefill_slot(
+      int32_t /*slot_id*/, const std::vector<int32_t> & /*prompt_ids*/,
+      const std::vector<OwnedImageInput> & /*images*/, float /*temperature*/,
+      uint64_t /*seed*/, float /*top_p*/ = 1.0f, int32_t /*top_k*/ = 0) {
     return Status::error(-1, "Chunked prefill not supported by backend");
   }
   virtual Status step_prefill_slot(int32_t /*slot_id*/, int32_t /*max_chunks*/,
@@ -186,7 +188,9 @@ public:
   }
   virtual Status force_tokens_slot(int32_t /*slot_id*/,
                                    const std::vector<int32_t> &tokens,
-                                   float temperature, BackendStepOutput &out) {
+                                   float temperature, BackendStepOutput &out,
+                                   float /*top_p*/ = 1.0f,
+                                   int32_t /*top_k*/ = 0) {
     return force_tokens(tokens, temperature, out);
   }
   virtual Status step_batch(const std::vector<BatchedStepItem> &items,

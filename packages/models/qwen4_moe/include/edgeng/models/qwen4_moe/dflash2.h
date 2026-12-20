@@ -261,10 +261,10 @@ struct DFlash2RankRuntime {
       const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream);
 
   // Executes one complete parallel DFlash2 draft pass (`B * block_size` tokens)
-  // and writes `B * (block_size - 1)` proposed draft tokens + probabilities to
-  // `d_draft_tokens_out` and `d_draft_probs_out`.
-  // 100% CUDA Graph capturable (reads `d_anchor_tokens` and `d_prefix_lens` on
-  // device).
+  // and writes `B * (block_size - 1)` proposed draft tokens + probabilities
+  // (plus full sparse `ws.cand_ids` / `ws.q_rows` for unbiased verify
+  // rejection sampling). 100% CUDA Graph capturable (reads `d_anchor_tokens`,
+  // `d_prefix_lens`, and optional `d_temperatures` on device).
   Status
   draft_step(int32_t batch_size, int32_t block_size,
              const __nv_bfloat16 *embed_table_uva,
@@ -280,7 +280,7 @@ struct DFlash2RankRuntime {
              const kernels::sm86::Int8LinearWorkspace *lin_ws,
              const float *d_rand_u, float temperature,
              int32_t *d_draft_tokens_out, float *d_draft_probs_out,
-             cudaStream_t stream);
+             cudaStream_t stream, const float *d_temperatures = nullptr);
 };
 
 } // namespace edgeng::models::qwen4_moe

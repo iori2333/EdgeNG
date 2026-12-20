@@ -460,8 +460,9 @@ public:
   edgeng::Status prefill_slot(int32_t slot_id,
                               const std::vector<int32_t> &prompt_ids,
                               const std::vector<edgeng::OwnedImageInput> &,
-                              float, uint64_t,
-                              edgeng::BackendStepOutput &out) override {
+                              float, uint64_t, edgeng::BackendStepOutput &out,
+                              float /*top_p*/ = 1.0f,
+                              int32_t /*top_k*/ = 0) override {
     out.token_ids = {100 + slot_id};
     out.cached_tokens = static_cast<int32_t>(prompt_ids.size()) - 1;
     out.elapsed_ms = 0.5;
@@ -543,7 +544,8 @@ public:
   edgeng::Status
   begin_prefill_slot(int32_t slot_id, const std::vector<int32_t> &prompt_ids,
                      const std::vector<edgeng::OwnedImageInput> &, float,
-                     uint64_t) override {
+                     uint64_t, float /*top_p*/ = 1.0f,
+                     int32_t /*top_k*/ = 0) override {
     // 1 chunk per 4 tokens (min 1) so long prompts require multiple chunks.
     chunks_left_[slot_id] =
         std::max(1, static_cast<int32_t>((prompt_ids.size() + 3) / 4));

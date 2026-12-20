@@ -48,9 +48,19 @@ def _opt_float(body: dict[str, Any], key: str, default: float) -> float:
     return float(val) if val is not None else default
 
 
+def _opt_float_or_none(body: dict[str, Any], key: str) -> float | None:
+    val = body.get(key)
+    return float(val) if val is not None else None
+
+
 def _opt_int(body: dict[str, Any], key: str, default: int) -> int:
     val = body.get(key)
     return int(val) if val is not None else default
+
+
+def _opt_int_or_none(body: dict[str, Any], key: str) -> int | None:
+    val = body.get(key)
+    return int(val) if val is not None else None
 
 
 def _anthropic_error(status_code: int, err_type: str, message: str) -> JSONResponse:
@@ -283,8 +293,8 @@ def parse_anthropic_request(body: dict[str, Any], default_model: str) -> Canonic
         tool_choice=body.get("tool_choice"),
         stream=bool(body.get("stream", False)),
         temperature=_opt_float(body, "temperature", 0.0),
-        top_p=_opt_float(body, "top_p", 1.0),
-        top_k=_opt_int(body, "top_k", 0),
+        top_p=_opt_float_or_none(body, "top_p"),
+        top_k=_opt_int_or_none(body, "top_k"),
         max_tokens=_opt_int(body, "max_tokens", 2048),
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
@@ -607,9 +617,11 @@ def create_anthropic_router(
             uncached_in = max(0, fin.prompt_tokens - fin.cached_tokens)
             total_ms = (time.perf_counter() - req_t0) * 1000.0
             hit_pct = (100.0 * fin.cached_tokens / max(1, fin.prompt_tokens))
+            eff_top_p, eff_top_k = codec.resolve_sampling_params(creq)
             print(
                 f"[EdgeNG /v1/messages] effort={creq.reasoning_effort or 'default'} "
                 f"budget={creq.thinking_budget} temp={creq.temperature:.2f} "
+                f"top_p={eff_top_p:.2f} top_k={eff_top_k} "
                 f"tools={len(creq.tools)} in={fin.prompt_tokens} "
                 f"cached={fin.cached_tokens} ({hit_pct:.1f}%) "
                 f"out={fin.completion_tokens} stop={_map_stop_reason(fin.reason)} "

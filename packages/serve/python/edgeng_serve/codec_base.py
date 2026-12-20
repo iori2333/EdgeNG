@@ -65,6 +65,25 @@ class BaseModelCodec(ABC):
         """Compute exact input token count including vision placeholder tokens."""
         return self.encode_request(req).prompt_tokens
 
+    def default_sampling_params(self) -> tuple[float, int]:
+        """Return model-recommended default (top_p, top_k) for stochastic decoding."""
+        return 1.0, 0
+
+    def resolve_sampling_params(self, req: CanonicalRequest) -> tuple[float, int]:
+        """Resolve effective (top_p, top_k) for a request.
+
+        Greedy requests (temperature <= 0) resolve to (1.0, 0). For stochastic
+        requests (temperature > 0), omitted fields fall back to
+        `default_sampling_params()` (e.g. from `generation_config.json`), while
+        explicit client parameters always take precedence.
+        """
+        if req.temperature <= 0.0:
+            return 1.0, 0
+        def_top_p, def_top_k = self.default_sampling_params()
+        eff_top_p = float(req.top_p) if req.top_p is not None else float(def_top_p)
+        eff_top_k = int(req.top_k) if req.top_k is not None else int(def_top_k)
+        return eff_top_p, eff_top_k
+
     @classmethod
     def register_cli_args(cls, group: argparse._ArgumentGroup) -> None:
         """Register model-specific CLI options into a dynamic argument group."""

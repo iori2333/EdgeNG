@@ -41,6 +41,8 @@ void print_usage(const char *prog) {
       "  --max-tokens <N>        Tokens to generate (default: 64)\n"
       "  --mtp-k <K>             MTP draft steps (0=off, 1..7, default: 5)\n"
       "  --temperature <T>       Sampling temp (0=greedy, default: 0.0)\n"
+      "  --top-p <P>             Nucleus sampling threshold (default: 1.0)\n"
+      "  --top-k <K>             Top-K sampling cutoff (0=off, default: 0)\n"
       "  --fp32-gdn-verify       Force FP32 GDN recurrence in Verify (A/B)\n"
       "  --cuda-graph            Enable piecewise CUDA Graph capture\n"
       "  --mtp-pos-offset <off>  MTP RoPE position offset (default: 0)\n"
@@ -81,6 +83,8 @@ int main(int argc, char **argv) {
   int32_t mtp_k = 5;
   int32_t batch_size = 1;
   float temperature = 0.0f;
+  float top_p = 1.0f;
+  int32_t top_k = 0;
   bool emit_ids = false;
   bool ab_verify = false;
   bool sweep = false;
@@ -110,6 +114,10 @@ int main(int argc, char **argv) {
       mtp_k = std::stoi(argv[++i]);
     } else if (arg == "--temperature" && i + 1 < argc) {
       temperature = std::stof(argv[++i]);
+    } else if (arg == "--top-p" && i + 1 < argc) {
+      top_p = std::stof(argv[++i]);
+    } else if (arg == "--top-k" && i + 1 < argc) {
+      top_k = std::stoi(argv[++i]);
     } else if (arg == "--fp32-gdn-verify") {
       cfg.force_fp32_gdn_verify = true;
     } else if (arg == "--cuda-graph") {
@@ -256,7 +264,7 @@ int main(int argc, char **argv) {
     Qwen4StepStats pstats;
     rst = engine.prefill(prompt_ids.data(),
                          static_cast<int32_t>(prompt_ids.size()), temperature,
-                         first_tok, &pstats);
+                         first_tok, &pstats, top_p, top_k);
     if (!rst.is_ok()) {
       std::fprintf(stderr, "prefill failed: %s\n", rst.message.c_str());
       std::exit(1);
@@ -279,14 +287,15 @@ int main(int argc, char **argv) {
       Qwen4StepStats sstats;
       if (k_steps <= 0) {
         int32_t nt = -1;
-        rst = engine.decode_step(temperature, nt, &sstats);
+        rst = engine.decode_step(temperature, nt, &sstats, 0, top_p, top_k);
         if (!rst.is_ok()) {
           std::fprintf(stderr, "decode_step failed: %s\n", rst.message.c_str());
           std::exit(1);
         }
         gen.push_back(nt);
       } else {
-        rst = engine.mtp_step(k_steps, temperature, gen, &sstats);
+        rst = engine.mtp_step(k_steps, temperature, gen, &sstats, 0, top_p,
+                              top_k);
         if (!rst.is_ok()) {
           std::fprintf(stderr, "mtp_step failed: %s\n", rst.message.c_str());
           std::exit(1);
@@ -375,7 +384,8 @@ int main(int argc, char **argv) {
       int32_t first_tok = -1;
       Qwen4StepStats ps;
       rst = engine.prefill_multimodal(p.data(), static_cast<int32_t>(p.size()),
-                                      {}, temperature, first_tok, &ps, b);
+                                      {}, temperature, first_tok, &ps, b, top_p,
+                                      top_k);
       if (!rst.is_ok()) {
         std::fprintf(stderr, "prefill slot %d failed: %s\n", b,
                      rst.message.c_str());
@@ -389,7 +399,7 @@ int main(int argc, char **argv) {
     std::vector<BatchedStepItem> items;
     items.reserve(static_cast<size_t>(B));
     for (int32_t b = 0; b < B; ++b) {
-      items.push_back(BatchedStepItem{b, temperature, k_steps});
+      items.push_back(BatchedStepItem{b, temperature, k_steps, top_p, top_k});
     }
     std::vector<BackendStepOutput> outs;
     for (int w = 0; w < 2; ++w) {

@@ -61,10 +61,11 @@ async def run_canonical_stream(
     parser = codec.create_stream_parser(
         req.tools, initial_in_thinking=encoded.initial_in_thinking
     )
+    eff_top_p, eff_top_k = codec.resolve_sampling_params(req)
     sampling = EngineSamplingConfig(
         temperature=req.temperature,
-        top_p=req.top_p,
-        top_k=req.top_k,
+        top_p=eff_top_p,
+        top_k=eff_top_k,
         max_tokens=req.max_tokens,
         thinking_budget=req.thinking_budget,
         mtp_k=req.mtp_k,

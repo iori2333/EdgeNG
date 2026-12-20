@@ -477,7 +477,8 @@ void AsyncServingEngine::worker_main() {
       if (use_chunked_prefill) {
         st = backend_->begin_prefill_slot(
             ar.slot_id, ar.req.prompt_ids, ar.req.images,
-            ar.req.params.temperature, ar.req.params.seed);
+            ar.req.params.temperature, ar.req.params.seed, ar.req.params.top_p,
+            ar.req.params.top_k);
         if (!st.is_ok()) {
           backend_->release_slot(ar.slot_id);
           emit_error(ar.req.req_id, prompt_len, 0, 0, st.message);
@@ -493,7 +494,8 @@ void AsyncServingEngine::worker_main() {
       BackendStepOutput p_out;
       st = backend_->prefill_slot(ar.slot_id, ar.req.prompt_ids, ar.req.images,
                                   ar.req.params.temperature, ar.req.params.seed,
-                                  p_out);
+                                  p_out, ar.req.params.top_p,
+                                  ar.req.params.top_k);
       if (!st.is_ok()) {
         backend_->release_slot(ar.slot_id);
         emit_error(ar.req.req_id, prompt_len, 0, 0, st.message);
@@ -544,8 +546,9 @@ void AsyncServingEngine::worker_main() {
         ar.thinking_closed_by_budget = true;
         ar.in_thinking = false;
         BackendStepOutput f_out;
-        auto st = backend_->force_tokens_slot(ar.slot_id, {think_close},
-                                              ar.req.params.temperature, f_out);
+        auto st = backend_->force_tokens_slot(
+            ar.slot_id, {think_close}, ar.req.params.temperature, f_out,
+            ar.req.params.top_p, ar.req.params.top_k);
         if (!st.is_ok()) {
           emit_error(ar.req.req_id, ar.prompt_len, ar.cached_tokens,
                      ar.generated, st.message);
@@ -589,8 +592,9 @@ void AsyncServingEngine::worker_main() {
     std::vector<BatchedStepItem> items;
     items.reserve(static_cast<size_t>(B));
     for (const auto &ar : active) {
-      items.push_back(
-          BatchedStepItem{ar.slot_id, ar.req.params.temperature, batch_k});
+      items.push_back(BatchedStepItem{ar.slot_id, ar.req.params.temperature,
+                                      batch_k, ar.req.params.top_p,
+                                      ar.req.params.top_k});
     }
 
     std::vector<BackendStepOutput> outs;

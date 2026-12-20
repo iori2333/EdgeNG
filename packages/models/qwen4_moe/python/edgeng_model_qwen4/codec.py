@@ -29,6 +29,18 @@ class Qwen4ModelCodec(BaseModelCodec):
         self._tokenizer = Qwen4Tokenizer(model_dir)
         self._image_processor = Qwen4ImageProcessor(model_dir)
         self._encoder = Qwen4ChatEncoder(self._tokenizer, self._image_processor)
+        self._default_top_p = 1.0
+        self._default_top_k = 0
+        gen_cfg_path = Path(model_dir) / "generation_config.json"
+        if gen_cfg_path.is_file():
+            try:
+                gcfg = json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+                if gcfg.get("top_p") is not None:
+                    self._default_top_p = float(gcfg["top_p"])
+                if gcfg.get("top_k") is not None:
+                    self._default_top_k = int(gcfg["top_k"])
+            except Exception:
+                pass
 
     @property
     def model_type(self) -> str:
@@ -41,6 +53,10 @@ class Qwen4ModelCodec(BaseModelCodec):
     @property
     def image_processor(self) -> Qwen4ImageProcessor:
         return self._image_processor
+
+    def default_sampling_params(self) -> tuple[float, int]:
+        """Return Qwen4 generation_config.json defaults (e.g. top_p=0.95, top_k=20)."""
+        return self._default_top_p, self._default_top_k
 
     def encode_request(self, req: CanonicalRequest) -> EncodedPrompt:
         return self._encoder.encode(req)

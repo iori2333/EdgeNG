@@ -873,3 +873,91 @@ async def test_client_disconnect_cancellation_and_sigint_exit(qwen4_codec):
     s5.close()
     assert elapsed_ms < 1000.0
     assert not eng.active and eng.stopped
+
+
+@pytest.mark.anyio
+async def test_sampling_defaults_from_generation_config():
+    """Verify Option A: omitted top_p/top_k at T>0 fall back to model
+    generation_config.json (top_p=0.95, top_k=20 for Qwen4), while explicit
+    client values override and greedy (T<=0) resolves to (1.0, 0)."""
+    from edgeng_serve.adapters.anthropic import parse_anthropic_request
+    from edgeng_serve.adapters.openai_chat import parse_openai_chat_request
+    from edgeng_serve.adapters.openai_responses import (
+        _ResponseHistoryStore,
+        parse_openai_responses_request,
+    )
+
+    codec = load_codec("qwen4_moe", MODEL_DIR)
+    assert codec.default_sampling_params() == (0.95, 20)
+
+    # 1. Claude Code thinking request: temperature=1.0, top_p/top_k omitted.
+    creq_cc = parse_anthropic_request(
+        {
+            "model": "qwen4-test",
+            "max_tokens": 256,
+            "temperature": 1.0,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "qwen4-test",
+    )
+    assert creq_cc.top_p is None and creq_cc.top_k is None
+    assert codec.resolve_sampling_params(creq_cc) == (0.95, 20)
+
+    # 2. Explicit client overrides take precedence over generation_config.json.
+    creq_ov = parse_anthropic_request(
+        {
+            "model": "qwen4-test",
+            "max_tokens": 256,
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 50,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "qwen4-test",
+    )
+    assert codec.resolve_sampling_params(creq_ov) == (0.8, 50)
+
+    # 3. Partial override (explicit top_p=1.0, omitted top_k).
+    creq_part = parse_openai_chat_request(
+        {
+            "model": "qwen4-test",
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "qwen4-test",
+    )
+    assert codec.resolve_sampling_params(creq_part) == (1.0, 20)
+
+    # 4. Greedy (temperature=0.0) always resolves to (1.0, 0).
+    creq_greedy = parse_openai_responses_request(
+        {"model": "qwen4-test", "temperature": 0.0, "input": "hi"},
+        "qwen4-test",
+        _ResponseHistoryStore(),
+    )
+    assert codec.resolve_sampling_params(creq_greedy) == (1.0, 0)
+
+    # 5. End-to-end /v1/messages forwards resolved (top_p=0.95, top_k=20) to engine!
+    mock_eng = MockAsyncEngine(
+        codec.tokenizer.tokenize_segment("ok", allow_special=False)
+    )
+    app = create_app(mock_eng, codec, "qwen4-test")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/v1/messages",
+            json={
+                "model": "qwen4-test",
+                "max_tokens": 32,
+                "temperature": 1.0,
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert resp.status_code == 200
+    assert mock_eng.last_sampling is not None
+    assert mock_eng.last_sampling.temperature == 1.0
+    assert mock_eng.last_sampling.top_p == 0.95
+    assert mock_eng.last_sampling.top_k == 20

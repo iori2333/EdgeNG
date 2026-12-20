@@ -135,7 +135,8 @@ public:
   // Prefills a text prompt `token_ids[0..num_tokens-1]` on slot 0.
   Status prefill(const int32_t *token_ids, int32_t num_tokens,
                  float temperature, int32_t &first_token_out,
-                 Qwen4StepStats *stats_out = nullptr);
+                 Qwen4StepStats *stats_out = nullptr, float top_p = 1.0f,
+                 int32_t top_k = 0);
 
   // Multimodal prefill on `slot_id`: resolves prefix cache hit first, encodes
   // only suffix images through 27L Qwen4 ViT, splices visual embeddings into
@@ -144,13 +145,15 @@ public:
                             const std::vector<OwnedImageInput> &images,
                             float temperature, int32_t &first_token_out,
                             Qwen4StepStats *stats_out = nullptr,
-                            int32_t slot_id = 0);
+                            int32_t slot_id = 0, float top_p = 1.0f,
+                            int32_t top_k = 0);
 
   // Incremental chunked-prefill API for interleaving long cold prompts with
   // active decode slots without multi-second Head-of-Line stalls.
   Status begin_prefill_multimodal(const int32_t *token_ids, int32_t num_tokens,
                                   const std::vector<OwnedImageInput> &images,
-                                  float temperature, int32_t slot_id = 0);
+                                  float temperature, int32_t slot_id = 0,
+                                  float top_p = 1.0f, int32_t top_k = 0);
   Status step_prefill_chunk(int32_t slot_id, int32_t max_chunks, bool &done_out,
                             int32_t &first_token_out,
                             Qwen4StepStats *stats_out = nullptr);
@@ -163,21 +166,24 @@ public:
       const int32_t *pos_ids_3xT, int32_t num_tokens, float temperature,
       int32_t &first_token_out, Qwen4StepStats *stats_out = nullptr,
       const std::vector<int32_t> *checkpoint_ends = nullptr,
-      int32_t slot_id = 0);
+      int32_t slot_id = 0, float top_p = 1.0f, int32_t top_k = 0);
 
   // Forces explicit tokens (e.g., `</think>` for thinking_budget) into the
   // running sequence on `slot_id` and samples the next token after them.
   Status force_tokens(const std::vector<int32_t> &tokens, float temperature,
-                      int32_t &next_token_out, int32_t slot_id = 0);
+                      int32_t &next_token_out, int32_t slot_id = 0,
+                      float top_p = 1.0f, int32_t top_k = 0);
 
   // Standard 1-token autoregressive decode step (K = 0) on `slot_id`.
   Status decode_step(float temperature, int32_t &next_token_out,
-                     Qwen4StepStats *stats_out = nullptr, int32_t slot_id = 0);
+                     Qwen4StepStats *stats_out = nullptr, int32_t slot_id = 0,
+                     float top_p = 1.0f, int32_t top_k = 0);
 
   // Speculative MTP step with `num_draft_k` (1..max_mtp_k) on `slot_id`.
   Status mtp_step(int32_t num_draft_k, float temperature,
                   std::vector<int32_t> &accepted_out,
-                  Qwen4StepStats *stats_out = nullptr, int32_t slot_id = 0);
+                  Qwen4StepStats *stats_out = nullptr, int32_t slot_id = 0,
+                  float top_p = 1.0f, int32_t top_k = 0);
 
   // Batched continuous-batching step across 1..max_batch_slots active slots!
   // Shares all dense linear, NVFP4 MoE, Shared MLP, PCIe AllReduce, and LMHead
@@ -242,6 +248,8 @@ private:
     int32_t cursor = 0;
     size_t cp_idx = 0;
     float temperature = 0.0f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
     int32_t cached_tokens = 0;
     double restore_ms = 0.0;
 
@@ -254,6 +262,8 @@ private:
       cursor = 0;
       cp_idx = 0;
       temperature = 0.0f;
+      top_p = 1.0f;
+      top_k = 0;
       cached_tokens = 0;
       restore_ms = 0.0;
     }
@@ -274,15 +284,13 @@ private:
     PendingPrefillState pending_prefill;
   };
 
-  Status prefill_chunks_impl(const int32_t *token_ids,
-                             const uint16_t *override_embeds_bf16,
-                             const int32_t *pos_ids_3xT, int32_t num_tokens,
-                             float temperature, int32_t &first_token_out,
-                             Qwen4StepStats *stats_out,
-                             const std::vector<int32_t> *checkpoint_ends,
-                             int32_t slot_id, int32_t &cursor_inout,
-                             size_t &cp_idx_inout, int32_t max_chunks,
-                             bool &done_out);
+  Status prefill_chunks_impl(
+      const int32_t *token_ids, const uint16_t *override_embeds_bf16,
+      const int32_t *pos_ids_3xT, int32_t num_tokens, float temperature,
+      float top_p, int32_t top_k, int32_t &first_token_out,
+      Qwen4StepStats *stats_out, const std::vector<int32_t> *checkpoint_ends,
+      int32_t slot_id, int32_t &cursor_inout, size_t &cp_idx_inout,
+      int32_t max_chunks, bool &done_out);
 
   Status ensure_slot_pages(int32_t slot_id, int32_t needed_pages);
   Status upload_slot_page_table_range(int32_t slot_id, int32_t start_lp,

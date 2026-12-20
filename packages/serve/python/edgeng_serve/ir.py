@@ -68,8 +68,8 @@ class CanonicalRequest:
     tool_choice: str | dict[str, Any] | None = None
     stream: bool = False
     temperature: float = 0.0
-    top_p: float = 1.0
-    top_k: int = 0
+    top_p: float | None = None
+    top_k: int | None = None
     max_tokens: int = 2048
     enable_thinking: bool | None = None
     reasoning_effort: Literal["xhigh", "high", "medium", "low", "off"] | None = None

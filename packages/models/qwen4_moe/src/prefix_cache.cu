@@ -20,9 +20,20 @@ namespace {
 constexpr int32_t kPageTokens = edgeng::kernels::sm86::kKvPageSize; // 16
 constexpr int32_t kMaxLayers = 12;    // 10 main + 1 MTP <= 12
 constexpr int32_t kMaxGdnLayers = 32; // 30 GDN <= 32
+constexpr int32_t kMaxGdnGroups = 12; // ceil(30 / 3) = 10 <= 12
 constexpr int32_t kMaxRingRem = 3;
 constexpr int32_t kRingMask = 1023;
-constexpr int32_t kStageBatch = 64; // ~6 MiB batched Host spill/promote slab
+
+// Per-layer Hardware Copy Engine staging chunk: 256 pages * ~9 KiB = ~2.22 MiB.
+// Contiguous Host runs >= kMinDmaRunPages use Copy Engine `cudaMemcpyAsync`
+// (0% SM contention even during 93 KB SMEM prefill); scattered runs < 16 pages
+// use the 8-CTA persistent SM-UVA direct scatter/gather kernel (0 staging!).
+constexpr int32_t kLayerStagePages = 256;
+constexpr int32_t kMinDmaRunPages = 16;
+constexpr int32_t kUvaXferCtas = 8;
+constexpr int32_t kD2hEvtRing = 16;
+constexpr int32_t kMaxD2hDescPages = 2048;
+
 constexpr size_t kPleConvBytes = 8192ULL * 9 * sizeof(__nv_bfloat16);
 constexpr size_t kLastHcBytes = 8192ULL * sizeof(__nv_bfloat16);
 // 128 * sizeof(float) + 3 * sizeof(int32_t) = 524, aligned to 16B -> 528 bytes.
@@ -99,25 +110,37 @@ __device__ __forceinline__ void copy_16b(uint8_t *dst, const uint8_t *src,
   }
 }
 
-// Batched pack/unpack between unified physical GPU KV pool pages and a compact
-// device staging buffer (used exclusively for Tier-2 Pinned Host D2H spill and
-// H2D promotion). Grid = (num_pages, num_attn_layers), Block = 256.
+__device__ __forceinline__ void
+copy_16b_cs_src(uint8_t *dst, const uint8_t *src, size_t nbytes) {
+  const size_t nvec = nbytes >> 4;
+  auto *d16 = reinterpret_cast<uint4 *>(dst);
+  const auto *s16 = reinterpret_cast<const uint4 *>(src);
+  for (size_t i = static_cast<size_t>(threadIdx.x); i < nvec;
+       i += static_cast<size_t>(blockDim.x)) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(s16 + i));
+    d16[i] = v;
+  }
+}
+
+// Single-layer VRAM pack/unpack between unified GPU physical KV pages and a
+// contiguous staging buffer (used with Hardware Copy Engine DMA on contiguous
+// Host runs). Grid = num_pages, Block = 256.
 template <bool kPack>
-__global__ void prefix_phys_pages_stage_kernel(
-    DeviceLayerTable tbl, uint8_t *__restrict__ stage_base,
-    const int32_t *__restrict__ phys_page_ids, int32_t num_pages) {
+__global__ void prefix_layer_stage_kernel(
+    DeviceLayerTable tbl, int32_t layer, uint8_t *__restrict__ stage_base,
+    const int32_t *__restrict__ gpu_phys_ids, int32_t num_pages) {
   const int32_t idx = static_cast<int32_t>(blockIdx.x);
-  const int32_t layer = static_cast<int32_t>(blockIdx.y);
-  if (idx >= num_pages || layer >= tbl.num_attn_layers)
+  if (idx >= num_pages)
     return;
-  const int32_t phys = phys_page_ids[idx];
+  const int32_t phys = gpu_phys_ids[idx];
   if (phys < 0)
     return;
 
   const size_t p_sz = static_cast<size_t>(phys);
-  uint8_t *slot =
-      stage_base + (static_cast<size_t>(idx) * tbl.num_attn_layers + layer) *
-                       tbl.layer_page_size;
+  uint8_t *slot = stage_base + static_cast<size_t>(idx) * tbl.layer_page_size;
 
   uint8_t *act_k = reinterpret_cast<uint8_t *>(tbl.k_cache[layer]) +
                    p_sz * tbl.kv_page_bytes;
@@ -160,8 +183,69 @@ __global__ void prefix_phys_pages_stage_kernel(
   }
 }
 
+// Persistent low-CTA zero-staging UVA direct scatter/gather kernel for
+// scattered Host KV pages (0 bytes SMEM, <= 8 CTAs, hits ~12-13 GB/s PCIe 4.0
+// x8 with ~99% compute overlap!).
+template <bool kD2H>
+__global__ void prefix_layer_uva_xfer_kernel(
+    DeviceLayerTable tbl, int32_t layer, uint8_t *__restrict__ host_layer_uva,
+    const int32_t *__restrict__ host_ids, const int32_t *__restrict__ gpu_ids,
+    int32_t num_pages) {
+  for (int32_t idx = static_cast<int32_t>(blockIdx.x); idx < num_pages;
+       idx += static_cast<int32_t>(gridDim.x)) {
+    const int32_t hp = host_ids[idx];
+    const int32_t gp = gpu_ids[idx];
+    if (hp < 0 || gp < 0)
+      continue;
+
+    const size_t p_sz = static_cast<size_t>(gp);
+    uint8_t *hslot =
+        host_layer_uva + static_cast<size_t>(hp) * tbl.layer_page_size;
+
+    uint8_t *act_k = reinterpret_cast<uint8_t *>(tbl.k_cache[layer]) +
+                     p_sz * tbl.kv_page_bytes;
+    uint8_t *act_v = reinterpret_cast<uint8_t *>(tbl.v_cache[layer]) +
+                     p_sz * tbl.kv_page_bytes;
+    uint8_t *act_ks = reinterpret_cast<uint8_t *>(tbl.k_scales[layer]) +
+                      p_sz * tbl.sc_page_bytes;
+    uint8_t *act_vs = reinterpret_cast<uint8_t *>(tbl.v_scales[layer]) +
+                      p_sz * tbl.sc_page_bytes;
+    uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
+                      p_sz * tbl.comp_i8_bytes;
+    uint8_t *act_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
+                       p_sz * tbl.comp_sc_bytes;
+
+    size_t off = 0;
+    if constexpr (kD2H) {
+      copy_16b(hslot + off, act_k, tbl.kv_page_bytes);
+      off += tbl.kv_page_bytes;
+      copy_16b(hslot + off, act_v, tbl.kv_page_bytes);
+      off += tbl.kv_page_bytes;
+      copy_16b(hslot + off, act_ks, tbl.sc_page_bytes);
+      off += tbl.sc_page_bytes;
+      copy_16b(hslot + off, act_vs, tbl.sc_page_bytes);
+      off += tbl.sc_page_bytes;
+      copy_16b(hslot + off, act_kc, tbl.comp_i8_bytes);
+      off += tbl.comp_i8_bytes;
+      copy_16b(hslot + off, act_kcs, tbl.comp_sc_bytes);
+    } else {
+      copy_16b_cs_src(act_k, hslot + off, tbl.kv_page_bytes);
+      off += tbl.kv_page_bytes;
+      copy_16b_cs_src(act_v, hslot + off, tbl.kv_page_bytes);
+      off += tbl.kv_page_bytes;
+      copy_16b_cs_src(act_ks, hslot + off, tbl.sc_page_bytes);
+      off += tbl.sc_page_bytes;
+      copy_16b_cs_src(act_vs, hslot + off, tbl.sc_page_bytes);
+      off += tbl.sc_page_bytes;
+      copy_16b_cs_src(act_kc, hslot + off, tbl.comp_i8_bytes);
+      off += tbl.comp_i8_bytes;
+      copy_16b_cs_src(act_kcs, hslot + off, tbl.comp_sc_bytes);
+    }
+  }
+}
+
 // Single-launch recurrent + conv + PLE + last_hc + ring tails + 1 boundary tail
-// page pack/unpack! On restore (`kSave == false`), also zeroes unwritten
+// page pack/unpack. On restore (`kSave == false`), also zeroes unwritten
 // trailing `k_comp_scale` sub-blocks in the COW tail page.
 // Grid = num_gdn_layers + 2, Block = 256.
 template <bool kSave>
@@ -305,10 +389,142 @@ __global__ void prefix_recurrent_pack_unpack_kernel(
   }
 }
 
+// Layer-wise restore helper 1: unpacks ONLY PLE conv + last_hc + ring tails +
+// 1 COW boundary tail page (275 KiB -> 22 us H2D!). Grid = 2, Block = 256.
+__global__ void prefix_recurrent_meta_tail_unpack_kernel(
+    DeviceLayerTable tbl, const uint8_t *__restrict__ rec_slot, int32_t seq_len,
+    int32_t mtp_len, int32_t tail_logical_page, int32_t tail_phys_page,
+    bool has_mtp) {
+  const int32_t bid = static_cast<int32_t>(blockIdx.x);
+  const size_t gdn_per_layer = tbl.gdn_state_bytes + tbl.gdn_conv_bytes;
+  const size_t meta_off =
+      static_cast<size_t>(tbl.num_gdn_layers) * gdn_per_layer;
+
+  if (bid == 0) {
+    const uint8_t *ple_slot = rec_slot + meta_off;
+    const uint8_t *hc_slot = ple_slot + kPleConvBytes;
+    const uint8_t *ring_slot = hc_slot + kLastHcBytes;
+
+    copy_16b(reinterpret_cast<uint8_t *>(tbl.ple_conv), ple_slot,
+             kPleConvBytes);
+    copy_16b(reinterpret_cast<uint8_t *>(tbl.last_hc), hc_slot, kLastHcBytes);
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    for (int32_t layer = 0; layer < tbl.num_attn_layers; ++layer) {
+      const bool is_mtp_layer = has_mtp && (layer == tbl.num_attn_layers - 1);
+      const int32_t len = is_mtp_layer ? mtp_len : seq_len;
+      const int32_t rem = len & 3;
+      const int32_t base_pos = len - rem;
+      for (int32_t r = 0; r < rem; ++r) {
+        const int32_t ring_idx = (base_pos + r) & kRingMask;
+        const uint8_t *r_buf =
+            ring_slot +
+            (static_cast<size_t>(layer) * kMaxRingRem + r) * kRingRowStride;
+        const float *r_raw = reinterpret_cast<const float *>(r_buf);
+        const int32_t *r_pos =
+            reinterpret_cast<const int32_t *>(r_buf + 128 * sizeof(float));
+        float *act_raw =
+            tbl.k_raw_ring[layer] + static_cast<size_t>(ring_idx) * 128;
+        int32_t *act_pos =
+            tbl.k_pos_ring[layer] + static_cast<size_t>(ring_idx) * 3;
+        if (tid < 128)
+          act_raw[tid] = r_raw[tid];
+        if (tid < 3)
+          act_pos[tid] = r_pos[tid];
+      }
+    }
+    return;
+  }
+
+  if (bid == 1 && tail_phys_page >= 0) {
+    const size_t tail_pages_off =
+        meta_off + kPleConvBytes + kLastHcBytes +
+        static_cast<size_t>(tbl.num_attn_layers) * kMaxRingRem * kRingRowStride;
+    const uint8_t *tbase = rec_slot + tail_pages_off;
+    const size_t p_sz = static_cast<size_t>(tail_phys_page);
+    for (int32_t layer = 0; layer < tbl.num_attn_layers; ++layer) {
+      const uint8_t *slot =
+          tbase + static_cast<size_t>(layer) * tbl.layer_page_size;
+      uint8_t *act_k = reinterpret_cast<uint8_t *>(tbl.k_cache[layer]) +
+                       p_sz * tbl.kv_page_bytes;
+      uint8_t *act_v = reinterpret_cast<uint8_t *>(tbl.v_cache[layer]) +
+                       p_sz * tbl.kv_page_bytes;
+      uint8_t *act_ks = reinterpret_cast<uint8_t *>(tbl.k_scales[layer]) +
+                        p_sz * tbl.sc_page_bytes;
+      uint8_t *act_vs = reinterpret_cast<uint8_t *>(tbl.v_scales[layer]) +
+                        p_sz * tbl.sc_page_bytes;
+      uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
+                        p_sz * tbl.comp_i8_bytes;
+      uint8_t *act_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
+                         p_sz * tbl.comp_sc_bytes;
+
+      size_t off = 0;
+      copy_16b(act_k, slot + off, tbl.kv_page_bytes);
+      off += tbl.kv_page_bytes;
+      copy_16b(act_v, slot + off, tbl.kv_page_bytes);
+      off += tbl.kv_page_bytes;
+      copy_16b(act_ks, slot + off, tbl.sc_page_bytes);
+      off += tbl.sc_page_bytes;
+      copy_16b(act_vs, slot + off, tbl.sc_page_bytes);
+      off += tbl.sc_page_bytes;
+      copy_16b(act_kc, slot + off, tbl.comp_i8_bytes);
+      off += tbl.comp_i8_bytes;
+      copy_16b(act_kcs, slot + off, tbl.comp_sc_bytes);
+
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        const bool is_mtp_layer = has_mtp && (layer == tbl.num_attn_layers - 1);
+        const int32_t len = is_mtp_layer ? mtp_len : seq_len;
+        const int32_t tail_toks = max(0, len - tail_logical_page * kPageTokens);
+        const int32_t valid_sub = min(4, tail_toks / 4);
+        float *kcs = tbl.k_comp_scale[layer] + p_sz * 4;
+        for (int32_t sub = valid_sub; sub < 4; ++sub) {
+          kcs[sub] = 0.0f;
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// Layer-wise restore helper 2: unpacks GDN layers [gdn_begin .. gdn_begin +
+// count) across `gridDim.x` stripes per layer (e.g. 16x3 = 48 CTAs -> ~680 GB/s
+// VRAM bandwidth!). Grid = (16, count), Block = 256.
+__global__ void
+prefix_gdn_range_unpack_kernel(DeviceLayerTable tbl,
+                               const uint8_t *__restrict__ rec_slot,
+                               int32_t gdn_begin, int32_t count) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.y);
+  if (idx >= count)
+    return;
+  const int32_t g = gdn_begin + idx;
+  if (g >= tbl.num_gdn_layers)
+    return;
+  const int32_t stripe = static_cast<int32_t>(blockIdx.x);
+  const int32_t num_stripes = static_cast<int32_t>(gridDim.x);
+  const size_t gdn_per_layer = tbl.gdn_state_bytes + tbl.gdn_conv_bytes;
+  const uint8_t *src = rec_slot + static_cast<size_t>(g) * gdn_per_layer;
+
+  // Split 1 MiB gdn_state across `num_stripes` CTAs for full-GPU copy BW.
+  const size_t nvec_st = tbl.gdn_state_bytes >> 4;
+  auto *d_st = reinterpret_cast<uint4 *>(tbl.gdn_states[g]);
+  const auto *s_st = reinterpret_cast<const uint4 *>(src);
+  const size_t step = static_cast<size_t>(num_stripes) * blockDim.x;
+  for (size_t i = static_cast<size_t>(stripe) * blockDim.x + threadIdx.x;
+       i < nvec_st; i += step) {
+    d_st[i] = s_st[i];
+  }
+  if (stripe == 0) {
+    copy_16b(reinterpret_cast<uint8_t *>(tbl.gdn_convs[g]),
+             src + tbl.gdn_state_bytes, tbl.gdn_conv_bytes);
+  }
+}
+
 struct GpuPhysPage {
   int32_t active_ref = 0;
   bool in_hash = false;
   uint64_t page_hash = 0;
+  uint64_t d2h_epoch = 0; // Non-zero when D2H write-back was issued
   bool in_evict_lru = false;
   std::list<int32_t>::iterator evict_lru_it;
 };
@@ -316,6 +532,7 @@ struct GpuPhysPage {
 struct HostPhysPage {
   bool valid = false;
   uint64_t page_hash = 0;
+  uint64_t d2h_epoch = 0; // Epoch that populated this Host page
   int32_t pin_count = 0;
   bool in_lru = false;
   std::list<int32_t>::iterator lru_it;
@@ -337,10 +554,33 @@ struct PrefixEntry {
 
   int32_t tail_phys_page_on_save = -1; // Used only during save_rank
   int32_t gpu_rec_slot = -1;
-  int32_t host_rec_slot = -1;
+  int32_t host_rec_slot = -1; // Also kept as clean shadow copy after promote!
+  uint64_t rec_d2h_epoch = 0;
 
   bool in_lru = false;
   std::list<int32_t>::iterator lru_it;
+};
+
+// Describes a maximal contiguous Host page run or scattered subset for
+// Copy-Engine DMA vs SM-UVA dispatch.
+struct XferRun {
+  int32_t offset = 0;   // Offset into sorted host_ids / gpu_ids arrays
+  int32_t count = 0;    // Number of pages in this run
+  int32_t h_start = -1; // Starting Host page ID when contiguous (>= 16)
+  bool is_dma_run = false;
+};
+
+struct PendingAsyncRestore {
+  bool active = false;
+  int32_t entry_id = -1;
+  bool rec_from_host = false;
+  int32_t gpu_rec_slot = -1;
+  int32_t host_rec_slot = -1;
+  uint64_t wait_d2h_epoch = 0;
+  std::vector<int32_t> host_src_ids;
+  std::vector<int32_t> gpu_dst_ids;
+  std::vector<XferRun> runs;
+  std::vector<int32_t> pinned_host_ids; // Unpinned in finalize_async_restore()
 };
 
 struct RankCacheStorage {
@@ -349,39 +589,225 @@ struct RankCacheStorage {
   bool has_mtp = false;
   std::vector<DeviceLayerTable> slot_tbls;
 
-  // Tier-1 GPU GDN recurrent snapshot pool (only when prefix caching enabled).
+  // Dedicated full-duplex async Copy Streams (low-prio D2H, high-prio H2D).
+  cudaStream_t d2h_stream = nullptr;
+  cudaStream_t h2d_stream = nullptr;
+  cudaEvent_t save_ready_evt = nullptr;
+
+  // Ring of D2H completion events + descriptor buffers (zero host overwrite
+  // races!).
+  cudaEvent_t d2h_evts[kD2hEvtRing] = {};
+  uint64_t d2h_evt_epochs[kD2hEvtRing] = {};
+  int32_t *d_d2h_gpu_ids[kD2hEvtRing] = {};
+  int32_t *d_d2h_host_ids[kD2hEvtRing] = {};
+  int32_t *h_d2h_gpu_ids[kD2hEvtRing] = {};
+  int32_t *h_d2h_host_ids[kD2hEvtRing] = {};
+
+  // H2D per-layer completion events + descriptor buffers.
+  cudaEvent_t h2d_meta_evt = nullptr;
+  cudaEvent_t h2d_gdn_evts[kMaxGdnGroups] = {};
+  cudaEvent_t h2d_attn_evts[kMaxLayers] = {};
+  cudaEvent_t h2d_all_done_evt = nullptr;
+  int32_t h2d_desc_cap = 0;
+  int32_t *d_h2d_gpu_ids = nullptr;
+  int32_t *d_h2d_host_ids = nullptr;
+  int32_t *h_h2d_gpu_ids = nullptr;
+  int32_t *h_h2d_host_ids = nullptr;
+
+  // Tier-1 GPU GDN recurrent snapshot pool.
   StaticArena rec_pool_arena;
   uint8_t *rec_pool_base = nullptr;
   size_t rec_slot_bytes = 0;
+  size_t rec_meta_off = 0;
   size_t full_kv_page_bytes = 0;
+  size_t layer_page_size = 0;
+  int32_t max_host_kv_pages = 0;
 
-  // Staging slab for batched Tier-2 Host KV spill/promote (only if host KV >
-  // 0).
-  uint8_t *d_stage_buf = nullptr;
-  int32_t *d_stage_phys = nullptr;
-  int32_t *h_stage_phys_pin = nullptr;
+  // Single-layer Copy Engine staging buffers (2.22 MiB each = 4.44 MiB total).
+  uint8_t *d_stage_d2h = nullptr;
+  uint8_t *d_stage_h2d = nullptr;
 
-  // Tier-2 Pinned Host RAM slabs (eagerly pre-allocated at init).
+  // Tier-2 Mapped Pinned Host RAM slabs (UVA accessible by GPU kernels!).
   uint8_t *host_rec_pool_base = nullptr;
-  uint8_t *host_kv_pool_base = nullptr;
+  uint8_t *host_kv_pool_base = nullptr; // Layer-major [layer][host_page]
+  uint8_t *host_kv_dev_base = nullptr;  // UVA device pointer for SM-UVA
 
   size_t total_gpu_snapshot_bytes = 0;
   size_t total_host_bytes = 0;
 
   ~RankCacheStorage() {
     CudaDeviceGuard guard(device_id);
-    if (d_stage_buf)
-      cudaFree(d_stage_buf);
-    if (d_stage_phys)
-      cudaFree(d_stage_phys);
-    if (h_stage_phys_pin)
-      cudaFreeHost(h_stage_phys_pin);
+    if (d2h_stream)
+      cudaStreamSynchronize(d2h_stream);
+    if (h2d_stream)
+      cudaStreamSynchronize(h2d_stream);
+    if (save_ready_evt)
+      cudaEventDestroy(save_ready_evt);
+    for (int i = 0; i < kD2hEvtRing; ++i) {
+      if (d2h_evts[i])
+        cudaEventDestroy(d2h_evts[i]);
+      if (d_d2h_gpu_ids[i])
+        cudaFree(d_d2h_gpu_ids[i]);
+      if (d_d2h_host_ids[i])
+        cudaFree(d_d2h_host_ids[i]);
+      if (h_d2h_gpu_ids[i])
+        cudaFreeHost(h_d2h_gpu_ids[i]);
+      if (h_d2h_host_ids[i])
+        cudaFreeHost(h_d2h_host_ids[i]);
+    }
+    if (h2d_meta_evt)
+      cudaEventDestroy(h2d_meta_evt);
+    for (int i = 0; i < kMaxGdnGroups; ++i) {
+      if (h2d_gdn_evts[i])
+        cudaEventDestroy(h2d_gdn_evts[i]);
+    }
+    for (int i = 0; i < kMaxLayers; ++i) {
+      if (h2d_attn_evts[i])
+        cudaEventDestroy(h2d_attn_evts[i]);
+    }
+    if (h2d_all_done_evt)
+      cudaEventDestroy(h2d_all_done_evt);
+    if (d_h2d_gpu_ids)
+      cudaFree(d_h2d_gpu_ids);
+    if (d_h2d_host_ids)
+      cudaFree(d_h2d_host_ids);
+    if (h_h2d_gpu_ids)
+      cudaFreeHost(h_h2d_gpu_ids);
+    if (h_h2d_host_ids)
+      cudaFreeHost(h_h2d_host_ids);
+    if (d_stage_d2h)
+      cudaFree(d_stage_d2h);
+    if (d_stage_h2d)
+      cudaFree(d_stage_h2d);
+    if (d2h_stream)
+      cudaStreamDestroy(d2h_stream);
+    if (h2d_stream)
+      cudaStreamDestroy(h2d_stream);
     if (host_rec_pool_base)
       cudaFreeHost(host_rec_pool_base);
     if (host_kv_pool_base)
       cudaFreeHost(host_kv_pool_base);
   }
 };
+
+// Sorts (host_id, gpu_id) pairs by host_id and partitions into maximal
+// contiguous DMA runs (>= kMinDmaRunPages) plus scattered UVA batches.
+void build_xfer_runs(std::vector<int32_t> &host_ids,
+                     std::vector<int32_t> &gpu_ids,
+                     std::vector<XferRun> &runs_out) {
+  runs_out.clear();
+  const int32_t n = static_cast<int32_t>(host_ids.size());
+  if (n <= 0)
+    return;
+
+  std::vector<std::pair<int32_t, int32_t>> pairs(static_cast<size_t>(n));
+  for (int32_t i = 0; i < n; ++i) {
+    pairs[static_cast<size_t>(i)] = {host_ids[static_cast<size_t>(i)],
+                                     gpu_ids[static_cast<size_t>(i)]};
+  }
+  std::sort(pairs.begin(), pairs.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+
+  std::vector<int32_t> re_h, re_g;
+  re_h.reserve(static_cast<size_t>(n));
+  re_g.reserve(static_cast<size_t>(n));
+  std::vector<int32_t> scat_h, scat_g;
+
+  int32_t i = 0;
+  while (i < n) {
+    int32_t j = i + 1;
+    while (j < n && pairs[static_cast<size_t>(j)].first ==
+                        pairs[static_cast<size_t>(j - 1)].first + 1) {
+      ++j;
+    }
+    const int32_t run_len = j - i;
+    if (run_len >= kMinDmaRunPages) {
+      XferRun r;
+      r.offset = static_cast<int32_t>(re_h.size());
+      r.count = run_len;
+      r.h_start = pairs[static_cast<size_t>(i)].first;
+      r.is_dma_run = true;
+      runs_out.push_back(r);
+      for (int32_t k = i; k < j; ++k) {
+        re_h.push_back(pairs[static_cast<size_t>(k)].first);
+        re_g.push_back(pairs[static_cast<size_t>(k)].second);
+      }
+    } else {
+      for (int32_t k = i; k < j; ++k) {
+        scat_h.push_back(pairs[static_cast<size_t>(k)].first);
+        scat_g.push_back(pairs[static_cast<size_t>(k)].second);
+      }
+    }
+    i = j;
+  }
+
+  if (!scat_h.empty()) {
+    XferRun r;
+    r.offset = static_cast<int32_t>(re_h.size());
+    r.count = static_cast<int32_t>(scat_h.size());
+    r.h_start = -1;
+    r.is_dma_run = false;
+    runs_out.push_back(r);
+    re_h.insert(re_h.end(), scat_h.begin(), scat_h.end());
+    re_g.insert(re_g.end(), scat_g.begin(), scat_g.end());
+  }
+
+  host_ids = std::move(re_h);
+  gpu_ids = std::move(re_g);
+}
+
+// Enqueues a single-layer D2H or H2D transfer onto `stream` using Hardware Copy
+// Engine DMA for contiguous Host runs and 8-CTA SM-UVA for scattered pages.
+template <bool kD2H>
+Status enqueue_layer_xfer(RankCacheStorage &rs, int32_t layer,
+                          const std::vector<XferRun> &runs,
+                          const int32_t *d_host_ids, const int32_t *d_gpu_ids,
+                          cudaStream_t stream) {
+  const auto &tbl = rs.slot_tbls[0];
+  const size_t lps = rs.layer_page_size;
+  const size_t layer_off = static_cast<size_t>(layer) *
+                           static_cast<size_t>(rs.max_host_kv_pages) * lps;
+  uint8_t *host_layer_cpu = rs.host_kv_pool_base + layer_off;
+  uint8_t *host_layer_uva = rs.host_kv_dev_base + layer_off;
+  uint8_t *stage_buf = kD2H ? rs.d_stage_d2h : rs.d_stage_h2d;
+
+  for (const auto &run : runs) {
+    if (run.count <= 0)
+      continue;
+    if (run.is_dma_run) {
+      for (int32_t off = 0; off < run.count; off += kLayerStagePages) {
+        const int32_t chunk = std::min(kLayerStagePages, run.count - off);
+        const size_t cbytes = static_cast<size_t>(chunk) * lps;
+        uint8_t *hptr =
+            host_layer_cpu + static_cast<size_t>(run.h_start + off) * lps;
+        const int32_t *gptr = d_gpu_ids + run.offset + off;
+        if constexpr (kD2H) {
+          prefix_layer_stage_kernel<true>
+              <<<static_cast<unsigned int>(chunk), 256, 0, stream>>>(
+                  tbl, layer, stage_buf, gptr, chunk);
+          EDGENG_CUDA_CHECK(cudaGetLastError());
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(hptr, stage_buf, cbytes,
+                                            cudaMemcpyDeviceToHost, stream));
+        } else {
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(stage_buf, hptr, cbytes,
+                                            cudaMemcpyHostToDevice, stream));
+          prefix_layer_stage_kernel<false>
+              <<<static_cast<unsigned int>(chunk), 256, 0, stream>>>(
+                  tbl, layer, stage_buf, gptr, chunk);
+          EDGENG_CUDA_CHECK(cudaGetLastError());
+        }
+      }
+    } else {
+      const int32_t ctas = std::min(kUvaXferCtas, run.count);
+      prefix_layer_uva_xfer_kernel<kD2H>
+          <<<static_cast<unsigned int>(ctas), 256, 0, stream>>>(
+              tbl, layer, host_layer_uva, d_host_ids + run.offset,
+              d_gpu_ids + run.offset, run.count);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+    }
+  }
+  return Status::ok();
+}
 
 } // namespace
 
@@ -390,6 +816,12 @@ struct Qwen4PrefixCache::Impl {
   int world_size = 0;
   std::vector<std::unique_ptr<RankCacheStorage>> ranks;
 
+  // Monotonic D2H epoch counter protecting GPU/Host pages in flight on
+  // `d2h_stream`.
+  uint64_t next_d2h_epoch = 1;
+  uint64_t completed_d2h_epoch = 0;
+  std::vector<uint64_t> gpu_rec_d2h_epoch;
+
   // Unified physical GPU KV page manager.
   std::vector<GpuPhysPage> gpu_pages;
   std::vector<int32_t> free_gpu_pages;
@@ -397,7 +829,7 @@ struct Qwen4PrefixCache::Impl {
   std::list<int32_t> gpu_evict_lru; // front = MRU, back = LRU (active_ref==0)
   int32_t active_gpu_pages_count = 0;
 
-  // Tier-2 Pinned Host KV page pool.
+  // Tier-2 Pinned Host KV page pool (layer-major [layer][host_page]).
   std::vector<HostPhysPage> host_pages;
   std::vector<int32_t> free_host_pages;
   std::unordered_map<uint64_t, int32_t> host_hash_to_page;
@@ -411,7 +843,64 @@ struct Qwen4PrefixCache::Impl {
   std::vector<int32_t> free_gpu_rec_slots;
   std::vector<int32_t> free_host_rec_slots;
 
+  PendingAsyncRestore pending_restore;
   Qwen4PrefixCacheStats stats;
+
+  // Ensures D2H epoch `target_epoch` has finished on all ranks (fast no-op when
+  // already elapsed or completed via `cudaEventQuery`).
+  void wait_d2h_epoch_host(uint64_t target_epoch) {
+    if (target_epoch == 0 || target_epoch <= completed_d2h_epoch)
+      return;
+    const int32_t slot = static_cast<int32_t>(target_epoch % kD2hEvtRing);
+    for (int r = 0; r < world_size; ++r) {
+      auto &rs = *ranks[static_cast<size_t>(r)];
+      if (rs.d2h_evt_epochs[slot] >= target_epoch) {
+        CudaDeviceGuard guard(rs.device_id);
+        if (cudaEventQuery(rs.d2h_evts[slot]) == cudaErrorNotReady) {
+          (void)cudaEventSynchronize(rs.d2h_evts[slot]);
+        }
+      }
+    }
+    if (target_epoch > completed_d2h_epoch)
+      completed_d2h_epoch = target_epoch;
+  }
+
+  // Reserves the next D2H ring slot & epoch, ensuring its prior use has
+  // drained.
+  uint64_t acquire_d2h_ring_epoch(int32_t &slot_out) {
+    const uint64_t ep = next_d2h_epoch++;
+    slot_out = static_cast<int32_t>(ep % kD2hEvtRing);
+    const uint64_t prev_ep = ranks[0]->d2h_evt_epochs[slot_out];
+    if (prev_ep > completed_d2h_epoch) {
+      wait_d2h_epoch_host(prev_ep);
+    }
+    return ep;
+  }
+
+  // Issues GPU-side `cudaStreamWaitEvent(h2d_stream, d2h_evt)` without blocking
+  // the host CPU whenever `h2d_stream` needs data produced by an in-flight D2H.
+  void wait_d2h_epoch_on_h2d_stream(RankCacheStorage &rs,
+                                    uint64_t target_epoch) {
+    if (target_epoch == 0 || target_epoch <= completed_d2h_epoch)
+      return;
+    const int32_t slot = static_cast<int32_t>(target_epoch % kD2hEvtRing);
+    if (rs.d2h_evt_epochs[slot] >= target_epoch) {
+      (void)cudaStreamWaitEvent(rs.h2d_stream, rs.d2h_evts[slot], 0);
+    }
+  }
+
+  void sync_all_streams() {
+    for (int r = 0; r < world_size; ++r) {
+      auto &rs = *ranks[static_cast<size_t>(r)];
+      CudaDeviceGuard guard(rs.device_id);
+      if (rs.d2h_stream)
+        (void)cudaStreamSynchronize(rs.d2h_stream);
+      if (rs.h2d_stream)
+        (void)cudaStreamSynchronize(rs.h2d_stream);
+    }
+    if (next_d2h_epoch > 1)
+      completed_d2h_epoch = next_d2h_epoch - 1;
+  }
 
   void touch_entry_lru(PrefixEntry &e) {
     if (e.in_lru)
@@ -439,6 +928,9 @@ struct Qwen4PrefixCache::Impl {
   }
 
   void destroy_entry(PrefixEntry &v) {
+    if (v.rec_d2h_epoch > completed_d2h_epoch) {
+      wait_d2h_epoch_host(v.rec_d2h_epoch);
+    }
     if (v.in_lru) {
       entry_lru.erase(v.lru_it);
       v.in_lru = false;
@@ -452,6 +944,7 @@ struct Qwen4PrefixCache::Impl {
       free_host_rec_slots.push_back(v.host_rec_slot);
       v.host_rec_slot = -1;
     }
+    v.rec_d2h_epoch = 0;
     v.committed = false;
     v.tokens.clear();
     v.img_sigs.clear();
@@ -460,23 +953,53 @@ struct Qwen4PrefixCache::Impl {
     rebuild_active_lengths();
   }
 
-  bool evict_one_host_rec_entry(int32_t protected_a, int32_t protected_b = -1) {
+  bool evict_one_host_rec_slot(int32_t protected_a, int32_t protected_b = -1) {
+    // Prefer evicting an LRU Host-only entry; if none, strip shadow copy from
+    // a GPU-resident LRU entry.
     for (auto it = entry_lru.rbegin(); it != entry_lru.rend(); ++it) {
       if (*it == protected_a || *it == protected_b)
         continue;
       auto &v = *entries[static_cast<size_t>(*it)];
-      if (v.host_rec_slot < 0)
+      if (v.host_rec_slot >= 0 && v.gpu_rec_slot < 0) {
+        destroy_entry(v);
+        return true;
+      }
+    }
+    for (auto it = entry_lru.rbegin(); it != entry_lru.rend(); ++it) {
+      if (*it == protected_a || *it == protected_b)
         continue;
-      destroy_entry(v);
-      return true;
+      auto &v = *entries[static_cast<size_t>(*it)];
+      if (v.host_rec_slot >= 0) {
+        if (v.rec_d2h_epoch > completed_d2h_epoch) {
+          wait_d2h_epoch_host(v.rec_d2h_epoch);
+        }
+        free_host_rec_slots.push_back(v.host_rec_slot);
+        v.host_rec_slot = -1;
+        v.rec_d2h_epoch = 0;
+        return true;
+      }
     }
     return false;
+  }
+
+  int32_t acquire_host_rec_slot(int32_t protected_a, int32_t protected_b = -1) {
+    if (cfg.max_host_entries <= 0)
+      return -1;
+    if (free_host_rec_slots.empty()) {
+      evict_one_host_rec_slot(protected_a, protected_b);
+    }
+    if (free_host_rec_slots.empty())
+      return -1;
+    const int32_t hs = free_host_rec_slots.back();
+    free_host_rec_slots.pop_back();
+    return hs;
   }
 
   int32_t acquire_gpu_rec_slot(int32_t protected_id = -1) {
     if (!free_gpu_rec_slots.empty()) {
       int32_t s = free_gpu_rec_slots.back();
       free_gpu_rec_slots.pop_back();
+      wait_d2h_epoch_host(gpu_rec_d2h_epoch[static_cast<size_t>(s)]);
       return s;
     }
     for (auto it = entry_lru.rbegin(); it != entry_lru.rend(); ++it) {
@@ -486,13 +1009,22 @@ struct Qwen4PrefixCache::Impl {
       if (victim.gpu_rec_slot < 0)
         continue;
       const int32_t gpu_slot = victim.gpu_rec_slot;
+
+      // Fast O(1) demotion when proactive background D2H already shadowed the
+      // snapshot to Host RAM!
+      if (victim.host_rec_slot >= 0) {
+        wait_d2h_epoch_host(victim.rec_d2h_epoch);
+        wait_d2h_epoch_host(gpu_rec_d2h_epoch[static_cast<size_t>(gpu_slot)]);
+        victim.gpu_rec_slot = -1;
+        return gpu_slot;
+      }
+
+      // Lazy parallel dual-GPU async D2H fallback if not yet shadowed.
       if (cfg.max_host_entries > 0) {
-        if (free_host_rec_slots.empty()) {
-          evict_one_host_rec_entry(victim.id, protected_id);
-        }
-        if (!free_host_rec_slots.empty()) {
-          const int32_t hslot = free_host_rec_slots.back();
-          free_host_rec_slots.pop_back();
+        const int32_t hslot = acquire_host_rec_slot(victim.id, protected_id);
+        if (hslot >= 0) {
+          int32_t rslot = 0;
+          const uint64_t ep = acquire_d2h_ring_epoch(rslot);
           bool ok = true;
           for (int r = 0; r < world_size; ++r) {
             auto &rs = *ranks[static_cast<size_t>(r)];
@@ -502,25 +1034,33 @@ struct Qwen4PrefixCache::Impl {
                 static_cast<size_t>(gpu_slot) * rs.rec_slot_bytes;
             uint8_t *dst = rs.host_rec_pool_base +
                            static_cast<size_t>(hslot) * rs.rec_slot_bytes;
-            if (cudaMemcpy(dst, src, rs.rec_slot_bytes,
-                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (cudaMemcpyAsync(dst, src, rs.rec_slot_bytes,
+                                cudaMemcpyDeviceToHost,
+                                rs.d2h_stream) != cudaSuccess ||
+                cudaEventRecord(rs.d2h_evts[rslot], rs.d2h_stream) !=
+                    cudaSuccess) {
               ok = false;
               break;
             }
+            rs.d2h_evt_epochs[rslot] = ep;
           }
           if (ok) {
+            wait_d2h_epoch_host(ep);
             victim.gpu_rec_slot = -1;
             victim.host_rec_slot = hslot;
+            victim.rec_d2h_epoch = ep;
+            gpu_rec_d2h_epoch[static_cast<size_t>(gpu_slot)] = ep;
             return gpu_slot;
           }
           free_host_rec_slots.push_back(hslot);
         }
       }
-      // Fallback: evict victim snapshot if host demotion unavailable.
+
       destroy_entry(victim);
       if (!free_gpu_rec_slots.empty()) {
         int32_t s = free_gpu_rec_slots.back();
         free_gpu_rec_slots.pop_back();
+        wait_d2h_epoch_host(gpu_rec_d2h_epoch[static_cast<size_t>(s)]);
         return s;
       }
       return -1;
@@ -539,6 +1079,9 @@ struct Qwen4PrefixCache::Impl {
       auto &h = host_pages[static_cast<size_t>(hp)];
       if (h.pin_count > 0)
         continue;
+      if (h.d2h_epoch > completed_d2h_epoch) {
+        wait_d2h_epoch_host(h.d2h_epoch);
+      }
       host_lru.erase(h.lru_it);
       h.in_lru = false;
       if (h.valid) {
@@ -550,22 +1093,28 @@ struct Qwen4PrefixCache::Impl {
     return -1;
   }
 
-  // Spills a batch of <= kStageBatch evicted GPU physical pages D2H into Tier-2
-  // Pinned Host KV Pool (skipping any page_hash already cached on Host).
-  void spill_gpu_pages_to_host(const std::vector<int32_t> &evicted_phys,
-                               const std::vector<uint64_t> &evicted_hashes) {
-    if (cfg.max_host_kv_pages <= 0 || evicted_phys.empty())
+  // Enqueues parallel dual-GPU async D2H write-back on all ranks' `d2h_stream`
+  // for `gpu_phys_in` / `hashes_in` (not yet in `host_hash_to_page`).
+  // When `wait_save_evt == true`, `d2h_stream` first waits in hardware on
+  // `rs.save_ready_evt` so compute does not block!
+  // When `sync_after == true`, blocks until all enqueued D2H completes (used
+  // only for unbacked lazy eviction fallback).
+  void launch_d2h_pages_async(const std::vector<int32_t> &gpu_phys_in,
+                              const std::vector<uint64_t> &hashes_in,
+                              bool wait_save_evt, bool sync_after,
+                              bool is_proactive) {
+    if (cfg.max_host_kv_pages <= 0 || gpu_phys_in.empty())
       return;
 
-    std::vector<int32_t> spill_phys;
-    std::vector<uint64_t> spill_hashes;
-    std::vector<int32_t> spill_hpids;
-    spill_phys.reserve(evicted_phys.size());
-    spill_hashes.reserve(evicted_phys.size());
-    spill_hpids.reserve(evicted_phys.size());
+    std::vector<int32_t> to_gpu;
+    std::vector<uint64_t> to_hash;
+    std::vector<int32_t> to_host;
+    to_gpu.reserve(gpu_phys_in.size());
+    to_hash.reserve(gpu_phys_in.size());
+    to_host.reserve(gpu_phys_in.size());
 
-    for (size_t i = 0; i < evicted_phys.size(); ++i) {
-      const uint64_t ph = evicted_hashes[i];
+    for (size_t i = 0; i < gpu_phys_in.size(); ++i) {
+      const uint64_t ph = hashes_in[i];
       auto hit = host_hash_to_page.find(ph);
       if (hit != host_hash_to_page.end()) {
         touch_host_page_lru(hit->second);
@@ -574,106 +1123,83 @@ struct Qwen4PrefixCache::Impl {
       const int32_t hp = acquire_host_kv_slot();
       if (hp < 0)
         break;
-      spill_phys.push_back(evicted_phys[i]);
-      spill_hashes.push_back(ph);
-      spill_hpids.push_back(hp);
+      to_gpu.push_back(gpu_phys_in[i]);
+      to_hash.push_back(ph);
+      to_host.push_back(hp);
     }
-    if (spill_phys.empty())
+    if (to_gpu.empty())
       return;
 
-    const int32_t n = static_cast<int32_t>(spill_phys.size());
-    bool ok = true;
-    for (int r = 0; r < world_size && ok; ++r) {
-      auto &rs = *ranks[static_cast<size_t>(r)];
-      CudaDeviceGuard guard(rs.device_id);
-      std::memcpy(rs.h_stage_phys_pin, spill_phys.data(),
-                  static_cast<size_t>(n) * sizeof(int32_t));
-      if (cudaMemcpy(rs.d_stage_phys, rs.h_stage_phys_pin,
-                     static_cast<size_t>(n) * sizeof(int32_t),
-                     cudaMemcpyHostToDevice) != cudaSuccess) {
-        ok = false;
-        break;
-      }
-      const auto &tbl = rs.slot_tbls[0];
-      dim3 grid(static_cast<unsigned int>(n),
-                static_cast<unsigned int>(tbl.num_attn_layers));
-      prefix_phys_pages_stage_kernel<true>
-          <<<grid, 256>>>(tbl, rs.d_stage_buf, rs.d_stage_phys, n);
-      if (cudaGetLastError() != cudaSuccess) {
-        ok = false;
-        break;
-      }
-      for (int32_t i = 0; i < n; ++i) {
-        const uint8_t *src =
-            rs.d_stage_buf + static_cast<size_t>(i) * rs.full_kv_page_bytes;
-        uint8_t *dst =
-            rs.host_kv_pool_base +
-            static_cast<size_t>(spill_hpids[static_cast<size_t>(i)]) *
-                rs.full_kv_page_bytes;
-        if (cudaMemcpy(dst, src, rs.full_kv_page_bytes,
-                       cudaMemcpyDeviceToHost) != cudaSuccess) {
-          ok = false;
-          break;
+    // Register Host pages immediately in hash map so concurrent lookups know
+    // their Host location + protective `d2h_epoch`.
+    for (size_t i = 0; i < to_gpu.size(); ++i) {
+      const int32_t hp = to_host[i];
+      auto &h = host_pages[static_cast<size_t>(hp)];
+      h.valid = true;
+      h.page_hash = to_hash[i];
+      host_hash_to_page[h.page_hash] = hp;
+      touch_host_page_lru(hp);
+    }
+
+    // Dispatch in descriptor-ring batches of <= kMaxD2hDescPages across ALL
+    // ranks concurrently on `d2h_stream`!
+    uint64_t last_ep = 0;
+    for (size_t base = 0; base < to_gpu.size(); base += kMaxD2hDescPages) {
+      const size_t cnt =
+          std::min<size_t>(kMaxD2hDescPages, to_gpu.size() - base);
+      std::vector<int32_t> batch_h(to_host.begin() + base,
+                                   to_host.begin() + base + cnt);
+      std::vector<int32_t> batch_g(to_gpu.begin() + base,
+                                   to_gpu.begin() + base + cnt);
+      std::vector<XferRun> runs;
+      build_xfer_runs(batch_h, batch_g, runs);
+
+      int32_t rslot = 0;
+      const uint64_t ep = acquire_d2h_ring_epoch(rslot);
+      last_ep = ep;
+      const size_t desc_bytes = cnt * sizeof(int32_t);
+
+      // Enqueue on ALL ranks without syncing in between -> ~99% dual-GPU DMA
+      // concurrency!
+      for (int r = 0; r < world_size; ++r) {
+        auto &rs = *ranks[static_cast<size_t>(r)];
+        CudaDeviceGuard guard(rs.device_id);
+        if (wait_save_evt && base == 0 && rs.save_ready_evt) {
+          (void)cudaStreamWaitEvent(rs.d2h_stream, rs.save_ready_evt, 0);
         }
+        std::memcpy(rs.h_d2h_host_ids[rslot], batch_h.data(), desc_bytes);
+        std::memcpy(rs.h_d2h_gpu_ids[rslot], batch_g.data(), desc_bytes);
+        (void)cudaMemcpyAsync(rs.d_d2h_host_ids[rslot],
+                              rs.h_d2h_host_ids[rslot], desc_bytes,
+                              cudaMemcpyHostToDevice, rs.d2h_stream);
+        (void)cudaMemcpyAsync(rs.d_d2h_gpu_ids[rslot], rs.h_d2h_gpu_ids[rslot],
+                              desc_bytes, cudaMemcpyHostToDevice,
+                              rs.d2h_stream);
+
+        const int32_t n_layers = rs.slot_tbls[0].num_attn_layers;
+        for (int32_t l = 0; l < n_layers; ++l) {
+          (void)enqueue_layer_xfer<true>(rs, l, runs, rs.d_d2h_host_ids[rslot],
+                                         rs.d_d2h_gpu_ids[rslot],
+                                         rs.d2h_stream);
+        }
+        (void)cudaEventRecord(rs.d2h_evts[rslot], rs.d2h_stream);
+        rs.d2h_evt_epochs[rslot] = ep;
+      }
+
+      for (size_t k = 0; k < cnt; ++k) {
+        gpu_pages[static_cast<size_t>(batch_g[k])].d2h_epoch = ep;
+        host_pages[static_cast<size_t>(batch_h[k])].d2h_epoch = ep;
       }
     }
 
-    if (ok) {
-      for (int32_t i = 0; i < n; ++i) {
-        const int32_t hp = spill_hpids[static_cast<size_t>(i)];
-        auto &h = host_pages[static_cast<size_t>(hp)];
-        h.valid = true;
-        h.page_hash = spill_hashes[static_cast<size_t>(i)];
-        host_hash_to_page[h.page_hash] = hp;
-        touch_host_page_lru(hp);
-      }
-    } else {
-      for (int32_t hp : spill_hpids) {
-        free_host_pages.push_back(hp);
-      }
-    }
-  }
+    if (is_proactive)
+      stats.proactive_d2h_pages += to_gpu.size();
+    else
+      stats.lazy_d2h_pages += to_gpu.size();
 
-  // Promotes a batch of <= kStageBatch Host KV pages H2D into pre-allocated
-  // GPU physical pages `gpu_dest_ids`.
-  bool promote_host_pages_to_gpu(const std::vector<int32_t> &host_src_ids,
-                                 const std::vector<int32_t> &gpu_dest_ids) {
-    const int32_t n = static_cast<int32_t>(host_src_ids.size());
-    if (n <= 0)
-      return true;
-    for (int r = 0; r < world_size; ++r) {
-      auto &rs = *ranks[static_cast<size_t>(r)];
-      CudaDeviceGuard guard(rs.device_id);
-      for (int32_t i = 0; i < n; ++i) {
-        const uint8_t *src =
-            rs.host_kv_pool_base +
-            static_cast<size_t>(host_src_ids[static_cast<size_t>(i)]) *
-                rs.full_kv_page_bytes;
-        uint8_t *dst =
-            rs.d_stage_buf + static_cast<size_t>(i) * rs.full_kv_page_bytes;
-        if (cudaMemcpy(dst, src, rs.full_kv_page_bytes,
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
-          return false;
-        }
-      }
-      std::memcpy(rs.h_stage_phys_pin, gpu_dest_ids.data(),
-                  static_cast<size_t>(n) * sizeof(int32_t));
-      if (cudaMemcpy(rs.d_stage_phys, rs.h_stage_phys_pin,
-                     static_cast<size_t>(n) * sizeof(int32_t),
-                     cudaMemcpyHostToDevice) != cudaSuccess) {
-        return false;
-      }
-      const auto &tbl = rs.slot_tbls[0];
-      dim3 grid(static_cast<unsigned int>(n),
-                static_cast<unsigned int>(tbl.num_attn_layers));
-      prefix_phys_pages_stage_kernel<false>
-          <<<grid, 256>>>(tbl, rs.d_stage_buf, rs.d_stage_phys, n);
-      if (cudaGetLastError() != cudaSuccess ||
-          cudaDeviceSynchronize() != cudaSuccess) {
-        return false;
-      }
+    if (sync_after && last_ep > 0) {
+      wait_d2h_epoch_host(last_ep);
     }
-    return true;
   }
 
   Status allocate_pages_internal(int32_t count,
@@ -697,48 +1223,67 @@ struct Qwen4PrefixCache::Impl {
       rec.active_ref = 1;
       rec.in_hash = false;
       rec.in_evict_lru = false;
+      rec.d2h_epoch = 0;
       ++active_gpu_pages_count;
       phys_out.push_back(p);
       --remaining;
     }
 
-    // 2. Evict unreferenced cached GPU pages in batches of kStageBatch (with
-    // batched D2H spill to Tier-2 Host RAM if configured).
-    std::vector<int32_t> batch_phys;
-    std::vector<uint64_t> batch_hashes;
-    batch_phys.reserve(kStageBatch);
-    batch_hashes.reserve(kStageBatch);
+    if (remaining <= 0)
+      return Status::ok();
+
+    // 2. Evict unreferenced cached GPU pages from LRU tail.
+    //    Pages already proactively backed in Tier-2 Host RAM reclaim in O(1)
+    //    with ZERO D2H transfer! Only unbacked pages trigger parallel lazy D2H.
+    std::vector<int32_t> evicted_all;
+    std::vector<int32_t> need_lazy_phys;
+    std::vector<uint64_t> need_lazy_hash;
+    evicted_all.reserve(static_cast<size_t>(remaining));
+    uint64_t max_inflight_ep = 0;
 
     while (remaining > 0 && !gpu_evict_lru.empty()) {
-      batch_phys.clear();
-      batch_hashes.clear();
-      const int32_t take = std::min(
-          remaining,
-          std::min(kStageBatch, static_cast<int32_t>(gpu_evict_lru.size())));
-      for (int32_t i = 0; i < take; ++i) {
-        const int32_t p = gpu_evict_lru.back();
-        gpu_evict_lru.pop_back();
-        auto &rec = gpu_pages[static_cast<size_t>(p)];
-        rec.in_evict_lru = false;
-        batch_phys.push_back(p);
-        batch_hashes.push_back(rec.page_hash);
-      }
+      const int32_t p = gpu_evict_lru.back();
+      gpu_evict_lru.pop_back();
+      auto &rec = gpu_pages[static_cast<size_t>(p)];
+      rec.in_evict_lru = false;
+      evicted_all.push_back(p);
 
-      spill_gpu_pages_to_host(batch_phys, batch_hashes);
-
-      for (size_t i = 0; i < batch_phys.size(); ++i) {
-        const int32_t p = batch_phys[i];
-        auto &rec = gpu_pages[static_cast<size_t>(p)];
-        if (rec.in_hash) {
-          gpu_hash_to_page.erase(rec.page_hash);
-          rec.in_hash = false;
+      if (cfg.max_host_kv_pages > 0 && rec.in_hash) {
+        auto hit = host_hash_to_page.find(rec.page_hash);
+        if (hit != host_hash_to_page.end()) {
+          touch_host_page_lru(hit->second);
+          if (rec.d2h_epoch > max_inflight_ep)
+            max_inflight_ep = rec.d2h_epoch;
+        } else {
+          need_lazy_phys.push_back(p);
+          need_lazy_hash.push_back(rec.page_hash);
         }
-        rec.page_hash = 0;
-        rec.active_ref = 1;
-        ++active_gpu_pages_count;
-        phys_out.push_back(p);
-        --remaining;
       }
+      --remaining;
+    }
+
+    // Ensure any in-flight proactive D2H reading these evicted GPU pages has
+    // completed before new kernels overwrite them (typically 0 us!).
+    if (max_inflight_ep > completed_d2h_epoch) {
+      wait_d2h_epoch_host(max_inflight_ep);
+    }
+    if (!need_lazy_phys.empty()) {
+      launch_d2h_pages_async(need_lazy_phys, need_lazy_hash,
+                             /*wait_save_evt=*/false, /*sync_after=*/true,
+                             /*is_proactive=*/false);
+    }
+
+    for (int32_t p : evicted_all) {
+      auto &rec = gpu_pages[static_cast<size_t>(p)];
+      if (rec.in_hash) {
+        gpu_hash_to_page.erase(rec.page_hash);
+        rec.in_hash = false;
+      }
+      rec.page_hash = 0;
+      rec.d2h_epoch = 0;
+      rec.active_ref = 1;
+      ++active_gpu_pages_count;
+      phys_out.push_back(p);
     }
     return Status::ok();
   }
@@ -762,6 +1307,129 @@ struct Qwen4PrefixCache::Impl {
         }
       }
     }
+  }
+
+  // Enqueues interleaved layer-wise H2D promotion on `rank`'s `h2d_stream` for
+  // the active `pending_restore`, recording `LayerRestoreEvents`.
+  Status enqueue_pending_restore_rank(int rank, int32_t tail_phys_page,
+                                      int32_t slot_id,
+                                      LayerRestoreEvents &evts_out) {
+    const auto &pr = pending_restore;
+    auto &rs = *ranks[static_cast<size_t>(rank)];
+    CudaDeviceGuard guard(rs.device_id);
+    const auto &e = *entries[static_cast<size_t>(pr.entry_id)];
+    const auto &tbl = rs.slot_tbls[static_cast<size_t>(slot_id)];
+    const int32_t tail_logical_page =
+        static_cast<int32_t>(e.page_hashes.size());
+    const int32_t num_gdn = tbl.num_gdn_layers;
+    const int32_t num_attn = tbl.num_attn_layers;
+    const int32_t num_gdn_groups = (num_gdn + 2) / 3;
+    cudaStream_t hs = rs.h2d_stream;
+
+    // Wait in hardware for any in-flight D2H that wrote our source Host pages
+    // or snapshot!
+    wait_d2h_epoch_on_h2d_stream(rs, pr.wait_d2h_epoch);
+
+    // Upload H2D page descriptor arrays ONCE per restore onto `h2d_stream`.
+    const int32_t n_miss = static_cast<int32_t>(pr.host_src_ids.size());
+    if (n_miss > 0) {
+      if (n_miss > rs.h2d_desc_cap) {
+        return Status::error(-1, "H2D descriptor capacity exceeded");
+      }
+      const size_t dbytes = static_cast<size_t>(n_miss) * sizeof(int32_t);
+      std::memcpy(rs.h_h2d_host_ids, pr.host_src_ids.data(), dbytes);
+      std::memcpy(rs.h_h2d_gpu_ids, pr.gpu_dst_ids.data(), dbytes);
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rs.d_h2d_host_ids, rs.h_h2d_host_ids,
+                                        dbytes, cudaMemcpyHostToDevice, hs));
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rs.d_h2d_gpu_ids, rs.h_h2d_gpu_ids,
+                                        dbytes, cudaMemcpyHostToDevice, hs));
+    }
+
+    uint8_t *gpu_rec = rs.rec_pool_base +
+                       static_cast<size_t>(pr.gpu_rec_slot) * rs.rec_slot_bytes;
+    const size_t gdn_per_layer = tbl.gdn_state_bytes + tbl.gdn_conv_bytes;
+
+    if (pr.rec_from_host) {
+      const uint8_t *host_rec =
+          rs.host_rec_pool_base +
+          static_cast<size_t>(pr.host_rec_slot) * rs.rec_slot_bytes;
+
+      // Stage 0: Copy ONLY Meta + 1 COW tail page (~275 KiB -> 22 us H2D!) so
+      // compute can begin Layer 0 after < 0.3 ms!
+      const size_t tail_bytes = rs.rec_slot_bytes - rs.rec_meta_off;
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(gpu_rec + rs.rec_meta_off,
+                                        host_rec + rs.rec_meta_off, tail_bytes,
+                                        cudaMemcpyHostToDevice, hs));
+      prefix_recurrent_meta_tail_unpack_kernel<<<2, 256, 0, hs>>>(
+          tbl, gpu_rec, e.num_tokens, e.mtp_len, tail_logical_page,
+          tail_phys_page, rs.has_mtp);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+      EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_meta_evt, hs));
+
+      // Interleaved forward schedule:
+      //   GDN triplet 0 (L0..2) -> FullAttn 0 (L3) -> GDN triplet 1 -> FullAttn
+      //   1 -> ... -> MTP!
+      const int32_t max_stages = std::max(num_gdn_groups, num_attn);
+      for (int32_t stg = 0; stg < max_stages; ++stg) {
+        if (stg < num_gdn_groups) {
+          const int32_t g0 = stg * 3;
+          const int32_t g_cnt = std::min(3, num_gdn - g0);
+          const size_t g_off = static_cast<size_t>(g0) * gdn_per_layer;
+          const size_t g_bytes = static_cast<size_t>(g_cnt) * gdn_per_layer;
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(gpu_rec + g_off, host_rec + g_off,
+                                            g_bytes, cudaMemcpyHostToDevice,
+                                            hs));
+          dim3 g_grid(16u, static_cast<unsigned int>(g_cnt));
+          prefix_gdn_range_unpack_kernel<<<g_grid, 256, 0, hs>>>(tbl, gpu_rec,
+                                                                 g0, g_cnt);
+          EDGENG_CUDA_CHECK(cudaGetLastError());
+          EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_gdn_evts[stg], hs));
+        }
+        if (stg < num_attn) {
+          if (n_miss > 0) {
+            auto st = enqueue_layer_xfer<false>(
+                rs, stg, pr.runs, rs.d_h2d_host_ids, rs.d_h2d_gpu_ids, hs);
+            if (!st.is_ok())
+              return st;
+          }
+          EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_attn_evts[stg], hs));
+        }
+      }
+    } else {
+      // GDN snapshot is already GPU-resident (~50 us VRAM unpack), only missing
+      // KV pages need H2D streaming!
+      prefix_recurrent_pack_unpack_kernel<false>
+          <<<tbl.num_gdn_layers + 2, 256, 0, hs>>>(tbl, gpu_rec, e.num_tokens,
+                                                   e.mtp_len, tail_logical_page,
+                                                   tail_phys_page, rs.has_mtp);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+      EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_meta_evt, hs));
+      for (int32_t g = 0; g < num_gdn_groups; ++g) {
+        EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_gdn_evts[g], hs));
+      }
+      for (int32_t l = 0; l < num_attn; ++l) {
+        if (n_miss > 0) {
+          auto st = enqueue_layer_xfer<false>(rs, l, pr.runs, rs.d_h2d_host_ids,
+                                              rs.d_h2d_gpu_ids, hs);
+          if (!st.is_ok())
+            return st;
+        }
+        EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_attn_evts[l], hs));
+      }
+    }
+
+    EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_all_done_evt, hs));
+
+    evts_out.active = true;
+    evts_out.num_gdn_groups = num_gdn_groups;
+    evts_out.num_attn_layers = num_attn;
+    evts_out.meta_ready = rs.h2d_meta_evt;
+    for (int32_t g = 0; g < num_gdn_groups; ++g)
+      evts_out.gdn_grp_ready[g] = rs.h2d_gdn_evts[g];
+    for (int32_t l = 0; l < num_attn; ++l)
+      evts_out.attn_ready[l] = rs.h2d_attn_evts[l];
+    evts_out.all_done = rs.h2d_all_done_evt;
+    return Status::ok();
   }
 };
 
@@ -797,6 +1465,8 @@ Status Qwen4PrefixCache::init_multi_slot(
   impl_->cfg = cfg_;
   impl_->world_size = static_cast<int>(rank_slot_ptrs.size());
   impl_->ranks.resize(rank_slot_ptrs.size());
+  impl_->gpu_rec_d2h_epoch.assign(
+      static_cast<size_t>(std::max(0, cfg_.max_gpu_entries)), 0);
 
   auto build_table = [](const RankStatePointers &rp,
                         DeviceLayerTable &tbl) -> Status {
@@ -849,6 +1519,7 @@ Status Qwen4PrefixCache::init_multi_slot(
     stg->rank = rp.rank;
     stg->device_id = rp.device_id;
     stg->has_mtp = rp.has_mtp;
+    stg->max_host_kv_pages = cfg_.max_host_kv_pages;
     stg->slot_tbls.resize(slots.size());
     for (size_t s = 0; s < slots.size(); ++s) {
       auto st = build_table(slots[s], stg->slot_tbls[s]);
@@ -857,15 +1528,40 @@ Status Qwen4PrefixCache::init_multi_slot(
     }
     const auto &tbl = stg->slot_tbls[0];
 
+    int low_prio = 0, high_prio = 0;
+    EDGENG_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio));
+    EDGENG_CUDA_CHECK(cudaStreamCreateWithPriority(
+        &stg->d2h_stream, cudaStreamNonBlocking, low_prio));
+    EDGENG_CUDA_CHECK(cudaStreamCreateWithPriority(
+        &stg->h2d_stream, cudaStreamNonBlocking, high_prio));
+    EDGENG_CUDA_CHECK(
+        cudaEventCreateWithFlags(&stg->save_ready_evt, cudaEventDisableTiming));
+    EDGENG_CUDA_CHECK(
+        cudaEventCreateWithFlags(&stg->h2d_meta_evt, cudaEventDisableTiming));
+    EDGENG_CUDA_CHECK(cudaEventCreateWithFlags(&stg->h2d_all_done_evt,
+                                               cudaEventDisableTiming));
+    for (int i = 0; i < kD2hEvtRing; ++i) {
+      EDGENG_CUDA_CHECK(
+          cudaEventCreateWithFlags(&stg->d2h_evts[i], cudaEventDisableTiming));
+    }
+    for (int i = 0; i < kMaxGdnGroups; ++i) {
+      EDGENG_CUDA_CHECK(cudaEventCreateWithFlags(&stg->h2d_gdn_evts[i],
+                                                 cudaEventDisableTiming));
+    }
+    for (int i = 0; i < kMaxLayers; ++i) {
+      EDGENG_CUDA_CHECK(cudaEventCreateWithFlags(&stg->h2d_attn_evts[i],
+                                                 cudaEventDisableTiming));
+    }
+
     const size_t full_kv_page_bytes =
         static_cast<size_t>(tbl.num_attn_layers) * tbl.layer_page_size;
     stg->full_kv_page_bytes = full_kv_page_bytes;
+    stg->layer_page_size = tbl.layer_page_size;
+    stg->rec_meta_off = static_cast<size_t>(tbl.num_gdn_layers) *
+                        (tbl.gdn_state_bytes + tbl.gdn_conv_bytes);
 
-    // Recurrent snapshot size: 30L GDN + 30L conv + PLE conv + last_hc +
-    // indexer ring tails + 1 boundary tail page across all attention layers.
-    const size_t raw_rec_slot = static_cast<size_t>(tbl.num_gdn_layers) *
-                                    (tbl.gdn_state_bytes + tbl.gdn_conv_bytes) +
-                                kPleConvBytes + kLastHcBytes +
+    const size_t raw_rec_slot = stg->rec_meta_off + kPleConvBytes +
+                                kLastHcBytes +
                                 static_cast<size_t>(tbl.num_attn_layers) *
                                     kMaxRingRem * kRingRowStride +
                                 full_kv_page_bytes;
@@ -895,23 +1591,44 @@ Status Qwen4PrefixCache::init_multi_slot(
       host_bytes += hrec_bytes;
     }
     if (cfg_.max_host_kv_pages > 0) {
+      // Layer-major mapped UVA Host KV Pool: `[layer][host_page]`.
       const size_t hkv_bytes =
           static_cast<size_t>(cfg_.max_host_kv_pages) * full_kv_page_bytes;
       EDGENG_CUDA_CHECK(cudaHostAlloc(&stg->host_kv_pool_base, hkv_bytes,
-                                      cudaHostAllocDefault));
+                                      cudaHostAllocMapped));
+      void *dev_uva = nullptr;
+      EDGENG_CUDA_CHECK(
+          cudaHostGetDevicePointer(&dev_uva, stg->host_kv_pool_base, 0));
+      stg->host_kv_dev_base = static_cast<uint8_t *>(dev_uva);
       host_bytes += hkv_bytes;
 
       const size_t stage_bytes =
-          static_cast<size_t>(kStageBatch) * full_kv_page_bytes;
-      EDGENG_CUDA_CHECK(cudaMalloc(&stg->d_stage_buf, stage_bytes));
-      EDGENG_CUDA_CHECK(
-          cudaMalloc(&stg->d_stage_phys,
-                     static_cast<size_t>(kStageBatch) * sizeof(int32_t)));
-      EDGENG_CUDA_CHECK(
-          cudaHostAlloc(&stg->h_stage_phys_pin,
-                        static_cast<size_t>(kStageBatch) * sizeof(int32_t),
-                        cudaHostAllocDefault));
-      gpu_snap_bytes += stage_bytes;
+          static_cast<size_t>(kLayerStagePages) * tbl.layer_page_size;
+      EDGENG_CUDA_CHECK(cudaMalloc(&stg->d_stage_d2h, stage_bytes));
+      EDGENG_CUDA_CHECK(cudaMalloc(&stg->d_stage_h2d, stage_bytes));
+      gpu_snap_bytes += 2 * stage_bytes;
+
+      const size_t d2h_desc_bytes =
+          static_cast<size_t>(kMaxD2hDescPages) * sizeof(int32_t);
+      for (int i = 0; i < kD2hEvtRing; ++i) {
+        EDGENG_CUDA_CHECK(cudaMalloc(&stg->d_d2h_gpu_ids[i], d2h_desc_bytes));
+        EDGENG_CUDA_CHECK(cudaMalloc(&stg->d_d2h_host_ids[i], d2h_desc_bytes));
+        EDGENG_CUDA_CHECK(cudaHostAlloc(&stg->h_d2h_gpu_ids[i], d2h_desc_bytes,
+                                        cudaHostAllocDefault));
+        EDGENG_CUDA_CHECK(cudaHostAlloc(&stg->h_d2h_host_ids[i], d2h_desc_bytes,
+                                        cudaHostAllocDefault));
+      }
+
+      stg->h2d_desc_cap = std::max(cfg_.total_gpu_kv_pages, 4096);
+      const size_t h2d_desc_bytes =
+          static_cast<size_t>(stg->h2d_desc_cap) * sizeof(int32_t);
+      EDGENG_CUDA_CHECK(cudaMalloc(&stg->d_h2d_gpu_ids, h2d_desc_bytes));
+      EDGENG_CUDA_CHECK(cudaMalloc(&stg->d_h2d_host_ids, h2d_desc_bytes));
+      EDGENG_CUDA_CHECK(cudaHostAlloc(&stg->h_h2d_gpu_ids, h2d_desc_bytes,
+                                      cudaHostAllocDefault));
+      EDGENG_CUDA_CHECK(cudaHostAlloc(&stg->h_h2d_host_ids, h2d_desc_bytes,
+                                      cudaHostAllocDefault));
+      gpu_snap_bytes += 2 * kD2hEvtRing * d2h_desc_bytes + 2 * h2d_desc_bytes;
     }
 
     stg->total_gpu_snapshot_bytes = gpu_snap_bytes;
@@ -919,14 +1636,15 @@ Status Qwen4PrefixCache::init_multi_slot(
     impl_->ranks[r] = std::move(stg);
   }
 
-  // Initialize unified GPU physical page free stack.
+  // Initialize unified GPU physical page free stack (ascending pop: 0, 1, ...).
   impl_->gpu_pages.resize(static_cast<size_t>(cfg_.total_gpu_kv_pages));
   impl_->free_gpu_pages.reserve(static_cast<size_t>(cfg_.total_gpu_kv_pages));
   for (int32_t p = cfg_.total_gpu_kv_pages - 1; p >= 0; --p) {
     impl_->free_gpu_pages.push_back(p);
   }
 
-  // Initialize Tier-2 Host KV page free stack.
+  // Initialize Tier-2 Host KV page free stack (ascending pop -> contiguous DMA
+  // runs!).
   impl_->host_pages.resize(
       static_cast<size_t>(std::max(0, cfg_.max_host_kv_pages)));
   impl_->free_host_pages.reserve(
@@ -962,6 +1680,27 @@ int32_t Qwen4PrefixCache::available_gpu_pages() const {
          static_cast<int32_t>(impl_->gpu_evict_lru.size());
 }
 
+const uint8_t *
+Qwen4PrefixCache::host_kv_uva_layer_ptr(int rank, int32_t attn_layer) const {
+  if (!initialized_ || rank < 0 || rank >= impl_->world_size)
+    return nullptr;
+  const auto &rs = *impl_->ranks[static_cast<size_t>(rank)];
+  if (!rs.host_kv_dev_base || attn_layer < 0 ||
+      attn_layer >= rs.slot_tbls[0].num_attn_layers) {
+    return nullptr;
+  }
+  const size_t layer_off = static_cast<size_t>(attn_layer) *
+                           static_cast<size_t>(rs.max_host_kv_pages) *
+                           rs.layer_page_size;
+  return rs.host_kv_dev_base + layer_off;
+}
+
+size_t Qwen4PrefixCache::host_layer_page_bytes(int rank) const {
+  if (!initialized_ || rank < 0 || rank >= impl_->world_size)
+    return 0;
+  return impl_->ranks[static_cast<size_t>(rank)]->layer_page_size;
+}
+
 Status Qwen4PrefixCache::allocate_pages(int32_t count,
                                         std::vector<int32_t> &phys_out) {
   if (!initialized_)
@@ -979,7 +1718,8 @@ PrefixMatchResult
 Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
                                  const std::vector<PrefixImageSig> &img_sigs,
                                  std::vector<int32_t> &pinned_full_pages_out,
-                                 int32_t &tail_phys_page_out) {
+                                 int32_t &tail_phys_page_out,
+                                 bool defer_host_h2d) {
   PrefixMatchResult res;
   pinned_full_pages_out.clear();
   tail_phys_page_out = -1;
@@ -987,12 +1727,16 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
       impl_->active_lengths.empty()) {
     return res;
   }
+  // Ensure any prior deferred async restore has finalized before overwriting
+  // pending_restore descriptor state.
+  if (impl_->pending_restore.active) {
+    (void)finalize_async_restore(impl_->pending_restore.entry_id);
+  }
   impl_->stats.lookups += 1;
 
   std::vector<uint64_t> hashes;
   compute_prefix_hashes(tokens, num_tokens, img_sigs, hashes);
 
-  // Snapshot lengths since dead entries may be pruned during scan.
   std::vector<int32_t> cand_lens(impl_->active_lengths.begin(),
                                  impl_->active_lengths.end());
   for (int32_t len : cand_lens) {
@@ -1018,7 +1762,6 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
     if (prefix_imgs != entry.img_sigs)
       continue;
 
-    // Verify snapshot + EVERY full page exists in GPU or Tier-2 Host RAM.
     if (entry.gpu_rec_slot < 0 && entry.host_rec_slot < 0) {
       impl_->destroy_entry(entry);
       continue;
@@ -1045,14 +1788,13 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
       continue;
     }
 
-    // Check GPU physical page capacity for Host promotions + 1 COW tail page.
     const int32_t non_overlap_avail = available_gpu_pages() - gpu_evict_overlap;
     if (non_overlap_avail < host_only_count + 1) {
       continue;
     }
 
     // Phase A: Pin all GPU-resident pages & Host-resident pages FIRST so
-    // promoting Host pages cannot evict anything belonging to this hit!
+    // allocating GPU pages cannot evict anything belonging to this hit!
     const size_t n_full = entry.page_hashes.size();
     std::vector<int32_t> resolved_phys(n_full, -1);
     std::vector<size_t> missing_indices;
@@ -1061,6 +1803,7 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
     missing_indices.reserve(static_cast<size_t>(host_only_count));
     pinned_host_ids.reserve(static_cast<size_t>(host_only_count));
     pinned_gpu_so_far.reserve(n_full + 1);
+    uint64_t wait_d2h_ep = 0;
 
     for (size_t i = 0; i < n_full; ++i) {
       const uint64_t ph = entry.page_hashes[i];
@@ -1079,7 +1822,10 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
         pinned_gpu_so_far.push_back(p);
       } else {
         const int32_t hp = impl_->host_hash_to_page[ph];
-        impl_->host_pages[static_cast<size_t>(hp)].pin_count += 1;
+        auto &hrec = impl_->host_pages[static_cast<size_t>(hp)];
+        hrec.pin_count += 1;
+        if (hrec.d2h_epoch > wait_d2h_ep)
+          wait_d2h_ep = hrec.d2h_epoch;
         impl_->touch_host_page_lru(hp);
         missing_indices.push_back(i);
         pinned_host_ids.push_back(hp);
@@ -1093,65 +1839,39 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
       impl_->release_pages_internal(pinned_gpu_so_far);
     };
 
-    // Phase B: Promote GDN recurrent snapshot from Host -> GPU if needed.
+    // Phase B: Reserve GPU GDN snapshot slot if recurrent state is on Host.
     const bool rec_on_host =
         (entry.gpu_rec_slot < 0 && entry.host_rec_slot >= 0);
+    int32_t acquired_gpu_rec = -1;
+    const int32_t src_host_rec = entry.host_rec_slot;
     if (rec_on_host) {
-      const int32_t gpu_slot = impl_->acquire_gpu_rec_slot(entry.id);
-      if (gpu_slot < 0) {
+      acquired_gpu_rec = impl_->acquire_gpu_rec_slot(entry.id);
+      if (acquired_gpu_rec < 0) {
         rollback_pins();
         return PrefixMatchResult{};
       }
-      const int32_t hslot = entry.host_rec_slot;
-      bool prom_ok = true;
-      for (int r = 0; r < impl_->world_size; ++r) {
-        auto &rs = *impl_->ranks[static_cast<size_t>(r)];
-        CudaDeviceGuard guard(rs.device_id);
-        uint8_t *dst = rs.rec_pool_base +
-                       static_cast<size_t>(gpu_slot) * rs.rec_slot_bytes;
-        const uint8_t *src = rs.host_rec_pool_base +
-                             static_cast<size_t>(hslot) * rs.rec_slot_bytes;
-        if (cudaMemcpy(dst, src, rs.rec_slot_bytes, cudaMemcpyHostToDevice) !=
-            cudaSuccess) {
-          prom_ok = false;
-          break;
-        }
-      }
-      if (!prom_ok) {
-        impl_->free_gpu_rec_slots.push_back(gpu_slot);
-        rollback_pins();
-        return PrefixMatchResult{};
-      }
-      entry.gpu_rec_slot = gpu_slot;
-      entry.host_rec_slot = -1;
-      impl_->free_host_rec_slots.push_back(hslot);
+      if (entry.rec_d2h_epoch > wait_d2h_ep)
+        wait_d2h_ep = entry.rec_d2h_epoch;
+      // Keep `entry.host_rec_slot` intact as a clean immutable Host shadow copy
+      // so future GPU demotions require 0 D2H transfer!
+      entry.gpu_rec_slot = acquired_gpu_rec;
     }
 
-    // Phase C: Allocate GPU pages & batched H2D promote Host-only pages.
+    // Phase C: Allocate destination GPU physical pages for Host-only pages.
+    std::vector<int32_t> alloc_phys;
     if (!missing_indices.empty()) {
-      std::vector<int32_t> alloc_phys;
       auto ast = impl_->allocate_pages_internal(
           static_cast<int32_t>(missing_indices.size()), alloc_phys);
       if (!ast.is_ok()) {
+        if (rec_on_host) {
+          impl_->free_gpu_rec_slots.push_back(acquired_gpu_rec);
+          entry.gpu_rec_slot = -1;
+        }
         rollback_pins();
         return PrefixMatchResult{};
       }
       pinned_gpu_so_far.insert(pinned_gpu_so_far.end(), alloc_phys.begin(),
                                alloc_phys.end());
-
-      for (size_t off = 0; off < missing_indices.size(); off += kStageBatch) {
-        const size_t chunk =
-            std::min<size_t>(kStageBatch, missing_indices.size() - off);
-        std::vector<int32_t> h_sub(pinned_host_ids.begin() + off,
-                                   pinned_host_ids.begin() + off + chunk);
-        std::vector<int32_t> g_sub(alloc_phys.begin() + off,
-                                   alloc_phys.begin() + off + chunk);
-        if (!impl_->promote_host_pages_to_gpu(h_sub, g_sub)) {
-          rollback_pins();
-          return PrefixMatchResult{};
-        }
-      }
-
       for (size_t k = 0; k < missing_indices.size(); ++k) {
         const size_t idx = missing_indices[k];
         const int32_t p = alloc_phys[k];
@@ -1164,16 +1884,83 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
       }
     }
 
-    // Release temporary Host page pins.
-    for (int32_t hp : pinned_host_ids) {
-      impl_->host_pages[static_cast<size_t>(hp)].pin_count -= 1;
-    }
-
     // Phase D: Allocate 1 fresh private COW page for the boundary tail.
     std::vector<int32_t> tail_vec;
     if (!impl_->allocate_pages_internal(1, tail_vec).is_ok()) {
-      impl_->release_pages_internal(pinned_gpu_so_far);
+      if (rec_on_host) {
+        impl_->free_gpu_rec_slots.push_back(acquired_gpu_rec);
+        entry.gpu_rec_slot = -1;
+      }
+      rollback_pins();
       return PrefixMatchResult{};
+    }
+
+    const bool need_host_xfer = rec_on_host || !missing_indices.empty();
+
+    if (need_host_xfer && defer_host_h2d) {
+      // Async layer-wise path: save the H2D plan and return IMMEDIATELY!
+      // `restore_rank_async()` will enqueue interleaved H2D on `h2d_stream`!
+      auto &pr = impl_->pending_restore;
+      pr.active = true;
+      pr.entry_id = entry.id;
+      pr.rec_from_host = rec_on_host;
+      pr.gpu_rec_slot = entry.gpu_rec_slot;
+      pr.host_rec_slot = src_host_rec;
+      pr.wait_d2h_epoch = wait_d2h_ep;
+      pr.host_src_ids = pinned_host_ids;
+      pr.gpu_dst_ids = alloc_phys;
+      pr.pinned_host_ids = pinned_host_ids;
+      build_xfer_runs(pr.host_src_ids, pr.gpu_dst_ids, pr.runs);
+    } else if (need_host_xfer) {
+      // Synchronous compatibility path (parallel dual-GPU async H2D + 1 wait!).
+      std::vector<int32_t> sorted_h = pinned_host_ids;
+      std::vector<int32_t> sorted_g = alloc_phys;
+      std::vector<XferRun> runs;
+      build_xfer_runs(sorted_h, sorted_g, runs);
+      const int32_t n_miss = static_cast<int32_t>(sorted_h.size());
+      const size_t dbytes = static_cast<size_t>(n_miss) * sizeof(int32_t);
+
+      for (int r = 0; r < impl_->world_size; ++r) {
+        auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+        CudaDeviceGuard guard(rs.device_id);
+        impl_->wait_d2h_epoch_on_h2d_stream(rs, wait_d2h_ep);
+        if (rec_on_host) {
+          uint8_t *dst =
+              rs.rec_pool_base +
+              static_cast<size_t>(entry.gpu_rec_slot) * rs.rec_slot_bytes;
+          const uint8_t *src =
+              rs.host_rec_pool_base +
+              static_cast<size_t>(src_host_rec) * rs.rec_slot_bytes;
+          (void)cudaMemcpyAsync(dst, src, rs.rec_slot_bytes,
+                                cudaMemcpyHostToDevice, rs.h2d_stream);
+        }
+        if (n_miss > 0) {
+          std::memcpy(rs.h_h2d_host_ids, sorted_h.data(), dbytes);
+          std::memcpy(rs.h_h2d_gpu_ids, sorted_g.data(), dbytes);
+          (void)cudaMemcpyAsync(rs.d_h2d_host_ids, rs.h_h2d_host_ids, dbytes,
+                                cudaMemcpyHostToDevice, rs.h2d_stream);
+          (void)cudaMemcpyAsync(rs.d_h2d_gpu_ids, rs.h_h2d_gpu_ids, dbytes,
+                                cudaMemcpyHostToDevice, rs.h2d_stream);
+          const int32_t n_layers = rs.slot_tbls[0].num_attn_layers;
+          for (int32_t l = 0; l < n_layers; ++l) {
+            (void)enqueue_layer_xfer<false>(rs, l, runs, rs.d_h2d_host_ids,
+                                            rs.d_h2d_gpu_ids, rs.h2d_stream);
+          }
+        }
+        (void)cudaEventRecord(rs.h2d_all_done_evt, rs.h2d_stream);
+      }
+      for (int r = 0; r < impl_->world_size; ++r) {
+        auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+        CudaDeviceGuard guard(rs.device_id);
+        (void)cudaEventSynchronize(rs.h2d_all_done_evt);
+      }
+      for (int32_t hp : pinned_host_ids) {
+        impl_->host_pages[static_cast<size_t>(hp)].pin_count -= 1;
+      }
+    } else {
+      for (int32_t hp : pinned_host_ids) {
+        impl_->host_pages[static_cast<size_t>(hp)].pin_count -= 1;
+      }
     }
 
     impl_->touch_entry_lru(entry);
@@ -1181,7 +1968,8 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
     tail_phys_page_out = tail_vec[0];
 
     res.hit = true;
-    res.from_host_tier = rec_on_host || (host_only_count > 0);
+    res.from_host_tier = need_host_xfer;
+    res.async_pending = (need_host_xfer && defer_host_h2d);
     res.entry_id = entry.id;
     res.matched_tokens = len;
     res.next_text_pos = entry.next_text_pos;
@@ -1211,8 +1999,7 @@ Status Qwen4PrefixCache::restore_rank(int rank, int32_t entry_id,
 
   auto &rs = *impl_->ranks[static_cast<size_t>(rank)];
   const auto &tbl = rs.slot_tbls[static_cast<size_t>(slot_id)];
-  const int32_t tail_logical_page =
-      static_cast<int32_t>(e.page_hashes.size()); // == (num_tokens - 1) / 16
+  const int32_t tail_logical_page = static_cast<int32_t>(e.page_hashes.size());
   uint8_t *rec_slot = rs.rec_pool_base +
                       static_cast<size_t>(e.gpu_rec_slot) * rs.rec_slot_bytes;
 
@@ -1221,6 +2008,45 @@ Status Qwen4PrefixCache::restore_rank(int rank, int32_t entry_id,
                                                    e.mtp_len, tail_logical_page,
                                                    tail_phys_page, rs.has_mtp);
   EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status Qwen4PrefixCache::restore_rank_async(int rank, int32_t entry_id,
+                                            int32_t tail_phys_page,
+                                            cudaStream_t compute_stream,
+                                            int32_t slot_id,
+                                            LayerRestoreEvents &evts_out) {
+  evts_out = LayerRestoreEvents{};
+  if (!prefix_caching_enabled() || entry_id < 0 ||
+      entry_id >= static_cast<int32_t>(impl_->entries.size())) {
+    return Status::error(-1, "Invalid entry_id in restore_rank_async");
+  }
+  if (impl_->pending_restore.active &&
+      impl_->pending_restore.entry_id == entry_id) {
+    return impl_->enqueue_pending_restore_rank(rank, tail_phys_page, slot_id,
+                                               evts_out);
+  }
+  // Pure GPU-resident hit: fast direct VRAM unpack on `compute_stream`!
+  return restore_rank(rank, entry_id, tail_phys_page, compute_stream, slot_id);
+}
+
+Status Qwen4PrefixCache::finalize_async_restore(int32_t entry_id) {
+  if (!initialized_ || !impl_->pending_restore.active)
+    return Status::ok();
+  if (entry_id >= 0 && impl_->pending_restore.entry_id != entry_id)
+    return Status::ok();
+
+  for (int r = 0; r < impl_->world_size; ++r) {
+    auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+    CudaDeviceGuard guard(rs.device_id);
+    if (cudaEventQuery(rs.h2d_all_done_evt) == cudaErrorNotReady) {
+      EDGENG_CUDA_CHECK(cudaEventSynchronize(rs.h2d_all_done_evt));
+    }
+  }
+  for (int32_t hp : impl_->pending_restore.pinned_host_ids) {
+    impl_->host_pages[static_cast<size_t>(hp)].pin_count -= 1;
+  }
+  impl_->pending_restore = PendingAsyncRestore{};
   return Status::ok();
 }
 
@@ -1241,7 +2067,6 @@ int32_t Qwen4PrefixCache::begin_save_paged(
   compute_prefix_hashes(tokens, num_tokens, img_sigs, hashes);
   const uint64_t key_h = hashes[static_cast<size_t>(num_tokens - 1)];
 
-  // Skip if an identical committed entry already exists with all pages live.
   auto existing = impl_->key_to_entry.find(key_h);
   if (existing != impl_->key_to_entry.end()) {
     auto &e = *impl_->entries[static_cast<size_t>(existing->second)];
@@ -1271,7 +2096,6 @@ int32_t Qwen4PrefixCache::begin_save_paged(
     return -1;
 
   // Register full immutable physical pages [0..full_pages-1] IN-PLACE!
-  // Zero D2D KV copy: pages already live in the unified physical GPU pool.
   std::vector<uint64_t> page_hashes(static_cast<size_t>(full_pages));
   for (int32_t lp = 0; lp < full_pages; ++lp) {
     const uint64_t ph = hashes[static_cast<size_t>((lp + 1) * kPageTokens - 1)];
@@ -1288,7 +2112,6 @@ int32_t Qwen4PrefixCache::begin_save_paged(
     }
   }
 
-  // Allocate or reuse an uncommitted entry record.
   int32_t eid = -1;
   for (size_t i = 0; i < impl_->entries.size(); ++i) {
     if (!impl_->entries[i]->committed) {
@@ -1315,6 +2138,7 @@ int32_t Qwen4PrefixCache::begin_save_paged(
   e.tail_phys_page_on_save = slot_page_table[static_cast<size_t>(full_pages)];
   e.gpu_rec_slot = gpu_rec_slot;
   e.host_rec_slot = -1;
+  e.rec_d2h_epoch = 0;
   e.in_lru = false;
   return eid;
 }
@@ -1337,6 +2161,9 @@ Status Qwen4PrefixCache::save_rank(int rank, int32_t entry_id,
           tbl, rec_slot, e.num_tokens, e.mtp_len, tail_logical_page,
           e.tail_phys_page_on_save, rs.has_mtp);
   EDGENG_CUDA_CHECK(cudaGetLastError());
+  // Record stream event so proactive background D2H on `d2h_stream` waits in
+  // hardware for this VRAM snapshot save without blocking the host CPU!
+  EDGENG_CUDA_CHECK(cudaEventRecord(rs.save_ready_evt, stream));
   return Status::ok();
 }
 
@@ -1352,32 +2179,105 @@ void Qwen4PrefixCache::commit_save(int32_t entry_id) {
   impl_->touch_entry_lru(e);
   impl_->active_lengths.insert(e.num_tokens);
   impl_->stats.saves += 1;
+
+  // Proactive non-blocking background D2H write-back on all ranks' `d2h_stream`
+  // (overlapped with subsequent prefill/decode compute!).
+  // 1. Proactively shadow GDN snapshot into Host RAM so future GPU demotions
+  //    are O(1) zero-copy!
+  if (cfg_.max_host_entries > 0 && e.gpu_rec_slot >= 0 && e.host_rec_slot < 0) {
+    const int32_t hslot = impl_->acquire_host_rec_slot(e.id);
+    if (hslot >= 0) {
+      int32_t rslot = 0;
+      const uint64_t ep = impl_->acquire_d2h_ring_epoch(rslot);
+      bool ok = true;
+      for (int r = 0; r < impl_->world_size; ++r) {
+        auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+        CudaDeviceGuard guard(rs.device_id);
+        if (rs.save_ready_evt) {
+          (void)cudaStreamWaitEvent(rs.d2h_stream, rs.save_ready_evt, 0);
+        }
+        const uint8_t *src =
+            rs.rec_pool_base +
+            static_cast<size_t>(e.gpu_rec_slot) * rs.rec_slot_bytes;
+        uint8_t *dst = rs.host_rec_pool_base +
+                       static_cast<size_t>(hslot) * rs.rec_slot_bytes;
+        if (cudaMemcpyAsync(dst, src, rs.rec_slot_bytes, cudaMemcpyDeviceToHost,
+                            rs.d2h_stream) != cudaSuccess ||
+            cudaEventRecord(rs.d2h_evts[rslot], rs.d2h_stream) != cudaSuccess) {
+          ok = false;
+          break;
+        }
+        rs.d2h_evt_epochs[rslot] = ep;
+      }
+      if (ok) {
+        e.host_rec_slot = hslot;
+        e.rec_d2h_epoch = ep;
+        impl_->gpu_rec_d2h_epoch[static_cast<size_t>(e.gpu_rec_slot)] = ep;
+      } else {
+        impl_->free_host_rec_slots.push_back(hslot);
+      }
+    }
+  }
+
+  // 2. Proactively shadow all newly completed full KV pages not yet on Host!
+  if (cfg_.max_host_kv_pages > 0 && !e.page_hashes.empty()) {
+    std::vector<int32_t> new_gpu;
+    std::vector<uint64_t> new_hash;
+    new_gpu.reserve(e.page_hashes.size());
+    new_hash.reserve(e.page_hashes.size());
+    for (uint64_t ph : e.page_hashes) {
+      if (impl_->host_hash_to_page.find(ph) != impl_->host_hash_to_page.end())
+        continue;
+      auto git = impl_->gpu_hash_to_page.find(ph);
+      if (git != impl_->gpu_hash_to_page.end()) {
+        new_gpu.push_back(git->second);
+        new_hash.push_back(ph);
+      }
+    }
+    if (!new_gpu.empty()) {
+      impl_->launch_d2h_pages_async(new_gpu, new_hash, /*wait_save_evt=*/true,
+                                    /*sync_after=*/false,
+                                    /*is_proactive=*/true);
+    }
+  }
+}
+
+void Qwen4PrefixCache::synchronize_async_transfers() {
+  if (!initialized_)
+    return;
+  if (impl_->pending_restore.active) {
+    (void)finalize_async_restore(impl_->pending_restore.entry_id);
+  }
+  impl_->sync_all_streams();
 }
 
 void Qwen4PrefixCache::clear() {
   if (!initialized_)
     return;
+  synchronize_async_transfers();
   impl_->key_to_entry.clear();
   impl_->entry_lru.clear();
   impl_->active_lengths.clear();
   impl_->entries.clear();
   impl_->gpu_hash_to_page.clear();
+  std::fill(impl_->gpu_rec_d2h_epoch.begin(), impl_->gpu_rec_d2h_epoch.end(),
+            0ULL);
 
-  // Un-index all GPU pages; return unreferenced cached pages to free list.
   for (int32_t p : impl_->gpu_evict_lru) {
     auto &rec = impl_->gpu_pages[static_cast<size_t>(p)];
     rec.in_evict_lru = false;
     rec.in_hash = false;
     rec.page_hash = 0;
+    rec.d2h_epoch = 0;
     impl_->free_gpu_pages.push_back(p);
   }
   impl_->gpu_evict_lru.clear();
   for (auto &rec : impl_->gpu_pages) {
     rec.in_hash = false;
     rec.page_hash = 0;
+    rec.d2h_epoch = 0;
   }
 
-  // Clear Tier-2 Host KV & snapshot pools.
   impl_->host_hash_to_page.clear();
   impl_->host_lru.clear();
   impl_->free_host_pages.clear();

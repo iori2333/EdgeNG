@@ -1316,7 +1316,8 @@ __global__ void __launch_bounds__(512, 1) indexer_topk_hist_kernel(
 //   - Sparse Decode/Verify: IsSparse=true, kMTiles=1 (per-token Top-K blocks).
 //   - Normalized FP16 split_o + multi-SM Combine/Gate/Atomic-Last-CTA Quant!
 // ============================================================================
-template <bool IsSparse, bool PerTokenGrid, int32_t kMTiles>
+template <bool IsSparse, bool PerTokenGrid, int32_t kMTiles,
+          bool HasHostUva = false>
 __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
     int8_kv_flash_decode_tc_split_kernel(
         const int8_t *__restrict__ q_i8, const float *__restrict__ q_scales,
@@ -1328,7 +1329,9 @@ __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
         int32_t num_splits, int32_t H_q, int32_t H_kv, float sm_scale,
         __half *__restrict__ split_o_f16, float *__restrict__ split_m,
         float *__restrict__ split_l,
-        const int32_t *__restrict__ d_kv_len_before = nullptr) {
+        const int32_t *__restrict__ d_kv_len_before = nullptr,
+        const uint8_t *__restrict__ host_kv_uva = nullptr,
+        size_t host_page_stride = 0) {
   constexpr int32_t kBr = kMTiles * 16;
   constexpr int32_t kBc = 32;
   constexpr int32_t kD = 256;
@@ -1515,14 +1518,50 @@ __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
       if (tp >= 0) {
         const int32_t phys_page = __ldg(page_table + (tp >> 4));
         const int32_t page_off = tp & 15;
-        const size_t sc_idx =
-            (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
-            page_off;
-        cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kD + (sw_c << 4)),
-                       k_cache + sc_idx * kD + (c << 4));
-        if (c == 0) {
-          s_ksc[r] = __ldg(k_scales + sc_idx);
-          s_vsc[r] = __ldg(v_scales + sc_idx);
+        if constexpr (HasHostUva) {
+          if (phys_page < 0) {
+            const size_t hp = static_cast<size_t>(-(phys_page + 1));
+            const uint8_t *hpage = host_kv_uva + hp * host_page_stride;
+            const size_t kv_pg_bytes =
+                static_cast<size_t>(H_kv) * kKvPageSize * kD;
+            const size_t sc_pg_bytes =
+                static_cast<size_t>(H_kv) * kKvPageSize * sizeof(float);
+            const size_t local_row =
+                static_cast<size_t>(h_kv) * kKvPageSize + page_off;
+            uint4 kv;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(kv.x), "=r"(kv.y), "=r"(kv.z), "=r"(kv.w)
+                         : "l"(hpage + local_row * kD + (c << 4)));
+            *reinterpret_cast<uint4 *>(s_K + r * kD + (sw_c << 4)) = kv;
+            if (c == 0) {
+              const float *h_ks =
+                  reinterpret_cast<const float *>(hpage + 2 * kv_pg_bytes);
+              const float *h_vs = reinterpret_cast<const float *>(
+                  hpage + 2 * kv_pg_bytes + sc_pg_bytes);
+              s_ksc[r] = __ldg(h_ks + local_row);
+              s_vsc[r] = __ldg(h_vs + local_row);
+            }
+          } else {
+            const size_t sc_idx =
+                (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
+                page_off;
+            cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kD + (sw_c << 4)),
+                           k_cache + sc_idx * kD + (c << 4));
+            if (c == 0) {
+              s_ksc[r] = __ldg(k_scales + sc_idx);
+              s_vsc[r] = __ldg(v_scales + sc_idx);
+            }
+          }
+        } else {
+          const size_t sc_idx =
+              (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
+              page_off;
+          cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kD + (sw_c << 4)),
+                         k_cache + sc_idx * kD + (c << 4));
+          if (c == 0) {
+            s_ksc[r] = __ldg(k_scales + sc_idx);
+            s_vsc[r] = __ldg(v_scales + sc_idx);
+          }
         }
       } else {
         *reinterpret_cast<uint4 *>(s_K + r * kD + (sw_c << 4)) =
@@ -1546,11 +1585,33 @@ __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
         if (tp >= 0) {
           const int32_t phys_page = __ldg(page_table + (tp >> 4));
           const int32_t page_off = tp & 15;
-          const size_t sc_idx =
-              (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
-              page_off;
-          vr[tr] = __ldg(reinterpret_cast<const uint4 *>(v_cache + sc_idx * kD +
-                                                         v_d_start));
+          if constexpr (HasHostUva) {
+            if (phys_page < 0) {
+              const size_t hp = static_cast<size_t>(-(phys_page + 1));
+              const uint8_t *hpage = host_kv_uva + hp * host_page_stride;
+              const size_t kv_pg_bytes =
+                  static_cast<size_t>(H_kv) * kKvPageSize * kD;
+              const size_t local_row =
+                  static_cast<size_t>(h_kv) * kKvPageSize + page_off;
+              asm volatile(
+                  "ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                  : "=r"(vr[tr].x), "=r"(vr[tr].y), "=r"(vr[tr].z),
+                    "=r"(vr[tr].w)
+                  : "l"(hpage + kv_pg_bytes + local_row * kD + v_d_start));
+            } else {
+              const size_t sc_idx =
+                  (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
+                  page_off;
+              vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                  v_cache + sc_idx * kD + v_d_start));
+            }
+          } else {
+            const size_t sc_idx =
+                (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
+                page_off;
+            vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                v_cache + sc_idx * kD + v_d_start));
+          }
         } else {
           vr[tr] = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -2772,6 +2833,8 @@ Status launch_int8_kv_flash_decode(
   __half *split_o_f16 = reinterpret_cast<__half *>(ws.split_o);
   int32_t num_splits = 1;
 
+  const bool has_host_uva =
+      (kv.host_kv_uva != nullptr && kv.host_page_stride > 0);
   const bool batched_shared =
       (num_tokens <= 8) && (!is_sparse || shared_selected_blocks);
 
@@ -2784,47 +2847,53 @@ Status launch_int8_kv_flash_decode(
     dim3 grid(static_cast<unsigned int>(num_splits), 1u,
               static_cast<unsigned int>(cfg.num_kv_heads));
     const int32_t m_tiles = (num_tokens * 8 + 15) / 16;
-    auto dispatch_batched = [&]<bool kSp>() {
+    auto dispatch_batched = [&]<bool kSp, bool kUva>() {
       const int32_t *sb = kSp ? selected_blocks : nullptr;
       const int32_t nsb = kSp ? num_selected_blocks : 0;
+      const uint8_t *huva = kUva ? kv.host_kv_uva : nullptr;
+      const size_t hstr = kUva ? kv.host_page_stride : 0;
       if (m_tiles == 1) {
-        int8_kv_flash_decode_tc_split_kernel<kSp, false, 1>
-            <<<grid, 128, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
-                                       kv.v_cache, kv.v_scales, page_table, sb,
-                                       nsb, kv_len, num_tokens, num_splits,
-                                       cfg.num_q_heads, cfg.num_kv_heads,
-                                       cfg.softmax_scale, split_o_f16,
-                                       ws.split_m, ws.split_l, d_kv_len_before);
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 1, kUva>
+            <<<grid, 128, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l,
+                d_kv_len_before, huva, hstr);
       } else if (m_tiles == 2) {
-        int8_kv_flash_decode_tc_split_kernel<kSp, false, 2>
-            <<<grid, 256, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
-                                       kv.v_cache, kv.v_scales, page_table, sb,
-                                       nsb, kv_len, num_tokens, num_splits,
-                                       cfg.num_q_heads, cfg.num_kv_heads,
-                                       cfg.softmax_scale, split_o_f16,
-                                       ws.split_m, ws.split_l, d_kv_len_before);
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 2, kUva>
+            <<<grid, 256, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l,
+                d_kv_len_before, huva, hstr);
       } else if (m_tiles == 3) {
-        int8_kv_flash_decode_tc_split_kernel<kSp, false, 3>
-            <<<grid, 384, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
-                                       kv.v_cache, kv.v_scales, page_table, sb,
-                                       nsb, kv_len, num_tokens, num_splits,
-                                       cfg.num_q_heads, cfg.num_kv_heads,
-                                       cfg.softmax_scale, split_o_f16,
-                                       ws.split_m, ws.split_l, d_kv_len_before);
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 3, kUva>
+            <<<grid, 384, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l,
+                d_kv_len_before, huva, hstr);
       } else {
-        int8_kv_flash_decode_tc_split_kernel<kSp, false, 4>
-            <<<grid, 512, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
-                                       kv.v_cache, kv.v_scales, page_table, sb,
-                                       nsb, kv_len, num_tokens, num_splits,
-                                       cfg.num_q_heads, cfg.num_kv_heads,
-                                       cfg.softmax_scale, split_o_f16,
-                                       ws.split_m, ws.split_l, d_kv_len_before);
+        int8_kv_flash_decode_tc_split_kernel<kSp, false, 4, kUva>
+            <<<grid, 512, 0, stream>>>(
+                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
+                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
+                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
+                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l,
+                d_kv_len_before, huva, hstr);
       }
     };
-    if (is_sparse) {
-      dispatch_batched.template operator()<true>();
+    if (is_sparse && has_host_uva) {
+      dispatch_batched.template operator()<true, true>();
+    } else if (is_sparse) {
+      dispatch_batched.template operator()<true, false>();
+    } else if (has_host_uva) {
+      dispatch_batched.template operator()<false, true>();
     } else {
-      dispatch_batched.template operator()<false>();
+      dispatch_batched.template operator()<false, false>();
     }
   } else {
     // Per-token Sparse Decode (T=1) & Per-token Sparse Verify (T=2..8) on
@@ -2838,21 +2907,26 @@ Status launch_int8_kv_flash_decode(
     dim3 grid(static_cast<unsigned int>(num_splits),
               static_cast<unsigned int>(num_tokens),
               static_cast<unsigned int>(cfg.num_kv_heads));
-    if (is_sparse) {
-      int8_kv_flash_decode_tc_split_kernel<true, true, 1>
+    auto dispatch_per_tok = [&]<bool kSp, bool kUva>() {
+      const int32_t *sb = kSp ? selected_blocks : nullptr;
+      const int32_t nsb = kSp ? num_selected_blocks : 0;
+      const uint8_t *huva = kUva ? kv.host_kv_uva : nullptr;
+      const size_t hstr = kUva ? kv.host_page_stride : 0;
+      int8_kv_flash_decode_tc_split_kernel<kSp, true, 1, kUva>
           <<<grid, 128, 0, stream>>>(
               q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-              page_table, selected_blocks, num_selected_blocks, kv_len,
-              num_tokens, num_splits, cfg.num_q_heads, cfg.num_kv_heads,
-              cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l,
-              d_kv_len_before);
-    } else {
-      int8_kv_flash_decode_tc_split_kernel<false, true, 1>
-          <<<grid, 128, 0, stream>>>(
-              q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-              page_table, nullptr, 0, kv_len, num_tokens, num_splits,
+              page_table, sb, nsb, kv_len, num_tokens, num_splits,
               cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
-              ws.split_m, ws.split_l, d_kv_len_before);
+              ws.split_m, ws.split_l, d_kv_len_before, huva, hstr);
+    };
+    if (is_sparse && has_host_uva) {
+      dispatch_per_tok.template operator()<true, true>();
+    } else if (is_sparse) {
+      dispatch_per_tok.template operator()<true, false>();
+    } else if (has_host_uva) {
+      dispatch_per_tok.template operator()<false, true>();
+    } else {
+      dispatch_per_tok.template operator()<false, false>();
     }
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());

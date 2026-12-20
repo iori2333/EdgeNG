@@ -69,11 +69,12 @@ Tier 1 (Unified GPU Physical Paged KV Pool + Hot Recurrent Snapshots):
   - 完整满页（full page）按 16-token 链式哈希（含多模态 image_hash 签名）原地索引并引用计数（active_ref），保存与 GPU 命中均为零拷贝（zero D2D copy）
   - 未被活跃请求引用的缓存页（active_ref == 0）滞留显存并进入 LRU 淘汰队列；活跃请求需要物理页时自动回收或溢出至 Tier 2
   - 断点快照池：保存混合架构中无法按页拼接的循环/卷积状态与 1 个边界尾页（恢复时分配私有 COW 页）
-        ▲  (D2H spill / H2D promote，使用预分配内存池，热路径无动态分配)
+        ▲  (异步双流 Copy Engine DMA / SM-UVA 零中转，热路径无动态分配)
         ▼
 Tier 2 (Pinned Host RAM KV Pool):
-  - 启动期按 --host-kv-cache-size 预分配的 pinned host memory
-  - 承接从 GPU 淘汰的冷断点快照与去重 KV 页；命中时自动晋升回 GPU（晋升前先锁定当前命中所需的全部 GPU/Host 页，避免自淘汰）
+  - 启动期按 --host-kv-cache-size 预分配的 mapped pinned host memory（cudaHostAllocMapped，支持 UVA 访问）
+  - 独立低优先级 d2h_stream 后台主动写回（proactive write-back）完整满页与 GDN 快照，使后续显存淘汰降级为 O(1) 零拷贝回收
+  - 独立高优先级 h2d_stream 按前向层序（Meta -> GDN 三元组 -> FullAttn KV）异步预取，通过每层 cudaEvent 与计算流重叠
 ```
 
 ---

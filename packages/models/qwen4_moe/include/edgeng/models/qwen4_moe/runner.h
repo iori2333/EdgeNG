@@ -65,6 +65,7 @@ struct Qwen4EngineConfig {
   int32_t prefix_cache_gpu_entries = 0; // 0 = auto (default 8 GDN snapshots)
   int32_t prefix_cache_host_entries = 0;
   int32_t prefix_cache_host_kv_pages = 0;
+  int32_t max_gpu_kv_pages_override = 0; // 0 = use full VRAM budget
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
 };

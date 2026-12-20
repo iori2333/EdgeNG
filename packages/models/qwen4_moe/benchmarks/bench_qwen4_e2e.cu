@@ -1,3 +1,5 @@
+#include <cuda_profiler_api.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -45,7 +47,13 @@ void print_usage(const char *prog) {
       "  --sweep                 Sweep K=0,3,4,5,7 (eager & CUDA graph) in 1 "
       "load\n"
       "  --batch-size <B>        Run batched decode (B=1..4) via step_batch\n"
-      "  --batch-sweep           Sweep B=1..4 x K=0..3 (eager vs CUDA graph)\n",
+      "  --batch-sweep           Sweep B=1..4 x K=0..3 (eager vs CUDA graph)\n"
+      "  --offload-bench         Profile Tier-2 Host KV D2H/H2D pipeline "
+      "(nsys)\n"
+      "  --offload-prefix <N>    Prefix tokens for --offload-bench (default: "
+      "8192)\n"
+      "  --offload-suffix <N>    Suffix tokens for --offload-bench (default: "
+      "256)\n",
       prog);
 }
 
@@ -71,6 +79,9 @@ int main(int argc, char **argv) {
   bool ab_verify = false;
   bool sweep = false;
   bool batch_sweep = false;
+  bool offload_bench = false;
+  int32_t offload_prefix_len = 8192;
+  int32_t offload_suffix_len = 256;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -106,6 +117,12 @@ int main(int argc, char **argv) {
       batch_size = std::stoi(argv[++i]);
     } else if (arg == "--batch-sweep") {
       batch_sweep = true;
+    } else if (arg == "--offload-bench") {
+      offload_bench = true;
+    } else if (arg == "--offload-prefix" && i + 1 < argc) {
+      offload_prefix_len = std::stoi(argv[++i]);
+    } else if (arg == "--offload-suffix" && i + 1 < argc) {
+      offload_suffix_len = std::stoi(argv[++i]);
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
@@ -120,6 +137,20 @@ int main(int argc, char **argv) {
   }
 
   cfg.max_batch_slots = batch_sweep ? 4 : std::clamp(batch_size, 1, 4);
+  if (offload_bench) {
+    cfg.enable_vision = false;
+    cfg.enable_prefix_cache = true;
+    cfg.max_batch_slots = 1;
+    cfg.use_cuda_graph = true;
+    cfg.prefix_cache_gpu_entries = 2;
+    cfg.prefix_cache_host_entries = 64;
+    cfg.host_kv_cache_bytes = 8LL * 1024 * 1024 * 1024;
+    // Cap GPU KV pool to ~1.5x prefix so Prefill B+C forces 100% of Prefix A
+    // pages & GDN snapshot D2H to Tier-2 Host RAM!
+    const int32_t prefix_pages = (offload_prefix_len + 15) / 16;
+    cfg.max_gpu_kv_pages_override = prefix_pages + (prefix_pages / 2) + 64;
+    cfg.max_seq_len = 0; // auto from capped pool
+  }
 
   const auto t_load0 = std::chrono::steady_clock::now();
   Qwen4DualGpuEngine engine;
@@ -341,7 +372,138 @@ int main(int argc, char **argv) {
                 acc_pct);
   };
 
-  if (batch_sweep) {
+  if (offload_bench) {
+    // Deterministic real-token-range prompts A, B, C (each `offload_prefix_len`
+    // tokens ending with `<|im_end|>\n` so a breakpoint saves right at
+    // `offload_prefix_len`), plus `offload_suffix_len` suffix tokens on A!
+    auto make_seq = [](int32_t base, int32_t len, int32_t suffix_len) {
+      std::vector<int32_t> v(static_cast<size_t>(len + suffix_len));
+      for (int32_t i = 0; i < len; ++i) {
+        v[static_cast<size_t>(i)] = base + ((i * 7 + 13) % 8000);
+      }
+      if (len >= 2) {
+        v[static_cast<size_t>(len - 2)] = 248046; // <|im_end|>
+        v[static_cast<size_t>(len - 1)] = 198;    // '\n'
+      }
+      for (int32_t i = 0; i < suffix_len; ++i) {
+        v[static_cast<size_t>(len + i)] = 20000 + ((i * 11 + 3) % 5000);
+      }
+      return v;
+    };
+
+    const auto seq_a = make_seq(1000, offload_prefix_len, offload_suffix_len);
+    const auto seq_b = make_seq(30000, offload_prefix_len, 16);
+    const auto seq_c = make_seq(60000, offload_prefix_len, 16);
+    const auto &mp = engine.memory_plan();
+    std::printf("\n=== Tier-2 Host KV Offload/Load Pipeline Benchmark ===\n"
+                "Prefix=%d tok (%d pages, %.1f MiB/GPU) | Suffix=%d tok | "
+                "Capped GPU Pool=%d pages | Host Pool=%d pages (%d snaps)\n",
+                offload_prefix_len, (offload_prefix_len + 15) / 16,
+                ((offload_prefix_len + 15) / 16) * 97328.0 / (1024.0 * 1024.0),
+                offload_suffix_len, mp.gpu_total_kv_pages,
+                mp.host_prefix_kv_pages, mp.host_prefix_snapshots);
+
+    auto run_prefill_and_release = [&](const std::vector<int32_t> &toks,
+                                       int32_t &first_tok, Qwen4StepStats &ps) {
+      int32_t sid = 0;
+      auto r = engine.acquire_slot(sid);
+      if (!r.is_ok()) {
+        std::fprintf(stderr, "acquire_slot failed: %s\n", r.message.c_str());
+        std::exit(1);
+      }
+      r = engine.prefill_multimodal(toks.data(),
+                                    static_cast<int32_t>(toks.size()), {}, 0.0f,
+                                    first_tok, &ps, sid);
+      if (!r.is_ok()) {
+        std::fprintf(stderr, "prefill failed: %s\n", r.message.c_str());
+        std::exit(1);
+      }
+      engine.release_slot(sid);
+    };
+
+    // Warmup 1 tiny request so CUDA context & allocator are warm before nsys!
+    {
+      std::vector<int32_t> warm(64, 1000);
+      int32_t ft = -1;
+      Qwen4StepStats ws;
+      run_prefill_and_release(warm, ft, ws);
+      engine.clear_prefix_cache();
+    }
+
+    // Start CUDA Profiler API capture region for clean nsys pipeline analysis!
+    cudaProfilerStart();
+
+    // 1. Cold Prefill A -> saves Prefix A checkpoint + triggers proactive D2H
+    //    if enabled.
+    int32_t tok_cold = -1;
+    Qwen4StepStats ps_a_cold{};
+    const auto t_a0 = std::chrono::steady_clock::now();
+    run_prefill_and_release(seq_a, tok_cold, ps_a_cold);
+    const double wall_a_cold = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_a0)
+                                   .count();
+
+    // 2. Eviction Pressure: Prefill B then C -> evicts A's GPU snapshot & all
+    //    pages D2H to Tier-2 Host RAM!
+    int32_t tok_b = -1, tok_c = -1;
+    Qwen4StepStats ps_b{}, ps_c{};
+    const auto t_bc0 = std::chrono::steady_clock::now();
+    run_prefill_and_release(seq_b, tok_b, ps_b);
+    run_prefill_and_release(seq_c, tok_c, ps_c);
+    const double wall_bc = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t_bc0)
+                               .count();
+    const auto st_after_evict = engine.prefix_cache_stats();
+
+    // 3. Tier-2 Host Hit on A (Prefix A + Suffix): restores A from Host RAM +
+    //    runs suffix prefill!
+    int32_t tok_host_hit = -1;
+    Qwen4StepStats ps_a_hit{};
+    const auto t_hit0 = std::chrono::steady_clock::now();
+    run_prefill_and_release(seq_a, tok_host_hit, ps_a_hit);
+    const double wall_a_hit = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_hit0)
+                                  .count();
+    const auto st_after_hit = engine.prefix_cache_stats();
+
+    // 4. Repeat Host Hit (evict with B again, then hit A a 2nd time for steady
+    //    state comparison!)
+    run_prefill_and_release(seq_b, tok_b, ps_b);
+    run_prefill_and_release(seq_c, tok_c, ps_c);
+    int32_t tok_host_hit2 = -1;
+    Qwen4StepStats ps_a_hit2{};
+    const auto t_hit2_0 = std::chrono::steady_clock::now();
+    run_prefill_and_release(seq_a, tok_host_hit2, ps_a_hit2);
+    const double wall_a_hit2 = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_hit2_0)
+                                   .count();
+    const auto st_final = engine.prefix_cache_stats();
+
+    cudaProfilerStop();
+
+    std::printf(
+        "[1] Cold A (%zu tok):       wall=%.2f ms (prefill=%.2f ms, tok0=%d)\n"
+        "[2] Evict B+C (D2H spill): wall=%.2f ms (B=%.2f ms, C=%.2f ms) | "
+        "host_kv_pages=%d\n"
+        "[3] HostHit A #1:          wall=%.2f ms (total=%.2f ms, restore=%.2f "
+        "ms, suffix=%.2f ms) | cached=%d | host_hits=%llu | tok0=%d "
+        "(match=%d)\n"
+        "[4] HostHit A #2:          wall=%.2f ms (total=%.2f ms, restore=%.2f "
+        "ms, suffix=%.2f ms) | cached=%d | host_hits=%llu | tok0=%d "
+        "(match=%d)\n",
+        seq_a.size(), wall_a_cold, ps_a_cold.elapsed_ms, tok_cold, wall_bc,
+        ps_b.elapsed_ms, ps_c.elapsed_ms, st_after_evict.used_host_kv_pages,
+        wall_a_hit, ps_a_hit.elapsed_ms, ps_a_hit.prefix_restore_ms,
+        ps_a_hit.elapsed_ms - ps_a_hit.prefix_restore_ms,
+        ps_a_hit.cached_tokens,
+        static_cast<unsigned long long>(st_after_hit.host_hits), tok_host_hit,
+        (tok_host_hit == tok_cold) ? 1 : 0, wall_a_hit2, ps_a_hit2.elapsed_ms,
+        ps_a_hit2.prefix_restore_ms,
+        ps_a_hit2.elapsed_ms - ps_a_hit2.prefix_restore_ms,
+        ps_a_hit2.cached_tokens,
+        static_cast<unsigned long long>(st_final.host_hits), tok_host_hit2,
+        (tok_host_hit2 == tok_cold) ? 1 : 0);
+  } else if (batch_sweep) {
     run_batch("B1-K0-Graph", 1, 0, true);
     run_batch("B1-K3-Graph", 1, 3, true);
     run_batch("B2-K0-Graph", 2, 0, true);

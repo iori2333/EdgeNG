@@ -38,12 +38,19 @@ struct SparseAttnConfig {
 
 // Paged Symmetric INT8 KV Cache view (per layer, per GPU).
 // Layout: [num_pages, H_kv, kKvPageSize(16), D(256)]
+// Optional UVA Host Cold-Page Fusion: when `host_kv_uva != nullptr` and
+// `host_page_stride > 0`, negative `page_table` entries `p < 0` address cold
+// Host Pinned UVA page `hp = -(p + 1)` packed as
+// `[k_i8(H_kv*16*D), v_i8(H_kv*16*D), k_sc(H_kv*16), v_sc(H_kv*16), ...]`,
+// fused directly into Tensor Core FlashDecoding with zero VRAM staging copy.
 struct PagedInt8KvCache {
   int8_t *k_cache = nullptr;
   float *k_scales = nullptr; // [num_pages, H_kv, kKvPageSize]
   int8_t *v_cache = nullptr;
   float *v_scales = nullptr; // [num_pages, H_kv, kKvPageSize]
   int32_t num_pages = 0;
+  const uint8_t *host_kv_uva = nullptr;
+  size_t host_page_stride = 0;
 };
 
 // Scratch workspace for Split-KV FlashDecoding & Sparse Indexer (Graph-safe).

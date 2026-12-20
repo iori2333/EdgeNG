@@ -56,9 +56,11 @@
   - 任意长度 $L$ 的断点包含 $\lfloor(L-1)/16\rfloor$ 个完全填满的不可变物理页（10 层主模型与 1 层 MTP 均已写满），按 `链式 token 哈希 + PrefixImageSig(image_hash, offset, num_tokens)` 原地建立索引并维护 `active_ref` 引用计数，保存与 GPU 命中均无 D2D KV 拷贝。
   - 请求结束释放槽位后，满页转为 `active_ref == 0` 滞留显存等待跨请求/跨槽位零拷贝复用；当活跃请求需要新物理页时，按 LRU 自动回收（若配置了 Tier-2 Host 池则先批量 D2H 溢出）。
   - **断点状态快照池**：仅保留少量热槽（默认最多 8 槽，每槽约 `30.86 MiB/GPU`），存储 30 层 GDN 状态/卷积、PLE 卷积、`last_hc`、最多 3 行环表尾行以及 **1 个非对齐边界尾页**；命中恢复时为该尾页分配 1 个私有 COW 物理页并清零未写入的 `k_comp_scale` 子块，保证任意非 16/4 对齐长度的比特级恢复与写时隔离。
-- **Tier-2 Pinned Host RAM 池**：
-  - 启动期按 `--host-kv-cache-size` 一次性 `cudaHostAlloc` 预分配，运行期不动态分配。
-  - 承接从 GPU 淘汰的冷断点快照与物理 KV 页（保留页级去重）；再次命中时先锁定全部命中的 GPU 页与 Host 页，再按 64 页分批 H2D 晋升回 GPU，避免晋升过程中发生自淘汰。
+- **Tier-2 Mapped Pinned Host RAM 池（异步双流写回 + 逐层预取 + UVA 映射）**：
+  - 启动期按 `--host-kv-cache-size` 一次性 `cudaHostAlloc(..., cudaHostAllocMapped)` 预分配，采用 **layer-major（`[layer][host_page]`）** 布局，运行期不动态分配。
+  - **Proactive 异步 D2H 写回**：`commit_save()` 在每卡独立的低优先级 `d2h_stream` 上，通过 `cudaStreamWaitEvent` 等待 `save_rank` 后异步写回新满页与 GDN 快照副本；连续主机页段（`>= 16` 页）走 Hardware Copy Engine DMA（单层 `2.22 MiB` staging），零散页走 8-CTA SM-UVA 零中转核函数，且通过 16 槽 epoch event ring 保护页面不被提前覆盖。后续显存淘汰命中已写回页与快照时可 O(1) 零拷贝回收。
+  - **逐层交错异步 H2D 预取**：命中 Tier-2 Host 前缀时，`restore_rank_async()` 在每卡独立的高优先级 `h2d_stream` 上按前向执行序交错传输 `Meta+尾页 (~275 KiB) -> GDN 0..2 -> FullAttn 0 -> GDN 3..5 -> FullAttn 1 -> ... -> MTP`，每层记录独立 `cudaEvent_t` 供计算流通过 `cudaStreamWaitEvent` 同步，将绝大部分 H2D 传输掩盖在每 3 层 GDN + MoE 计算周期内。
+  - **稀疏冷页 UVA 融合计算接口**：`host_kv_uva_layer_ptr()` 直接暴露 layer-major UVA 设备地址，配合 `PagedInt8KvCache` 负页号编码，可在稀疏注意力核内直接零拷贝读取 Host 冷页参与计算。
 
 ---
 

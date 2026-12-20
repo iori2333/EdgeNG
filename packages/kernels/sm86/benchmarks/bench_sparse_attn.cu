@@ -257,6 +257,97 @@ int main() {
                 T, us, sol_us, tflops, 100.0 * tflops / kInt8TcPeakTops);
   }
 
+  // Fused GPU-Hot + Host-UVA-Cold Sparse Attention benchmark (10 Layers,
+  // Top-2048 blocks, sweeping Cold Host Page ratio 0% / 25% / 50% / 100%!).
+  {
+    constexpr int32_t kCtx = 32768;
+    constexpr int32_t kPages = kCtx / kKvPageSize;
+    const size_t kv_pg_bytes =
+        static_cast<size_t>(cfg.num_kv_heads) * kKvPageSize * cfg.head_dim;
+    const size_t sc_pg_bytes =
+        static_cast<size_t>(cfg.num_kv_heads) * kKvPageSize * sizeof(float);
+    const size_t host_stride =
+        (2 * kv_pg_bytes + 2 * sc_pg_bytes + 512 + 16 + 63) & ~63ULL;
+    uint8_t *h_uva_cpu = nullptr;
+    void *h_uva_dev = nullptr;
+    EDGENG_CUDA_ABORT(cudaHostAlloc(&h_uva_cpu,
+                                    static_cast<size_t>(kPages) * host_stride,
+                                    cudaHostAllocMapped));
+    EDGENG_CUDA_ABORT(cudaHostGetDevicePointer(&h_uva_dev, h_uva_cpu, 0));
+
+    int32_t *d_sel_fixed = nullptr;
+    int32_t *d_pt_mix = nullptr;
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_sel_fixed, 512 * sizeof(int32_t)));
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_pt_mix, kPages * sizeof(int32_t)));
+    std::vector<int32_t> h_sel_f(512);
+    for (int i = 0; i < 512; ++i)
+      h_sel_f[i] = i * 16; // 1 block per 4 pages across 32K
+    EDGENG_CUDA_ABORT(cudaMemcpy(d_sel_fixed, h_sel_f.data(),
+                                 512 * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice));
+
+    std::printf(
+        "\n=== sm_86 Fused GPU+Host-UVA Sparse FlashDecode (10L, Top-2048, "
+        "0 VRAM staging) ===\n");
+    for (int32_t T : {1, 4}) {
+      for (int cold_pct : {0, 25, 50, 100}) {
+        std::vector<int32_t> h_pt_m(kPages);
+        for (int p = 0; p < kPages; ++p) {
+          const bool is_cold = ((p % 100) < cold_pct);
+          h_pt_m[p] = is_cold ? -(p + 1) : p;
+        }
+        EDGENG_CUDA_ABORT(cudaMemcpy(d_pt_mix, h_pt_m.data(),
+                                     kPages * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice));
+        auto kv_u = kvs[0];
+        if (cold_pct > 0) {
+          kv_u.host_kv_uva = static_cast<const uint8_t *>(h_uva_dev);
+          kv_u.host_page_stride = host_stride;
+        }
+        for (int w = 0; w < 3; ++w) {
+          die_if_err(launch_int8_kv_flash_decode(
+                         d_q_i8, d_q_sc, d_gate, kv_u, d_pt_mix, kCtx,
+                         d_sel_fixed, 512, T, nullptr, d_out_i8, d_out_sc, ws,
+                         cfg, stream.get(), T > 1),
+                     "uva warmup");
+        }
+        EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+        double tot_ms = 0.0;
+        constexpr int kIters = 20;
+        for (int it = 0; it < kIters; ++it) {
+          EDGENG_CUDA_ABORT(
+              cudaMemsetAsync(d_flush, it & 0xFF, kFlushBytes, stream.get()));
+          EDGENG_CUDA_ABORT(cudaEventRecord(start.get(), stream.get()));
+          for (int l = 0; l < kNumLayers; ++l) {
+            auto kv_l = kvs[l];
+            if (cold_pct > 0) {
+              kv_l.host_kv_uva = static_cast<const uint8_t *>(h_uva_dev);
+              kv_l.host_page_stride = host_stride;
+            }
+            die_if_err(launch_int8_kv_flash_decode(
+                           d_q_i8, d_q_sc, d_gate, kv_l, d_pt_mix, kCtx,
+                           d_sel_fixed, 512, T, nullptr, d_out_i8, d_out_sc, ws,
+                           cfg, stream.get(), T > 1),
+                       "uva bench");
+          }
+          EDGENG_CUDA_ABORT(cudaEventRecord(stop.get(), stream.get()));
+          EDGENG_CUDA_ABORT(cudaEventSynchronize(stop.get()));
+          float ms = 0.0f;
+          EDGENG_CUDA_ABORT(cudaEventElapsedTime(&ms, start.get(), stop.get()));
+          tot_ms += ms;
+        }
+        const double us_10l = (tot_ms / kIters) * 1000.0;
+        std::printf("  T=%d | ColdHost=%3d%% : 10L=%7.1f us (%6.1f us/layer) | "
+                    "cold_read=%5.1f KiB/layer\n",
+                    T, cold_pct, us_10l, us_10l / kNumLayers,
+                    2048.0 * 520.0 * (cold_pct / 100.0) / 1024.0);
+      }
+    }
+    cudaFree(d_sel_fixed);
+    cudaFree(d_pt_mix);
+    cudaFreeHost(h_uva_cpu);
+  }
+
   for (auto &kv : kvs) {
     cudaFree(kv.k_cache);
     cudaFree(kv.v_cache);

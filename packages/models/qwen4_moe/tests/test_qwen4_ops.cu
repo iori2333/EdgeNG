@@ -1257,8 +1257,9 @@ bool test_prefix_cache(std::mt19937 &rng) {
     return false;
   }
 
-  // 4) Clobber slot 1 recurrent state, lookup A -> MUST promote spilled full
-  // pages H2D from Tier-2 Host RAM and restore BIT-EXACTLY into slot 1!
+  // 4) Clobber slot 1 recurrent state, lookup A with `defer_host_h2d = true` ->
+  //    MUST stream Tier-2 Host pages + GDN asynchronously on `h2d_stream` and
+  //    synchronize via LayerRestoreEvents onto a non-blocking compute stream!
   auto &rp1 = slot_ptrs[1];
   for (int i = 0; i < kNumGdn; ++i) {
     cudaMemset(rp1.gdn_states[i], 0x5A, gdn_st_elems * 4);
@@ -1274,23 +1275,42 @@ bool test_prefix_cache(std::mt19937 &rng) {
 
   std::vector<int32_t> hit2_full;
   int32_t hit2_tail = -1;
-  auto hit2 =
-      cache.lookup_and_pin(q_a.data(), 90, imgs_a, hit2_full, hit2_tail);
-  if (!hit2.hit || !hit2.from_host_tier || hit2.matched_tokens != 73 ||
-      hit2.next_text_pos != 61 || hit2.mrope_pos_delta != -12 ||
-      hit2_full.size() != 4 || hit2_tail < 0) {
+  auto hit2 = cache.lookup_and_pin(q_a.data(), 90, imgs_a, hit2_full, hit2_tail,
+                                   /*defer_host_h2d=*/true);
+  if (!hit2.hit || !hit2.from_host_tier || !hit2.async_pending ||
+      hit2.matched_tokens != 73 || hit2.next_text_pos != 61 ||
+      hit2.mrope_pos_delta != -12 || hit2_full.size() != 4 || hit2_tail < 0 ||
+      cache.host_kv_uva_layer_ptr(0, 0) == nullptr) {
     std::fprintf(stderr,
-                 "PrefixCache Tier-2 promote mismatch: hit=%d host=%d len=%d "
-                 "full=%zu tail=%d\n",
-                 hit2.hit, hit2.from_host_tier, hit2.matched_tokens,
-                 hit2_full.size(), hit2_tail);
+                 "PrefixCache async Tier-2 promote mismatch: hit=%d host=%d "
+                 "async=%d len=%d full=%zu tail=%d\n",
+                 hit2.hit, hit2.from_host_tier, hit2.async_pending,
+                 hit2.matched_tokens, hit2_full.size(), hit2_tail);
     cleanup();
     return false;
   }
-  st = cache.restore_rank(0, hit2.entry_id, hit2_tail, nullptr, 1);
-  cudaDeviceSynchronize();
+  cudaStream_t cmp_stream = nullptr;
+  cudaStreamCreateWithFlags(&cmp_stream, cudaStreamNonBlocking);
+  LayerRestoreEvents evts{};
+  st = cache.restore_rank_async(0, hit2.entry_id, hit2_tail, cmp_stream, 1,
+                                evts);
+  if (!st.is_ok() || !evts.active || !evts.meta_ready || !evts.all_done) {
+    std::fprintf(stderr, "PrefixCache restore_rank_async failed: %s\n",
+                 st.message.c_str());
+    cudaStreamDestroy(cmp_stream);
+    cleanup();
+    return false;
+  }
+  cudaStreamWaitEvent(cmp_stream, evts.meta_ready, 0);
+  for (int g = 0; g < evts.num_gdn_groups; ++g)
+    cudaStreamWaitEvent(cmp_stream, evts.gdn_grp_ready[g], 0);
+  for (int l = 0; l < evts.num_attn_layers; ++l)
+    cudaStreamWaitEvent(cmp_stream, evts.attn_ready[l], 0);
+  cudaStreamSynchronize(cmp_stream);
+  st = cache.finalize_async_restore(hit2.entry_id);
+  cudaStreamDestroy(cmp_stream);
   if (!st.is_ok()) {
-    std::fprintf(stderr, "PrefixCache restore_rank failed: %s\n",
+    std::fprintf(stderr, "PrefixCache finalize_async_restore failed: %s\n",
                  st.message.c_str());
     cleanup();
     return false;

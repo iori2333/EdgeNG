@@ -29,6 +29,8 @@ struct Qwen4PrefixCacheStats {
   uint64_t host_hits = 0;
   uint64_t saves = 0;
   uint64_t evictions = 0;
+  uint64_t proactive_d2h_pages = 0;
+  uint64_t lazy_d2h_pages = 0;
   uint64_t total_matched_tokens = 0;
   int32_t active_entries = 0;
   int32_t total_gpu_kv_pages = 0;
@@ -88,6 +90,7 @@ struct PrefixImageSig {
 struct PrefixMatchResult {
   bool hit = false;
   bool from_host_tier = false;
+  bool async_pending = false; // True when H2D layer-wise restore is deferred
   int32_t entry_id = -1;
   int32_t matched_tokens = 0;
   int32_t next_text_pos = 0;
@@ -95,15 +98,32 @@ struct PrefixMatchResult {
   std::array<int32_t, 2> ple_ctx = {248044, 248044};
 };
 
-// Unified Physical Paged KV Pool + Zero-Copy Two-Tier Prefix Cache:
+// Per-rank hardware event handles recorded on `h2d_stream` during an
+// asynchronous layer-wise Tier-2 Host restore so `compute_stream` waits on each
+// layer via `cudaStreamWaitEvent` with zero host stalls.
+struct LayerRestoreEvents {
+  bool active = false;
+  int32_t num_gdn_groups = 0;
+  int32_t num_attn_layers = 0;
+  cudaEvent_t meta_ready = nullptr;
+  cudaEvent_t gdn_grp_ready[12] = {}; // Triplets of 3 GDN layers (0..9)
+  cudaEvent_t attn_ready[12] = {};    // FullAttn 0..9 + MTP (10)
+  cudaEvent_t all_done = nullptr;
+};
+
+// Unified Physical Paged KV Pool + Zero-Copy Two-Tier Prefix Cache with
+// Asynchronous Dual-Stream Offload/Load & Layer-Wise H2D Prefetch:
 //   - Manages ONE shared GPU physical 16-token KV page pool across all active
 //     batch slots and cached prefixes (zero separate prefix KV arena, zero D2D
 //     KV copy on save or GPU hit).
-//   - Unreferenced cached pages (`active_ref == 0`) remain hot in GPU VRAM and
-//     are evicted LRU (spilling D2H to Tier-2 Pinned Host RAM when configured)
-//     whenever active requests require physical pages.
-//   - Stores 30L GDN recurrent state + 1 partial boundary tail page in a small
-//     Tier-1 GPU / Tier-2 Pinned Host snapshot pool.
+//   - Proactive background D2H write-back on per-rank `d2h_stream` shadows full
+//     immutable pages and GDN snapshots into layer-major (`[layer][host_page]`)
+//     mapped pinned Host RAM (`cudaHostAllocMapped`) while compute runs,
+//     turning future GPU page/snapshot evictions into O(1) zero-copy reclaims.
+//   - On Tier-2 Host hits, `restore_rank_async()` interleaves H2D transfers on
+//     per-rank high-priority `h2d_stream` in forward execution order (Meta ->
+//     GDN 0..2 -> FullAttn 0 -> GDN 3..5 -> FullAttn 1 -> ... -> MTP) and
+//     exposes per-layer `cudaEvent_t` handles so compute overlaps >95% of H2D.
 class Qwen4PrefixCache {
 public:
   Qwen4PrefixCache();
@@ -130,37 +150,52 @@ public:
   int32_t total_gpu_pages() const { return cfg_.total_gpu_kv_pages; }
   int32_t available_gpu_pages() const;
 
+  // Exposes the per-rank, per-layer mapped UVA Host KV slab pointer and
+  // per-page byte stride (`layer_page_size`) for fused UVA Sparse Attention.
+  const uint8_t *host_kv_uva_layer_ptr(int rank, int32_t attn_layer) const;
+  size_t host_layer_page_bytes(int rank) const;
+
   // Allocates `count` private physical GPU pages (`active_ref = 1`), evicting
-  // LRU `active_ref == 0` cached pages (spilling D2H to Tier-2 Host RAM if
-  // configured) as needed. Atomic: fails cleanly if `< count` pages available.
+  // LRU `active_ref == 0` cached pages (reclaiming proactively backed pages in
+  // O(1) or spilling unbacked pages D2H in parallel across ranks) as needed.
   Status allocate_pages(int32_t count, std::vector<int32_t> &phys_out);
 
-  // Releases physical GPU pages held by a slot (`active_ref--`). Pages still
-  // indexed in the prefix cache move to the evictable LRU list; private pages
-  // return immediately to the free list.
+  // Releases physical GPU pages held by a slot (`active_ref--`).
   void release_pages(const std::vector<int32_t> &phys_pages);
 
-  // Looks up the longest strictly-shorter cached prefix (< num_tokens), pins
-  // all GPU-resident full pages zero-copy, promotes any Host-spilled pages and
-  // Host snapshots H2D, and allocates 1 fresh COW private page for the partial
-  // boundary tail. On hit, `pinned_full_pages_out` holds full page physical IDs
-  // `[0 .. full_pages-1]` and `tail_phys_page_out` holds the COW tail page ID.
+  // Looks up the longest strictly-shorter cached prefix (< num_tokens).
+  // When `defer_host_h2d == true`, Host-tier promotions are NOT executed
+  // synchronously here; instead, call `restore_rank_async()` per rank (in
+  // parallel) to stream layers asynchronously onto `h2d_stream`, followed by
+  // `finalize_async_restore()` once compute finishes consuming `all_done`.
   PrefixMatchResult lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
                                    const std::vector<PrefixImageSig> &img_sigs,
                                    std::vector<int32_t> &pinned_full_pages_out,
-                                   int32_t &tail_phys_page_out);
+                                   int32_t &tail_phys_page_out,
+                                   bool defer_host_h2d = false);
 
-  // Restores GDN recurrent states, conv states, PLE conv, last_hc, ring tails,
-  // and the 1 boundary tail page into `tail_phys_page` on `rank` / `slot_id`
-  // (zero full-page KV copies!).
+  // Synchronous / GPU-resident restore on `stream` (zero full-page KV copies!).
   Status restore_rank(int rank, int32_t entry_id, int32_t tail_phys_page,
                       cudaStream_t stream, int32_t slot_id = 0);
 
+  // Asynchronous layer-wise restore on `rank`:
+  //   - For GPU-resident hits: launches fast VRAM unpack directly on
+  //     `compute_stream` (`evts_out.active = false`).
+  //   - For Tier-2 Host hits (`defer_host_h2d == true`): streams Meta/Tail,
+  //     GDN triplets, and FullAttn/MTP KV layers interleaved on `h2d_stream`
+  //     and populates `evts_out` for zero-host-sync `cudaStreamWaitEvent`.
+  Status restore_rank_async(int rank, int32_t entry_id, int32_t tail_phys_page,
+                            cudaStream_t compute_stream, int32_t slot_id,
+                            LayerRestoreEvents &evts_out);
+
+  // Completes an async Host restore once all ranks' `all_done` events have
+  // elapsed (or waits for them if still in flight) and releases temporary Host
+  // page pins.
+  Status finalize_async_restore(int32_t entry_id);
+
   // Registers full immutable physical pages `slot_page_table[0..full_pages-1]`
   // in-place in the prefix index (zero D2D copy!) and reserves a GPU snapshot
-  // slot for the GDN recurrent state + 1 boundary tail page. Returns entry_id
-  // >= 0 if `save_rank()` + `commit_save()` should run, or -1 if already cached
-  // or skipped.
+  // slot for the GDN recurrent state + 1 boundary tail page.
   int32_t begin_save_paged(const int32_t *tokens, int32_t num_tokens,
                            const std::vector<PrefixImageSig> &img_sigs,
                            const std::vector<int32_t> &slot_page_table,
@@ -168,14 +203,19 @@ public:
                            const std::array<int32_t, 2> &ple_ctx);
 
   // Saves GDN recurrent states, conv states, PLE conv, last_hc, ring tails, and
-  // the 1 boundary tail page for `entry_id` on `rank` / `slot_id`.
+  // the 1 boundary tail page for `entry_id` on `rank` / `slot_id`, and records
+  // a stream event so proactive D2H write-back waits cleanly on `stream`.
   Status save_rank(int rank, int32_t entry_id, cudaStream_t stream,
                    int32_t slot_id = 0);
 
+  // Commits `entry_id` into the prefix index and asynchronously kicks off
+  // proactive D2H write-back on all ranks' `d2h_stream` (non-blocking!).
   void commit_save(int32_t entry_id);
 
-  // Clears all cached prefix metadata and returns all unreferenced (`active_ref
-  // == 0`) GPU pages to the free list (active running slots remain untouched).
+  // Waits for all in-flight asynchronous D2H/H2D copy streams to drain.
+  void synchronize_async_transfers();
+
+  // Clears all cached prefix metadata and returns all unreferenced GPU pages.
   void clear();
 
   Qwen4PrefixCacheStats stats() const;

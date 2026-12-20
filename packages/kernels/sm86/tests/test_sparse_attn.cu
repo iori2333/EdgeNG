@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <unordered_set>
@@ -500,6 +501,197 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
   cudaFree(ws.idx_scratch);
 }
 
+// Verifies fused GPU-hot + Host-UVA-cold Split-KV FlashDecoding matches the
+// 100%-GPU output bit-for-bit (0 VRAM staging copy!).
+void test_uva_fused_sparse_attn(const char *label, int32_t kv_len, int32_t T,
+                                bool shared_sparse) {
+  SparseAttnConfig cfg{};
+  cfg.num_q_heads = 8;
+  cfg.num_kv_heads = 1;
+  cfg.head_dim = 256;
+  cfg.softmax_scale = 1.0f / std::sqrt(256.0f);
+
+  const int32_t num_pages = (kv_len + kKvPageSize - 1) / kKvPageSize;
+  const int32_t num_blocks = kv_len / 4;
+  const int32_t top_k = std::min(512, num_blocks);
+  const size_t kv_pg_bytes =
+      static_cast<size_t>(cfg.num_kv_heads) * kKvPageSize * cfg.head_dim;
+  const size_t sc_pg_bytes =
+      static_cast<size_t>(cfg.num_kv_heads) * kKvPageSize * sizeof(float);
+  const size_t host_page_stride =
+      (2 * kv_pg_bytes + 2 * sc_pg_bytes + 512 + 16 + 63) & ~63ULL;
+
+  std::mt19937 rng(777 + T * 17 + (shared_sparse ? 1 : 0));
+  std::uniform_int_distribution<int> d_i8(-120, 120);
+  std::uniform_real_distribution<float> d_sc(0.01f, 0.08f);
+
+  std::vector<int8_t> h_q(static_cast<size_t>(T) * cfg.num_q_heads * 256);
+  std::vector<float> h_qs(static_cast<size_t>(T) * cfg.num_q_heads);
+  for (auto &x : h_q)
+    x = static_cast<int8_t>(d_i8(rng));
+  for (auto &x : h_qs)
+    x = d_sc(rng);
+
+  std::vector<int8_t> h_k(static_cast<size_t>(num_pages) * kv_pg_bytes);
+  std::vector<int8_t> h_v(static_cast<size_t>(num_pages) * kv_pg_bytes);
+  std::vector<float> h_ks(static_cast<size_t>(num_pages) * kKvPageSize);
+  std::vector<float> h_vs(static_cast<size_t>(num_pages) * kKvPageSize);
+  for (auto &x : h_k)
+    x = static_cast<int8_t>(d_i8(rng));
+  for (auto &x : h_v)
+    x = static_cast<int8_t>(d_i8(rng));
+  for (auto &x : h_ks)
+    x = d_sc(rng);
+  for (auto &x : h_vs)
+    x = d_sc(rng);
+
+  // Build selected blocks (spread across all pages) and two page tables:
+  //   pt_gpu:    all pages resident on GPU (reference)
+  //   pt_hybrid: even pages on GPU, odd pages mapped cold in Host UVA!
+  std::vector<int32_t> h_sel(static_cast<size_t>(shared_sparse ? 1 : T) *
+                             top_k);
+  for (size_t r = 0; r < (shared_sparse ? 1u : static_cast<size_t>(T)); ++r) {
+    for (int32_t i = 0; i < top_k; ++i) {
+      h_sel[r * top_k + i] =
+          (i * (num_blocks / top_k) + static_cast<int32_t>(r)) % num_blocks;
+    }
+  }
+  std::vector<int32_t> h_pt_gpu(num_pages), h_pt_hyb(num_pages);
+  uint8_t *h_uva_cpu = nullptr;
+  void *h_uva_dev = nullptr;
+  EDGENG_CUDA_ABORT(cudaHostAlloc(
+      &h_uva_cpu, static_cast<size_t>(num_pages) * host_page_stride,
+      cudaHostAllocMapped));
+  EDGENG_CUDA_ABORT(cudaHostGetDevicePointer(&h_uva_dev, h_uva_cpu, 0));
+
+  int32_t next_host_p = 0;
+  for (int32_t p = 0; p < num_pages; ++p) {
+    h_pt_gpu[p] = p;
+    if ((p & 1) == 1) {
+      const int32_t hp = next_host_p++;
+      h_pt_hyb[p] = -(hp + 1); // Negative -> Host UVA page `hp`!
+      uint8_t *dst = h_uva_cpu + static_cast<size_t>(hp) * host_page_stride;
+      std::memcpy(dst, h_k.data() + static_cast<size_t>(p) * kv_pg_bytes,
+                  kv_pg_bytes);
+      std::memcpy(dst + kv_pg_bytes,
+                  h_v.data() + static_cast<size_t>(p) * kv_pg_bytes,
+                  kv_pg_bytes);
+      std::memcpy(dst + 2 * kv_pg_bytes,
+                  h_ks.data() + static_cast<size_t>(p) * kKvPageSize,
+                  sc_pg_bytes);
+      std::memcpy(dst + 2 * kv_pg_bytes + sc_pg_bytes,
+                  h_vs.data() + static_cast<size_t>(p) * kKvPageSize,
+                  sc_pg_bytes);
+    } else {
+      h_pt_hyb[p] = p;
+    }
+  }
+
+  int8_t *d_q = nullptr;
+  float *d_qs = nullptr;
+  int32_t *d_pt_gpu = nullptr, *d_pt_hyb = nullptr, *d_sel = nullptr;
+  __nv_bfloat16 *d_out_gpu = nullptr, *d_out_hyb = nullptr;
+  PagedInt8KvCache kv{};
+  kv.num_pages = num_pages;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_q, h_q.size()));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_qs, h_qs.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.k_cache, h_k.size()));
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.v_cache, h_v.size()));
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.k_scales, h_ks.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.v_scales, h_vs.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_pt_gpu, num_pages * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_pt_hyb, num_pages * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_sel, h_sel.size() * 4));
+  EDGENG_CUDA_ABORT(
+      cudaMalloc(&d_out_gpu, static_cast<size_t>(T) * 8 * 256 * 2));
+  EDGENG_CUDA_ABORT(
+      cudaMalloc(&d_out_hyb, static_cast<size_t>(T) * 8 * 256 * 2));
+
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_qs, h_qs.data(), h_qs.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(kv.k_cache, h_k.data(), h_k.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(kv.v_cache, h_v.data(), h_v.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(kv.k_scales, h_ks.data(), h_ks.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(kv.v_scales, h_vs.data(), h_vs.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_pt_gpu, h_pt_gpu.data(), num_pages * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_pt_hyb, h_pt_hyb.data(), num_pages * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_sel, h_sel.data(), h_sel.size() * 4,
+                               cudaMemcpyHostToDevice));
+
+  SparseAttnWorkspace ws{};
+  ws.max_splits = 64;
+  EDGENG_CUDA_ABORT(
+      cudaMalloc(&ws.split_o, static_cast<size_t>(T) * 8 * 64 * 256 * 4));
+  EDGENG_CUDA_ABORT(
+      cudaMalloc(&ws.split_m, static_cast<size_t>(T) * 8 * 64 * 4));
+  EDGENG_CUDA_ABORT(
+      cudaMalloc(&ws.split_l, static_cast<size_t>(T) * 8 * 64 * 4));
+
+  // 1. 100%-GPU baseline
+  check(launch_int8_kv_flash_decode(d_q, d_qs, nullptr, kv, d_pt_gpu, kv_len,
+                                    d_sel, top_k, T, d_out_gpu, nullptr,
+                                    nullptr, ws, cfg, nullptr, shared_sparse)
+            .is_ok(),
+        "gpu ref flash_decode");
+
+  // Poison odd pages on GPU so hybrid path MUST read them from Host UVA!
+  for (int32_t p = 1; p < num_pages; p += 2) {
+    EDGENG_CUDA_ABORT(cudaMemset(
+        kv.k_cache + static_cast<size_t>(p) * kv_pg_bytes, 0x5A, kv_pg_bytes));
+    EDGENG_CUDA_ABORT(cudaMemset(
+        kv.v_cache + static_cast<size_t>(p) * kv_pg_bytes, 0x5A, kv_pg_bytes));
+  }
+
+  // 2. Hybrid 50% GPU + 50% Host UVA Fused Attention!
+  kv.host_kv_uva = static_cast<const uint8_t *>(h_uva_dev);
+  kv.host_page_stride = host_page_stride;
+  check(launch_int8_kv_flash_decode(d_q, d_qs, nullptr, kv, d_pt_hyb, kv_len,
+                                    d_sel, top_k, T, d_out_hyb, nullptr,
+                                    nullptr, ws, cfg, nullptr, shared_sparse)
+            .is_ok(),
+        "uva fused flash_decode");
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+
+  std::vector<__nv_bfloat16> got_gpu(static_cast<size_t>(T) * 8 * 256);
+  std::vector<__nv_bfloat16> got_hyb(static_cast<size_t>(T) * 8 * 256);
+  EDGENG_CUDA_ABORT(cudaMemcpy(got_gpu.data(), d_out_gpu, got_gpu.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(got_hyb.data(), d_out_hyb, got_hyb.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  float max_err = 0.0f;
+  for (size_t i = 0; i < got_gpu.size(); ++i) {
+    max_err = std::max(max_err, std::fabs(__bfloat162float(got_gpu[i]) -
+                                          __bfloat162float(got_hyb[i])));
+  }
+  std::printf("[PASS] %-30s | 50%% GPU + 50%% HostUVA | max_err=%.6f\n", label,
+              max_err);
+  check(max_err == 0.0f, "UVA fused FlashDecode mismatch vs 100%-GPU!");
+
+  cudaFreeHost(h_uva_cpu);
+  cudaFree(d_q);
+  cudaFree(d_qs);
+  cudaFree(kv.k_cache);
+  cudaFree(kv.v_cache);
+  cudaFree(kv.k_scales);
+  cudaFree(kv.v_scales);
+  cudaFree(d_pt_gpu);
+  cudaFree(d_pt_hyb);
+  cudaFree(d_sel);
+  cudaFree(d_out_gpu);
+  cudaFree(d_out_hyb);
+  cudaFree(ws.split_o);
+  cudaFree(ws.split_m);
+  cudaFree(ws.split_l);
+}
+
 } // namespace
 
 int main() {
@@ -518,6 +710,8 @@ int main() {
                              false);
   test_qknorm_mrope_and_attn("Sparse Shared (KV=517, T=6)", 517, 6, false, true,
                              true);
+  test_uva_fused_sparse_attn("UVA Fused     (32K, T=1)", 32768, 1, false);
+  test_uva_fused_sparse_attn("UVA FusedShrd (32K, T=4)", 32768, 4, true);
   test_qknorm_mrope_and_attn("Prefill INT8TC (KV=100,T=100)", 100, 100, true,
                              false);
   test_qknorm_mrope_and_attn("Prefix Prefill (KV=200,T=75)", 200, 75, true,

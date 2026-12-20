@@ -1,0 +1,151 @@
+# SM86 算子实测与 Roofline 分析
+
+2026-12-20，基线 `42244ab`。在单张 RTX 3080 20 GB 上，主要收益来自 Router 减少权重重复读取、Top-32 消除局部内存访问、GDN 验证阶段并行化时间步。INT8 LMHead 已接近显存带宽上限，减少指令对其延迟影响很小。
+
+第二轮采用可选工作区并行选择 Top-32，并改写了 Router 预填充、mHC 投影和 GDN 验证路径。[最终数据与接入方法](#第二轮算法改写与布局实验)列在文末。
+
+## 第一轮测量口径
+
+- CUDA 13.5.79，驱动 620.70.10，Nsight Compute 2026.4.1，Nsight Systems 2026.5.2，Release 预设 `p0-sm86`。GPU 0，68 SM，5 MiB L2，未锁频。
+- 用同一份新版 benchmark 分别加载旧、新动态库，轮换先后顺序并丢弃首轮。下表为各进程 CUDA Event 均值的中位数，Router、Top-32、GDN 各 8 轮，Linear 和 RMSNorm 各 5 轮。数值为 µs，加速比按未舍入的中位数计算。
+- Router 和 Top-32 使用固定种子的随机输入，10 次预热后连续执行 100 次，缓存可复用。GDN 用 30 层不同的状态构建 CUDA Graph，表中为每层耗时。INT8 GEMV 在每次回放前清空 32 MiB 缓冲区以驱逐 L2 数据。RMSNorm 单独计时，包含 launch 开销。
+- Nsight Systems 用于区分 kernel 时间与间隔，Nsight Compute 用于核对访存、指令及占用率。两者的独立采样有频率、重放和缓存差异，表中加速比只取未挂 profiler 的 Event 数据。TP2、EP2 代表单卡上的分片形状，未计入双卡传输、模型其他层和服务端开销。
+
+| 路径 | 形状 | 基线 µs | 优化后 µs | 加速 |
+|---|---|---:|---:|---:|
+| Router + Top-8 + EP2 | T=1 | 10.70 | 6.28 | 1.70× |
+| Router + Top-8 + EP2 | T=6 | 15.06 | 6.80 | 2.21× |
+| Router + Top-8 + EP2 | T=512 | 140.79 | 31.81 | 4.43× |
+| TP2 Top-32 + LSE | T=1, V=16384 | 35.06 | 9.72 | 3.61× |
+| TP2 Top-32 + LSE | T=6, V=124160 | 78.00 | 20.05 | 3.89× |
+| GDN Decode | T=1 | 7.46 | 7.49 | 1.00× |
+| GDN Verify | T=6 | 10.78 | 8.52 | 1.27× |
+| GDN Verify | T=8 | 12.10 | 8.97 | 1.35× |
+| GDN Commit | T=4 | 4.36 | 4.36 | 1.00× |
+| GDN Prefill | T=512 | 218.00 | 210.14 | 1.04× |
+| INT8 GDN QKVZAB | M=6, N=6176, K=2048 | 26.10 | 24.81 | 1.05× |
+| INT8 Attention QKV | M=6, N=4608, K=2048 | 21.57 | 19.88 | 1.09× |
+| INT8 mHC Down Split-K | M=6, N=256, K=8192 | 10.75 | 9.24 | 1.16× |
+| INT8 LMHead | M=6, N=124160, K=2048 | 368.13 | 366.61 | 1.00× |
+| RMSNorm + Residual + INT8 | M=512, H=2048 | 8.99 | 7.62 | 1.18× |
+| RMSNorm + Residual + INT8 | M=6, H=8192 | 6.65 | 5.79 | 1.15× |
+| RMSNorm + Residual + INT8 | M=512, H=8192 | 54.12 | 52.73 | 1.03× |
+
+## 从静态读写量到硬件计数器
+
+CUDA 设备属性给出 320 bit 总线、9501 MHz 显存时钟和 1710 MHz 标称 SM 时钟。理论显存带宽为 `2 × 9501 MHz × 320 / 8 = 760.08 GB/s`。按每次 FMA 两次运算计，标称 FP32 和 BF16 Tensor Core FP32 累加峰值分别约 29.8 和 59.5 TFLOP/s。对应转折点约 39 和 78 FLOP/B。单次冷启动的理想下界取 `max(必要字节数 / 带宽, 有效运算数 / 对应计算峰值)`。实际还受 L2、并行度、同步和指令依赖限制。项目基准中的 721.8 GB/s 是只读实测参考，和这里的理论带宽及 ncu 按运行时频率给出的百分比口径不同。
+
+### Router
+
+H=2048、E=256、T=512 需要 0.537 GFLOP。输入和权重共 3 MiB，假定每项只读一次且只写 Top-8，约 169 FLOP/B。标称 FP32 计算下界约 18.0 µs，BF16 Tensor Core 约 9.0 µs，显存下界约 4.2 µs。旧实现每个 token 单独扫描 1 MiB 权重，L2 上的算术强度远低于上述理想值。
+
+- ncu 的 `lts__t_bytes.sum` 从 248.31 MB 降至 35.86 MB，L2 吞吐从 83.08% 降至 48.62%，DRAM 从 4.53% 变为 14.97%。每个 CTA 复用权重计算 16 个 token，每个 warp 用 128 bit 加载和两组 BF16 MMA，FP32 累加。64 个 CTA 每块 8 个 token 的中间版本仍有 70.22 MB L2 流量。
+- nsys 中 T=512 的投影与 Top-8 合并 kernel 中位数从 146.82 降至 24.93 µs，EP2 排列从 9.73 降至 6.08 µs，间隔约 0.70 µs。仍只有 32 个 CTA，进一步拆块要权衡权重复用和 SM 覆盖率。
+- T=6 只需读取约 1.07 MB 输入和权重，冷读下界约 1.41 µs。改用 CTA 内 Split-K 后，ncu 的投影指令数从 444672 降至 46592。T<4 保留按行 GEMV。Top-8 对 logits 做整数序键归约，重归一化时只计算胜出项的指数。两条路径共用 warp 前缀和与专家编号破平规则。
+
+### TP2 本地 Top-32
+
+T=6、V=124160 的 BF16 输入约 1.49 MB，冷读一次的下界约 1.96 µs。比较、置换和指数运算占比高，单独用 FP32 FLOP/s 不足以判断瓶颈。
+
+原实现每线程保留四项，32 个高分落在同一线程时可漏选。现在先从每线程最大值求第 32 名的保守下界，再在累加全词表 LSE 时检查所有可能入选的元素。通过 warp 位掩码跳过空列，局部双调排序和树形归并保留完整 Top-32。并列分数优先较小的本地索引，再做词表映射。对齐的完整 warp 向量走模板特化，尾部和非对齐行有标量回退。
+
+ncu 的局部内存读写分别从 121070 和 124253 个 sector 降为 0，L2 流量从 7.28 降至 3.39 MB。活跃 SM 上的占用率从 13.49% 提升到 65.61%，但每个 token 仍只有一个 CTA，6 个 CTA 只能同时占用至多 6 个 SM。nsys 中此形状的 kernel 中位数从 87.36 降至 19.55 µs。第二轮进一步评估了多 CTA 分片与二次归并。
+
+### GDN
+
+只读 T=6 的卷积、归一化和门控至少需约 0.205 MB 数据，理想显存时间约 0.27 µs。原网格只有 32 个 CTA，各自串行执行 6 步。拆分为 32×6 后，ncu 的 DRAM 读取量约 114 KB，L2 流量从 304 增至 615 KB，实际占用率从 7.02% 提升到 19.45%。nsys 上卷积 kernel 中位数从 4.58 降到 1.82 µs。长序列每块处理 4 步，短序列写回历史时保持单块内有序更新。
+
+只读递推每层读取 1 MiB FP32 状态，另有 Q/K/V、门控及输出。仅状态冷读至少 1.38 µs。每行从 8 个线程增加到 16 个线程的实验没有稳定收益，保留原分组。只提交状态时编译掉 Q 的读取。GDN 表中的每层耗时包含实际执行的各阶段，不能用状态字节数直接推断 DRAM 利用率。
+
+### INT8 Linear 与 RMSNorm
+
+- M=6 的 DP4A GEMV 复用权重后约 12 OP/B。完整 LMHead 的 254.28 MB 权重单独冷读至少 334.54 µs，实测有效权重带宽约 694 GB/s。ncu 的 DRAM 吞吐为 93.32%，即使 warp 指令从 4445 万降至 2943 万，时间仍基本持平。N=6176 时 K=2048 特化及 REDUX 归约把 DRAM 吞吐从 72.94% 提高到 78.88%，指令从 221 万降至 146 万。Split-K 内部分界向下对齐到完整 warp 步长，最后一片覆盖尾部。
+- 对 `z = (x + residual) × (gamma + offset)`，正的逆 RMS 在逐行 INT8 量化倍率中抵消。一起归约平方和与 `max(abs(z))`，把逆 RMS 保留在输出 scale 和近零判定中。H=2048 使用寄存器，通用路径由三遍扫描降至两遍。M=512 时 nsys 的 H=2048 kernel 从 7.01 降至 5.82 µs，H=8192 从 51.97 降至 50.66 µs，后者在 ncu 中达到 86.28% DRAM 吞吐。热缓存 Event 时间不适合与冷读下界直接比较。
+- 对照项 mHC PreMix 在 T=512 时已达 88.31% DRAM 吞吐。此次未改动 mHC 混合、稀疏注意力和 NVFP4 专家计算。
+
+## 第一轮正确性与复现
+
+全套 6 个 CTest 通过。三个改动涉及的测试均通过 Compute Sanitizer 的 memcheck、racecheck、synccheck。旧版能复现 Top-32 ID 错误、K=4160 时 Split-K 未写满临时区，以及 GDN 卷积和 RMSNorm 的共享内存竞争。新测试覆盖每个专家的 token 与权重、完整 Top-32 数据包、LSE、非对齐行、零输入和量化尺度。INT8 Linear 对量化参考的最大 BF16 误差为 0，RMSNorm 最低余弦相似度为 0.999786，GDN INT8 最低为 0.999706。未测完整模型的生成质量或端到端 tokens/s。
+
+```bash
+cmake --preset p0-sm86
+cmake --build --preset p0-sm86 -j6
+ctest --test-dir build/p0-sm86 --output-on-failure
+export CUDA_VISIBLE_DEVICES=0
+B=build/p0-sm86/packages/kernels/sm86
+for op in mhc_router_sample gdn int8_linear; do
+  "$B/bench_$op"
+  nsys profile --cuda-graph-trace=node -t cuda --sample=none --cpuctxsw=none \
+    -o "build/$op" "$B/bench_$op"
+  nsys stats -r cuda_gpu_kern_sum "build/$op.nsys-rep"
+  for tool in memcheck racecheck synccheck; do
+    compute-sanitizer --tool "$tool" --error-exitcode 2 "$B/test_$op"
+  done
+done
+ncu --clock-control none -k regex:tp2_local_topk -s 112 -c 1 \
+  --section SpeedOfLight --section SpeedOfLight_RooflineChart \
+  --section Occupancy --section WarpStateStats --section LaunchStats \
+  --metrics lts__t_bytes.sum,dram__bytes_read.sum,dram__bytes_write.sum,smsp__inst_executed.sum,l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum \
+  -o build/topk "$B/bench_mhc_router_sample"
+```
+
+按当前 benchmark 顺序，`-s` 只计匹配的 launch。Router 预填充取 `moe_router_mma_top`（旧版 `moe_router_fp32`）跳过 2 次，T=6 取 `moe_router_small_t` 跳过 112 次。GDN 取 `gdn_conv_l2norm` 跳过 1052 次。INT8 取 `int8_gemv_dp4a_kernel` 跳过 72 或 372 次，分别为 GDN 投影和完整 LMHead。两个 RMSNorm kernel 各跳过 132 次。核对报告中的网格、模板参数及输入形状后再比较。对照基线时先单独构建旧库，再用 `LD_LIBRARY_PATH` 让同一组新 benchmark 加载旧库。
+
+## 第二轮算法改写与布局实验
+
+这一轮以上表优化后的动态库为对照，重新轮换测量两版实现。下表单位为 µs。短序列 Router、GDN 和 mHC 自动分发，Top-32 需显式传入工作区。两个版本的 Router 与 Top-32 驱动使用相同的随机输入与分配顺序，新驱动额外测量分块路径。GPU 未锁频，跨轮的绝对数值会变动。
+
+| 单卡分片路径 | 形状 | 第一轮复测 | 第二轮 | 加速 |
+|---|---|---:|---:|---:|
+| TP2 Top-32 + LSE | T=6, V=124160 | 19.880 | 9.325 | 2.13× |
+| TP2 Top-32 + LSE | T=1, V=16384 | 9.650 | 6.975 | 1.38× |
+| Router + Top-8 + EP2 | T=512 | 31.570 | 25.500 | 1.24× |
+| Router + Top-8 + EP2 | T=6 | 6.625 | 6.630 | 1.00× |
+| Router + Top-8 + EP2 | T=1 | 6.180 | 6.180 | 1.00× |
+| INT8 mHC Down | M=6, N=256, K=8192 | 9.26 | 7.71 | 1.20× |
+| INT8 mHC Up | M=6, N=8192, K=256 | 8.30 | 7.81 | 1.06× |
+| GDN Decode | T=1 | 7.47 | 7.34 | 1.02× |
+| GDN Verify | T=6 | 8.46 | 8.24 | 1.03× |
+| GDN Verify | T=8 | 8.91 | 8.67 | 1.03× |
+| GDN Commit | T=4 | 4.34 | 4.34 | 1.00× |
+
+### Top-32 与 LSE
+
+每 4096 个 BF16 值分给一个 CTA。每线程取连续 8 项，用最大值和起始索引为向量排序。未入选的向量前面至少有 32 个不同元素，即使分数相同也能按本地索引确定先后。因此只需在胜出的 32 个向量内重新选出 32 项。块内用 BF16 的 16 位有序表示和 16 位局部索引组成键。跨块归并用块号与块内名次破平，最后查回完整索引，再执行词表映射。每块独立产生最大值及平移后的指数和，归并时按全局最大值重新缩放，保留全词表 LSE。
+
+调用方预分配设备数组 `LocalTopKWorkspace[max_tokens]`，在 `launch_tp2_local_topk` 的 stream 参数前传入。每 token 4352 B，T=6 合计 25.5 KiB，同一 stream 可复用。适用范围为 16384 ≤ V ≤ 131072，1 ≤ T ≤ 65535。旧接口、空工作区和超出范围的形状继续使用单 CTA 路径，输出包仍为 264 B。没有热路径分配或跨 CTA 自旋。
+
+T=6 时主阶段从 6 个 CTA 扩大到 186 个，ncu 的每 SM 波数从 0.09 升到 0.91，DRAM 吞吐从 10.08% 升到 26.62%。两阶段合计约 1.80 MB L2 流量。nsys 的分块和归并中位数分别为 6.82 和 2.88 µs。ncu 显示每条发射指令平均分别有 8.2 和 9.9 个周期等待 CTA 屏障。归并仍只有 6 个 CTA。1.96 µs 是 BF16 输入的单次冷读时间，无法覆盖块内排序、跨块归并、LSE 和两次启动。
+
+### Router 与 EP2
+
+预填充仍用 16 个 token 复用一份权重分块。按 CTA 编号异或 K 块号，两个输入使用相同的遍历次序，累加保持 FP32。短序列 Split-K 和预填充分开设置展开因子。EP2 对至多 4096 个候选保留首次直方图原子加返回的位置，扫描后直接按专家写入 32 KiB 共享内存，再合并写回全局内存。更大批次沿用两遍扫描。
+
+T=512 的 nsys 投影与 Top-8 从 28.51 降至 24.93 µs，EP2 从 6.94 降至 3.58 µs。ncu 的 EP2 L2 流量从 187.97 降至 126.85 KB。投影仍需约 36 MB L2 流量，每 SM 0.24 波，平均 15.3 个周期等待 L1TEX 数据。单次 ncu 冷缓存重放中投影耗时反而从 34.37 增至 38.05 µs，连续调用的收益以 Event 和 nsys 为准。全路径 25.50 µs 是矩阵乘法标称计算下界 9.0 µs 的 2.83 倍。
+
+T=6 时统一展开因子曾导致约 0.12 µs 回退，恢复 Split-K 路径的展开因子 8 后，投影 SASS 与基线一致，nsys 都为 3.296 µs。ncu 测得每 SM 仅 0.12 波。要继续缩短 6.63 µs 的全路径，需要同时考虑投影与单 CTA 的选择和排列阶段。
+
+### mHC 投影与 GDN
+
+- Down 每个输出行用 512 个线程，每线程读取 16 B 权重，先用 DP4A 和 warp REDUX 累加，再在 CTA 内归约 16 组 INT32 部分和。原来的 8 路 Split-K 需要 48 KiB 全局临时区和一次独立归约。nsys 中两段分别为 6.69 和 1.44 µs，新 kernel 为 6.72 µs。ncu 记录的新 kernel DRAM 吞吐为 44.21%，收益来自去掉第二次启动和中间结果。
+- Up 以 16 个输出通道和至多 8 个 token 为一个 warp 的计算块，对两个操作数执行相同的 K 维置换。行主序向量加载直接供给 INT8 MMA。ncu 的 warp 指令从 892928 降至 64512，DRAM 吞吐从 44.68% 升至 54.93%。两次投影各冷读 2 MiB 权重，合计理论下界 5.52 µs，实测 15.52 µs 是两个独立 Graph 计时的和。Up 和 Down 每条发射指令平均分别等待约 44 和 40 个周期的 L1TEX 数据，实际耗时还包含启动、激活读取和输出写回。
+- GDN 只对固定 T=6、8 的只读验证编译特化，动态步数仍支持设备端提交。门控量化对非负绝对值用无符号 REDUX，消除一次 CTA 同步。T=6 时 nsys 的递推从 5.54 降到 5.47 µs，门控归一化从 1.95 降到 1.82 µs。ncu 递推的 DRAM 吞吐为 23.83%，每 SM 仅 0.38 波，每步依赖前一步更新后的 FP32 状态。1.38 µs 仅覆盖每层状态冷读。尝试让每行 16 或 32 个线程直接读取 Q/K，未能在两个窗口上稳定提速。
+
+### 未采用的布局与验证范围
+
+用随机权重直接模拟预排后的访存，分别测试 INT8 的 16×64 和 BF16 的 16×32 分块。该实验只筛选读取性能，没有计入转换时间。INT8 GDN 投影的单 warp MMA 从约 33.6 降至 26.5 µs，继续在 CTA 内拆分 K 仍需约 25–26 µs，未超过行主序 DP4A 的 24.7 µs。Router 分块读在同场测试中从约 37 增至 42 µs。最终沿用原始行主序，没有预排耗时或额外权重副本。
+
+全套 6 项 CTest 和三组算子的 memcheck、racecheck、synccheck 均通过。Top-32 对照 CPU 部分排序得到的前 32 项和双精度 LSE，覆盖并列、负无穷整块、非对齐尾块、索引映射、超范围回退，以及 CUDA Graph 内复用工作区后接 MTP 采样。Router 逐专家验证两个 EP 分片和 512/513 边界。mHC 投影相对 FP32 参考最低余弦相似度 0.999906，相对量化 BF16 参考的最大绝对误差约 0.00003。未测双卡通信、完整模型吞吐或生成质量。
+
+原始报告位于本机 `build/sm86-profiles-round2/`。沿用前文 ncu 选项，分别对 `tp2_topk_tiles` 和 `tp2_topk_merge` 跳过 112 次匹配，`moe_router_mma_topk8`、`moe_ep2_filter_permute` 和 `moe_router_small_t_mma` 各跳过 2 次，`int8_gemv_longk` 和 `int8_gemv_mma_shortk` 各跳过 12 次，`gdn_recurrence_kernel` 和 `gdn_rmsnorm_gated_quant` 各跳过 1052 次。对照旧库时使用增加工作区重载前的 Router 基准程序。
+
+## 第三轮融合与 Tensor Core 递推改写
+
+在第二轮基础上进一步落地三项关键优化（全部通过 6 项 CTest 及 `memcheck / racecheck / synccheck` 零错误检验，`ncu` 实测全部新核 0 local spill / 0 SMEM bank conflict）：
+
+| 路径 | 形状 | 第二轮 µs | 第三轮 µs | 加速 | 关键改写与 `ncu` 指标 |
+|---|---|---:|---:|---:|---|
+| GDN Verify (RO) | 30L, T=6 | 8.24/L | **7.30/L** | 1.13× | `gdn_verify_kernel<6,32>` 单遍 BF16 `mma.m16n8k16` 投影 `[K,Q]@S^T` 与 `[K,Q]@K^T` + 寄存器无除递推（`5.15 us`, `32.1%` DRAM, 0 spill/conflict） |
+| GDN Verify (RO) | 30L, T=8 | 8.67/L | **7.50/L** | 1.16× | `gdn_verify_kernel<8,32>` 同上 |
+| mHC INT8 PreMix | M=1 / M=6 / M=8 | 22.20 / 22.47 / 23.17 (拆分) | **15.25 / 15.69 / 17.04** | **1.36–1.46×** | `launch_mhc_int8_pre_mix`：`mhc_norm_quant_inject` (`3.94 us`) + `int8_gemv_longk` + 融合 SMEM 量化/INT8 MMA Up/残差加/stream0 拷贝的 `int8_gemv_mma_shortk<true>` (`6.40 us`, `46.3%` DRAM) |
+| Router Fused Top-8 + EP2 | T ≤ 16 | 2 遍写/散射 | **单遍直接散射** | — | `moe_softmax_top8_ep2_permute_fused_kernel` 保留首遍直方图槽位，消除二次全局扫描 |

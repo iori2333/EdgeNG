@@ -23,7 +23,7 @@ C++ AsyncServingEngine Thread               Python AsyncIO Event Loop (FastAPI /
 
 ### 1.2 绑定对象（`packages/serve/csrc/nanobind_module.cpp`）
 `_edgeng_ext` 仅链接 `libedgeng_core.so`，不依赖具体模型或 CUDA 架构包：
-- **`ServingEngineConfig`**：`model_type`、`model_dir`、`device_ids`、`max_seq_len`（`0=auto`）、`max_batch_size`、`max_mtp_k`、`max_vram_bytes`、`max_vram_bytes_per_gpu`、`gpu_memory_utilization`、`host_kv_cache_bytes`（`-1=auto, 0=off, >0=explicit`）、`use_cuda_graph`、`enable_mtp`、`enable_vision`、`enable_prefix_cache`、`model_options`（字符串键值表）。
+- **`ServingEngineConfig`**：`model_type`、`model_dir`、`device_ids`、`max_seq_len`（`0=auto`）、`max_batch_size`、`max_mtp_k`、`max_vram_bytes`、`max_vram_bytes_per_gpu`、`gpu_memory_utilization`、`host_kv_cache_bytes`（`-1=auto, 0=off, >0=explicit`）、`use_cuda_graph`、`enable_mtp`、`enable_vision`、`enable_prefix_cache`、`enable_warmup`、`model_options`（字符串键值表）。
 - **`SamplingParams`**：`temperature`、`top_p`、`top_k`、`max_tokens`、`thinking_budget`、`mtp_k`、`seed`、`stop_token_ids`。
 - **`OwnedImageInput`**：`image_hash`（64-bit 哈希，用于 prefix cache 隔离）、`grid_thw`、`token_offset`、`num_tokens`，以及经 `nb::ndarray` 零拷贝传入的 BF16 `pixels_bf16`。
 - **`TokenEvent` & `ServingMetrics`**：携带 `token_ids`、`finish_reason`、`prompt_tokens`、`cached_tokens`、`completion_tokens`；监控指标含 `avg_decode_tps`、`mtp_accept_rate`、`prefix_cache_hits` 以及内存规划结果 `effective_max_seq_len`、`kv_pool_gpu_*`、`kv_pool_host_*`。
@@ -96,7 +96,7 @@ C++ AsyncServingEngine Thread               Python AsyncIO Event Loop (FastAPI /
 1. **`Model & Plugin`**：`--model-dir`、`--model-name`、`--model-type`、`--plugin-so`、可重复 `--model-opt KEY=VAL`。
 2. **`Server`**（仅 `serve`）：`--host`、`--port`。
 3. **`Device & Memory Budget`**：`--devices`、`--max-vram <SIZE[,SIZE...]>`（如 `18G`、`17.5GiB`、`18G,18G`）、`--gpu-memory-utilization`（默认 `0.90`）、`--host-kv-cache-size <SIZE|auto|0>`（默认 `auto`）、`--max-seq-len <TOKENS|auto>`（默认 `auto`，支持 `128k` 简写）。
-4. **`Runtime & Scheduling`**：`--max-batch-size`、`--mtp-k`、`--no-mtp`、`--no-vision`、`--no-prefix-cache`、`--no-cuda-graph`。
+4. **`Runtime & Scheduling`**：`--max-batch-size`、`--mtp-k`、`--no-mtp`、`--no-vision`、`--no-prefix-cache`、`--no-cuda-graph`、`--no-warmup`（仅 `serve`，默认开启启动预热）。
 5. **`Model Options (<model_type>)`**：检测到目标模型插件时动态附加；未指定模型时核心 CLI 不暴露任何模型专有选项。
 
 ```bash

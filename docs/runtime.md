@@ -9,8 +9,9 @@
 `packages/core/include/edgeng/spi/` 定义共享层与扩展层之间的接口：
 
 - **`IServingBackend` & `ServingBackendRegistry`**（`spi/serving_engine.h`）：
-  - 提供 `init(ServingEngineConfig)`、`acquire_slot` / `release_slot`、`prefill_slot`、可选分块 prefill 接口（`supports_chunked_prefill` / `begin_prefill_slot` / `step_prefill_slot`）、`step_batch`、`force_tokens_slot`，以及容量与水位查询接口（`effective_max_seq_len()`、`kv_pool_gpu_*()`、`kv_pool_host_*()`、`available_kv_pages()`）。
-  - `ServingEngineConfig` 仅包含通用字段（设备列表、显存与主机内存预算、最大批大小、MTP/Vision/PrefixCache/CUDA Graph 开关）；模型专有参数通过 `std::unordered_map<std::string, std::string> model_options` 传入，由具体后端解析与校验。
+  - 提供 `init(ServingEngineConfig)`、可选启动预热 `warmup()`、`acquire_slot` / `release_slot`、`prefill_slot`、可选分块 prefill 接口（`supports_chunked_prefill` / `begin_prefill_slot` / `step_prefill_slot`）、`step_batch`、`force_tokens_slot`，以及容量与水位查询接口（`effective_max_seq_len()`、`kv_pool_gpu_*()`、`kv_pool_host_*()`、`available_kv_pages()`）。
+  - `ServingEngineConfig` 仅包含通用字段（设备列表、显存与主机内存预算、最大批大小、MTP/Vision/PrefixCache/CUDA Graph/Warmup 开关）；模型专有参数通过 `std::unordered_map<std::string, std::string> model_options` 传入，由具体后端解析与校验。
+  - 当 `enable_warmup == true`（默认）时，`AsyncServingEngine::start()` 在 `init()` 成功后、暴露 `/health` 前调用 `backend_->warmup()`，且预热完成后须清空槽位与临时页、不向 prefix cache 或 `ServingMetrics` 写入记录。
   - 支持编译期注册和运行期 `dlopen("libedgeng_model_<type>.so")` 动态加载。
 - **`IModelRunner` & `ModelFactoryRegistry`**（`spi/model_runner.h`）：定义显存估算、权重绑定与单步前向接口。
 - **`ICommunicator` & `CommFactoryRegistry`**（`spi/comm.h`）：抽象多卡通信后端（如 `pcie_dual`），要求集合通信使用固定地址的设备端序列号以兼容 CUDA Graph replay。

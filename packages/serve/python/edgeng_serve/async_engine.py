@@ -122,15 +122,18 @@ class NativeAsyncEngine:
         model_type: str,
         model_dir: str,
         device_ids: list[int] | None = None,
-        max_seq_len: int = 65536,
+        max_seq_len: int = 0,
         max_batch_size: int = 4,
         max_mtp_k: int = 3,
+        max_vram_bytes: int = 0,
+        max_vram_bytes_per_gpu: list[int] | None = None,
+        gpu_memory_utilization: float = 0.90,
+        host_kv_cache_bytes: int = -1,
         use_cuda_graph: bool = True,
         enable_mtp: bool = True,
         enable_vision: bool = True,
         enable_prefix_cache: bool = True,
-        prefault_host_tables: bool = True,
-        force_fp32_gdn_verify: bool = False,
+        model_options: dict[str, str] | None = None,
         plugin_so_path: str = "",
     ) -> None:
         self._ext = _import_ext()
@@ -139,15 +142,22 @@ class NativeAsyncEngine:
         self._cfg.model_type = model_type
         self._cfg.model_dir = model_dir
         self._cfg.device_ids = list(device_ids) if device_ids is not None else [0, 1]
-        self._cfg.max_seq_len = max_seq_len
-        self._cfg.max_batch_size = max_batch_size
-        self._cfg.max_mtp_k = max_mtp_k
-        self._cfg.use_cuda_graph = use_cuda_graph
-        self._cfg.enable_mtp = enable_mtp
-        self._cfg.enable_vision = enable_vision
-        self._cfg.enable_prefix_cache = enable_prefix_cache
-        self._cfg.prefault_host_tables = prefault_host_tables
-        self._cfg.force_fp32_gdn_verify = force_fp32_gdn_verify
+        self._cfg.max_seq_len = int(max_seq_len)
+        self._cfg.max_batch_size = int(max_batch_size)
+        self._cfg.max_mtp_k = int(max_mtp_k)
+        self._cfg.max_vram_bytes = int(max_vram_bytes)
+        self._cfg.max_vram_bytes_per_gpu = (
+            [int(x) for x in max_vram_bytes_per_gpu] if max_vram_bytes_per_gpu else []
+        )
+        self._cfg.gpu_memory_utilization = float(gpu_memory_utilization)
+        self._cfg.host_kv_cache_bytes = int(host_kv_cache_bytes)
+        self._cfg.use_cuda_graph = bool(use_cuda_graph)
+        self._cfg.enable_mtp = bool(enable_mtp)
+        self._cfg.enable_vision = bool(enable_vision)
+        self._cfg.enable_prefix_cache = bool(enable_prefix_cache)
+        self._cfg.model_options = {
+            str(k): str(v) for k, v in (model_options or {}).items()
+        }
         self._plugin_so_path = plugin_so_path or find_model_plugin_so(model_type)
 
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -275,6 +285,14 @@ class NativeAsyncEngine:
             "avg_decode_tps": round(float(m.avg_decode_tps), 2),
             "weight_bytes_gpu0": int(m.weight_bytes_gpu0),
             "weight_bytes_gpu1": int(m.weight_bytes_gpu1),
+            "effective_max_seq_len": int(m.effective_max_seq_len),
+            "max_batch_size": int(m.max_batch_size),
+            "kv_pool_gpu_bytes": int(m.kv_pool_gpu_bytes),
+            "kv_pool_gpu_pages": int(m.kv_pool_gpu_pages),
+            "kv_pool_gpu_tokens": int(m.kv_pool_gpu_tokens),
+            "kv_pool_host_bytes": int(m.kv_pool_host_bytes),
+            "kv_pool_host_entries": int(m.kv_pool_host_entries),
+            "kv_pool_host_pages": int(m.kv_pool_host_pages),
             "mtp_enabled": bool(m.mtp_enabled),
             "vision_enabled": bool(m.vision_enabled),
             "prefix_cache_enabled": bool(m.prefix_cache_enabled),

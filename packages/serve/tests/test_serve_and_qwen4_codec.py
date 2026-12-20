@@ -463,3 +463,126 @@ def test_claude_code_wire_effort_and_null_fields(qwen4_codec):
     )
     assert r_off.enable_thinking is False and r_off.reasoning_effort == "off"
     assert qwen4_codec._encoder.build_segments(r_off)[1] == "off"
+
+
+def test_cli_size_parsers_and_plugin_options():
+    from edgeng_serve.cli import (
+        build_serve_parser,
+        parse_byte_size,
+        parse_max_seq_len,
+        parse_max_vram,
+        parse_serve_args,
+    )
+
+    assert parse_byte_size("18G") == 18 * (1024**3)
+    assert parse_byte_size("17.5GiB") == int(17.5 * (1024**3))
+    assert parse_byte_size("4096M") == 4096 * (1024**2)
+    assert parse_byte_size("8GB") == 8 * (1000**3)
+    assert parse_byte_size("0") == 0
+    assert parse_byte_size("off") == 0
+    assert parse_byte_size("auto", allow_auto=True) == -1
+    with pytest.raises(ValueError):
+        parse_byte_size("auto", allow_auto=False)
+    with pytest.raises(ValueError):
+        parse_byte_size("18XB")
+
+    assert parse_max_vram("") == (0, [])
+    assert parse_max_vram("auto") == (0, [])
+    assert parse_max_vram("18G") == (18 * (1024**3), [])
+    assert parse_max_vram("18G,17.5G") == (
+        0,
+        [18 * (1024**3), int(17.5 * (1024**3))],
+    )
+
+    assert parse_max_seq_len("auto") == 0
+    assert parse_max_seq_len("0") == 0
+    assert parse_max_seq_len("65536") == 65536
+    assert parse_max_seq_len("128k") == 131072
+    with pytest.raises(ValueError):
+        parse_max_seq_len("128")
+
+    # Core `edgeng serve` parser without a model plugin exposes zero qwen4 flags.
+    core_help = build_serve_parser().format_help()
+    assert "Device & Memory Budget:" in core_help
+    assert "Runtime & Scheduling:" in core_help
+    assert "--max-vram" in core_help
+    assert "--host-kv-cache-size" in core_help
+    assert "qwen4" not in core_help.lower()
+
+    # Passing --model-dir dynamically loads Qwen4ModelCodec plugin flags!
+    args, mt, codec_cls, opts = parse_serve_args(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--max-vram",
+            "18G,18G",
+            "--host-kv-cache-size",
+            "8G",
+            "--max-seq-len",
+            "auto",
+            "--qwen4-no-prefault",
+            "--qwen4-fp32-gdn-verify",
+            "--qwen4-gpu-snapshots",
+            "12",
+            "--qwen4-prefix-kv-ratio",
+            "0.25",
+            "--model-opt",
+            "mtp_pos_offset=2",
+        ]
+    )
+    assert mt == "qwen4_moe"
+    assert codec_cls is not None
+    assert args.max_vram == "18G,18G"
+    assert opts == {
+        "prefault_host_tables": "false",
+        "force_fp32_gdn_verify": "true",
+        "gpu_snapshots": "12",
+        "prefix_kv_ratio": "0.2500",
+        "mtp_pos_offset": "2",
+    }
+
+
+def test_cli_inspect_memory_plan_and_fail_fast(capsys):
+    from edgeng_serve.cli import _run_inspect
+
+    rc_ok = _run_inspect(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--max-vram",
+            "18G",
+            "--host-kv-cache-size",
+            "8G",
+            "--max-batch-size",
+            "4",
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["model_type"] == "qwen4_moe"
+    plan = rep["plan"]
+    assert plan is not None and plan["ok"] is True
+    assert plan["max_seq_len_auto"] is True
+    assert plan["effective_max_seq_len"] >= 65536
+    assert plan["gpu_prefix_kv_pages"] > 0
+    assert plan["host_prefix_kv_pages"] > 0
+    assert abs(plan["host_kv_pool_bytes_total"] / (1024**3) - 8.0) < 0.2
+
+    rc_fail = _run_inspect(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--max-vram",
+            "14G",
+            "--max-seq-len",
+            "262144",
+            "--max-batch-size",
+            "4",
+            "--json",
+        ]
+    )
+    assert rc_fail == 2
+    rep_fail = json.loads(capsys.readouterr().out)
+    assert rep_fail["plan"]["ok"] is False
+    assert "Max supported:" in rep_fail["plan"]["error"]

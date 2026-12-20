@@ -7,12 +7,13 @@ themselves via `register_codec`.
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import json
 import sys
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from edgeng_serve.ir import (
     CanonicalDelta,
@@ -64,6 +65,37 @@ class BaseModelCodec(ABC):
         """Compute exact input token count including vision placeholder tokens."""
         return self.encode_request(req).prompt_tokens
 
+    @classmethod
+    def register_cli_args(cls, group: argparse._ArgumentGroup) -> None:
+        """Register model-specific CLI options into a dynamic argument group."""
+
+    @classmethod
+    def extract_model_options(cls, args: argparse.Namespace) -> dict[str, str]:
+        """Extract C++ `ServingEngineConfig.model_options` from parsed CLI args."""
+        return {}
+
+    @classmethod
+    def estimate_memory_plan(
+        cls,
+        model_dir: str,
+        *,
+        gpu_total_bytes: list[int],
+        max_vram_bytes: int,
+        max_vram_bytes_per_gpu: list[int],
+        gpu_memory_utilization: float,
+        host_avail_bytes: int,
+        host_kv_cache_bytes: int,
+        max_seq_len: int,
+        max_batch_size: int,
+        enable_mtp: bool,
+        enable_vision: bool,
+        enable_prefix_cache: bool,
+        use_cuda_graph: bool,
+        model_options: dict[str, str],
+    ) -> dict[str, Any] | None:
+        """Return an analytical GPU/Host KV Pool plan for `edgeng inspect`."""
+        return None
+
 
 CodecFactory = Callable[[str], BaseModelCodec]
 _CODEC_REGISTRY: dict[str, CodecFactory] = {}
@@ -103,23 +135,37 @@ def _add_repo_model_python_paths() -> None:
                     sys.path.insert(0, p_str)
 
 
+def ensure_codec_registered(model_type: str) -> None:
+    """Discover and import the model codec plugin for `model_type` if needed."""
+    if model_type in _CODEC_REGISTRY:
+        return
+    _add_repo_model_python_paths()
+    # Try conventional plugin module names: edgeng_model_<model_type> and
+    # shortened prefix (e.g. family_variant -> edgeng_model_family).
+    candidates = [f"edgeng_model_{model_type}"]
+    if "_" in model_type:
+        candidates.append(f"edgeng_model_{model_type.split('_', 1)[0]}")
+    for mod_name in candidates:
+        try:
+            importlib.import_module(mod_name)
+            if model_type in _CODEC_REGISTRY:
+                break
+        except ImportError:
+            continue
+
+
+def get_codec_class(model_type: str) -> type[BaseModelCodec] | None:
+    """Return the registered codec class without instantiating tokenizer/weights."""
+    ensure_codec_registered(model_type)
+    factory = _CODEC_REGISTRY.get(model_type)
+    if isinstance(factory, type) and issubclass(factory, BaseModelCodec):
+        return factory
+    return None
+
+
 def load_codec(model_type: str, model_dir: str) -> BaseModelCodec:
     """Load and initialize the codec plugin registered for `model_type`."""
-    if model_type not in _CODEC_REGISTRY:
-        _add_repo_model_python_paths()
-        # Try conventional plugin module names: edgeng_model_<model_type> and
-        # shortened prefix (e.g. family_variant -> edgeng_model_family).
-        candidates = [f"edgeng_model_{model_type}"]
-        if "_" in model_type:
-            candidates.append(f"edgeng_model_{model_type.split('_', 1)[0]}")
-        for mod_name in candidates:
-            try:
-                importlib.import_module(mod_name)
-                if model_type in _CODEC_REGISTRY:
-                    break
-            except ImportError:
-                continue
-
+    ensure_codec_registered(model_type)
     if model_type not in _CODEC_REGISTRY:
         raise ValueError(
             f"No EdgeNG model codec registered for model_type={model_type!r}. "

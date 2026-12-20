@@ -2,6 +2,7 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/vector.h>
 
 #include <cstring>
@@ -83,15 +84,19 @@ NB_MODULE(_edgeng_ext, m) {
       .def_rw("max_seq_len", &edgeng::ServingEngineConfig::max_seq_len)
       .def_rw("max_batch_size", &edgeng::ServingEngineConfig::max_batch_size)
       .def_rw("max_mtp_k", &edgeng::ServingEngineConfig::max_mtp_k)
+      .def_rw("max_vram_bytes", &edgeng::ServingEngineConfig::max_vram_bytes)
+      .def_rw("max_vram_bytes_per_gpu",
+              &edgeng::ServingEngineConfig::max_vram_bytes_per_gpu)
+      .def_rw("gpu_memory_utilization",
+              &edgeng::ServingEngineConfig::gpu_memory_utilization)
+      .def_rw("host_kv_cache_bytes",
+              &edgeng::ServingEngineConfig::host_kv_cache_bytes)
       .def_rw("use_cuda_graph", &edgeng::ServingEngineConfig::use_cuda_graph)
       .def_rw("enable_mtp", &edgeng::ServingEngineConfig::enable_mtp)
       .def_rw("enable_vision", &edgeng::ServingEngineConfig::enable_vision)
       .def_rw("enable_prefix_cache",
               &edgeng::ServingEngineConfig::enable_prefix_cache)
-      .def_rw("prefault_host_tables",
-              &edgeng::ServingEngineConfig::prefault_host_tables)
-      .def_rw("force_fp32_gdn_verify",
-              &edgeng::ServingEngineConfig::force_fp32_gdn_verify);
+      .def_rw("model_options", &edgeng::ServingEngineConfig::model_options);
 
   nb::class_<edgeng::ServingMetrics>(m, "ServingMetrics")
       .def(nb::init<>())
@@ -111,6 +116,16 @@ NB_MODULE(_edgeng_ext, m) {
       .def_ro("avg_decode_tps", &edgeng::ServingMetrics::avg_decode_tps)
       .def_ro("weight_bytes_gpu0", &edgeng::ServingMetrics::weight_bytes_gpu0)
       .def_ro("weight_bytes_gpu1", &edgeng::ServingMetrics::weight_bytes_gpu1)
+      .def_ro("effective_max_seq_len",
+              &edgeng::ServingMetrics::effective_max_seq_len)
+      .def_ro("max_batch_size", &edgeng::ServingMetrics::max_batch_size)
+      .def_ro("kv_pool_gpu_bytes", &edgeng::ServingMetrics::kv_pool_gpu_bytes)
+      .def_ro("kv_pool_gpu_pages", &edgeng::ServingMetrics::kv_pool_gpu_pages)
+      .def_ro("kv_pool_gpu_tokens", &edgeng::ServingMetrics::kv_pool_gpu_tokens)
+      .def_ro("kv_pool_host_bytes", &edgeng::ServingMetrics::kv_pool_host_bytes)
+      .def_ro("kv_pool_host_entries",
+              &edgeng::ServingMetrics::kv_pool_host_entries)
+      .def_ro("kv_pool_host_pages", &edgeng::ServingMetrics::kv_pool_host_pages)
       .def_ro("mtp_enabled", &edgeng::ServingMetrics::mtp_enabled)
       .def_ro("vision_enabled", &edgeng::ServingMetrics::vision_enabled)
       .def_ro("prefix_cache_enabled",

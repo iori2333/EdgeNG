@@ -274,6 +274,22 @@ T=6 时统一展开因子曾导致约 0.12 µs 回退，恢复 Split-K 路径的
   - 完整非 `--bare` 模式（`~12.5K` 系统提示 + `Read/Glob/Grep/Bash`）：Session 1 冷启动调用 `Grep` 精准定位 `kMaxBatchSlots = 4`（`runner.cu:28`），Turn 2 前缀缓存命中 **`12,547 / 13,584 (92.4%)`**，TTFT 从 **`2,172.7 ms` 降至 `223.0 ms`（`9.7×`）**；
   - 跨会话 Prefix Cache 复用：新开 Session 2 首轮直接命中 **`10,990 / 12,486 (88.0%)`**（TTFT `283.2 ms`），调用带整型参数 `limit: 20` 的 `Read(CMakeLists.txt)`，Turn 2 命中 **`12,537 / 12,865 (97.5%)`**（TTFT **`90.3 ms`，较冷启动 `24.1×`**），整次 2 轮完整工具闭环仅耗时 **`0.75 s`**。
 
+### 9.6 插件化分组 CLI 与双阶段显存/主机 KV Pool 预分配（实机验证）
+
+完成 CLI 与内存管理体系解耦升级，并在双卡 RTX 3080 20GB（62.3 GiB 主机内存）上实机验证：
+
+1. **CLI 子命令分组与模型选项插件化隔离**：
+   - 新增统一入口 `edgeng serve | inspect | bench`（兼容 `python -m edgeng_serve.cli --model-dir ...`）；`edgeng serve` 按 `Model & Plugin`、`Server`、`Device & Memory Budget`、`Runtime & Scheduling` 分组，核心层彻底移除模型专用参数。
+   - 通过 `BaseModelCodec.register_cli_args()` / `extract_model_options()` 与 C++ `ServingEngineConfig::model_options` 动态注册模型插件参数（`edgeng serve --model-dir <MODEL> --help` 动态展示 `Model Options (qwen4_moe)`），并在后端严格校验未知参数即时报错。
+2. **双阶段显存/主机 KV Pool 预分配 + `max_seq_len` 自动推算**：
+   - Phase 1 先加载权重（TP2 权重区收敛至 `10.75 GiB/GPU`，回收 `1.25 GiB/GPU` 给 KV Pool）、ViT 与 `384 MiB` 固定计算区，再通过 `cudaMemGetInfo` 实测每卡占用并按 `--max-vram`（单值或逐卡 CSV）或 `--gpu-memory-utilization` 预留图捕获/驱动余量（`512 MiB`）。
+   - Phase 2 预分配全部活跃 KV Pool + GPU Prefix Cache + **Tier-2 锁页主机内存 KV Page Pool**（`--host-kv-cache-size auto|0|<SIZE>`，支持 GPU KV Page 自动 D2H 溢出至主机内存并在命中时 H2D 回迁，`test_qwen4_ops` + `compute-sanitizer --tool memcheck` 验证 0 错误、比特级一致）。
+   - **实机验证（`edgeng serve --max-vram 18G --host-kv-cache-size 8G --max-batch-size 4 --max-seq-len auto`）**：
+     - 自动推算 **`effective_max_seq_len = 135,424` tokens × 4 批处理槽**（对比 `edgeng inspect` 零权重加载静态预估 `142,080` 偏差 `<5%`）；
+     - GPU KV Pool **`4.88 GiB/GPU`**（`47,698` 页 = `763,168` KV tokens，含 `13` GPU 快照 + `13,842` 去重前缀页），Tier-2 锁页 Host KV Pool **`7.97 GiB`**（`33` 主机快照 + `32,945` 主机前缀页 = `527K` KV tokens）；
+     - 实测完整 Claude Code 2.1.352 工具闭环 + CUDA Graph 捕获后 `nvidia-smi` 显存占用为 **GPU 0 `17,951 MiB` (`17.53 GiB`) / GPU 1 `16,667 MiB` (`16.28 GiB`)**，严格受控在 `--max-vram 18G` (`18,432 MiB`) 预算内，Turn 1 工具回环缓存命中 **`13,484 / 13,488 (99.97%)`**，均速 `289.5 tok/s`。
+
+
 
 
 

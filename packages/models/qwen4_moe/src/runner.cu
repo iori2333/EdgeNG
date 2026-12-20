@@ -1557,9 +1557,9 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     has_vision_ = impl_->vision_encoder.is_initialized();
   }
   if (eng_cfg_.prefault_host_tables) {
-    // Release GPU-resident weight shards from OS page cache so the 21.5 GiB
-    // Host PLE + embed_tokens tables stay permanently hot in 62 GiB Host RAM.
-    impl_->archive.advise_dontneed_all();
+    // Release GPU-resident weight shards from OS page cache while preserving
+    // the Host PLE + embed_tokens shard so it stays permanently hot in RAM.
+    impl_->archive.advise_dontneed_except({"ple_embedding", "embed_tokens"});
     impl_->host_tables.prefault_tables(8);
   }
   return reset_sequence();

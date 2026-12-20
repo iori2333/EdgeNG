@@ -304,18 +304,26 @@ struct DualRankPacketExchange {
     return Status::ok();
   }
 
+  Status exchange_local_only(const LocalTopKPacket *local_pkts,
+                             LocalTopKPacket *out_pkt0,
+                             LocalTopKPacket *out_pkt1, int32_t num_tokens,
+                             cudaStream_t stream) const {
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(out_pkt0, local_pkts,
+                                      static_cast<size_t>(num_tokens) *
+                                          sizeof(LocalTopKPacket),
+                                      cudaMemcpyDeviceToDevice, stream));
+    fill_empty_packet_kernel<<<num_tokens, 32, 0, stream>>>(out_pkt1,
+                                                            num_tokens);
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+    return Status::ok();
+  }
+
   Status exchange(const LocalTopKPacket *local_pkts, LocalTopKPacket *out_pkt0,
                   LocalTopKPacket *out_pkt1, int32_t num_tokens, int rank,
                   cudaStream_t stream) const {
     if (world_size == 1) {
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(out_pkt0, local_pkts,
-                                        static_cast<size_t>(num_tokens) *
-                                            sizeof(LocalTopKPacket),
-                                        cudaMemcpyDeviceToDevice, stream));
-      fill_empty_packet_kernel<<<num_tokens, 32, 0, stream>>>(out_pkt1,
-                                                              num_tokens);
-      EDGENG_CUDA_CHECK(cudaGetLastError());
-      return Status::ok();
+      return exchange_local_only(local_pkts, out_pkt0, out_pkt1, num_tokens,
+                                 stream);
     }
     exchange_topk_packets_kernel<<<1, 256, 0, stream>>>(
         local_pkts, out_pkt0, out_pkt1, &dev_slots[rank][0],
@@ -376,6 +384,15 @@ struct RankRuntime {
   int device_id = 0;
   int32_t active_slot_id = 0;
   cudaStream_t stream = nullptr;
+
+  // Read-only per-rank sharding descriptor & component comm subgroups
+  // compiled once during init() for zero hot-path overhead.
+  Qwen4RankShardDesc shard;
+  const CommGroup *gdn_comm = nullptr;
+  const CommGroup *attn_comm = nullptr;
+  const CommGroup *moe_comm = nullptr;
+  const CommGroup *lm_comm = nullptr;
+  const CommGroup *dflash_comm = nullptr;
 
   StaticArena weight_arena;
   StaticArena scratch_arena;
@@ -657,10 +674,13 @@ struct Qwen4DualGpuEngine::Impl {
                         stream);
   }
 
-  DFlash2PacketExchanger make_dflash2_exchanger() {
+  DFlash2PacketExchanger make_dflash2_exchanger(const RankRuntime &rt) {
     DFlash2PacketExchanger ex;
-    ex.ctx = &pkt_exchange;
-    ex.exchange_fn = &Impl::dflash2_exchange_trampoline;
+    if (rt.shard.lm_out_op == TransitionOp::TpTopKPacket) {
+      ex.ctx = &pkt_exchange;
+      ex.lm_rank = rt.shard.lm_tp_rank;
+      ex.exchange_fn = &Impl::dflash2_exchange_trampoline;
+    }
     return ex;
   }
 
@@ -686,30 +706,34 @@ struct Qwen4DualGpuEngine::Impl {
   Status init_rank_fixed_scratch(RankRuntime &rt, const Qwen4Config &cfg,
                                  const Qwen4EngineConfig &ecfg) {
     CudaDeviceGuard guard(rt.device_id);
-    const int32_t world = static_cast<int32_t>(ecfg.device_ids.size());
     const int32_t H = cfg.hidden_size;
     const int32_t hc_dim = cfg.hc_hidden_size();
     const int32_t max_T = ecfg.max_chunk_tokens;
     const int32_t max_W = kMaxExchangeTokens;
     const int32_t max_assign = max_T * cfg.num_experts_per_tok;
 
-    const int32_t hk_l = cfg.linear_num_key_heads / world;
-    const int32_t hv_l = cfg.linear_num_value_heads / world;
+    const int32_t hk_l = rt.shard.gdn_k_head_count;
+    const int32_t hv_l = rt.shard.gdn_v_head_count;
     const int32_t dk_l = hk_l * cfg.linear_key_head_dim;
     const int32_t dv_l = hv_l * cfg.linear_value_head_dim;
     const int32_t dqkv_l = 2 * dk_l + dv_l;
     const int32_t qkvzab_dim = dqkv_l + dv_l + 2 * hv_l;
 
-    const int32_t hq_l = cfg.num_attention_heads / world;
-    const int32_t hkv_l = cfg.num_key_value_heads / world;
+    const int32_t hq_l = rt.shard.attn_q_head_count;
+    const int32_t hkv_l = rt.shard.attn_kv_head_count;
     const int32_t qgkv_dim = (2 * hq_l + 2 * hkv_l) * cfg.head_dim;
     const int32_t proj_dim = std::max(qkvzab_dim, qgkv_dim);
 
     // Fixed compute scratch (~205 MiB base + optional ~40 MiB DFlash2) with
-    // generous alignment headroom.
-    const size_t kFixedScratchBytes = ecfg.draft_model_dir.empty()
-                                          ? (384ULL * 1024 * 1024)
-                                          : (432ULL * 1024 * 1024);
+    // headroom for replicated LMHead/Attn workspaces when configured.
+    const size_t lm_extra =
+        (rt.shard.lm_tp_size == 1 && rt.shard.world_size > 1)
+            ? (64ULL * 1024 * 1024)
+            : 0ULL;
+    const size_t kFixedScratchBytes =
+        (ecfg.draft_model_dir.empty() ? (384ULL * 1024 * 1024)
+                                      : (432ULL * 1024 * 1024)) +
+        lm_extra;
     auto &a = rt.scratch_arena;
     auto st = a.init(rt.device_id, kFixedScratchBytes);
     if (!st.is_ok())
@@ -885,8 +909,8 @@ struct Qwen4DualGpuEngine::Impl {
         rt.attn_ws.idx_scratch, 0,
         static_cast<size_t>(max_W) * 272 * sizeof(uint32_t), rt.stream));
 
-    // Router + NVFP4 MoE workspace.
-    const int32_t e_local = cfg.num_experts / world;
+    // Router + NVFP4 MoE workspace (sized from RankShardDesc.expert_count).
+    const int32_t e_local = rt.shard.expert_count;
     rt.router_ws.router_logits = arena_alloc<float>(a, 16ULL * cfg.num_experts);
     rt.router_ws.top8_ids =
         arena_alloc<int32_t>(a, static_cast<size_t>(max_T) * 8);
@@ -1017,16 +1041,15 @@ struct Qwen4DualGpuEngine::Impl {
                            int32_t total_phys_pages, int32_t max_logical_pages,
                            bool has_mtp) {
     CudaDeviceGuard guard(rt.device_id);
-    const int32_t world = static_cast<int32_t>(ecfg.device_ids.size());
     const int32_t hc_dim = cfg.hc_hidden_size();
     const int32_t max_W = kMaxExchangeTokens;
     const int32_t num_slots =
         std::clamp(ecfg.max_batch_slots, 1, kMaxBatchSlots);
 
-    const int32_t hk_l = cfg.linear_num_key_heads / world;
-    const int32_t hv_l = cfg.linear_num_value_heads / world;
+    const int32_t hk_l = rt.shard.gdn_k_head_count;
+    const int32_t hv_l = rt.shard.gdn_v_head_count;
     const int32_t dqkv_l = (2 * hk_l + hv_l) * cfg.linear_key_head_dim;
-    const int32_t hkv_l = cfg.num_key_value_heads / world;
+    const int32_t hkv_l = rt.shard.attn_kv_head_count;
     const int32_t max_comp_blocks = max_logical_pages * 4;
 
     int32_t num_gdn = 0, num_attn = 0;
@@ -1304,17 +1327,20 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
 
-    // 5. Column-parallel TP2 o_proj + AllReduce.
-    const bool multi_gpu = (comm != nullptr && comm->world_size() > 1);
-    __nv_bfloat16 *o_dst = multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+    // 5. Column-parallel o_proj + component-scoped boundary transition.
+    const bool do_ar =
+        (rt.shard.attn_out_op == TransitionOp::AllReduce &&
+         rt.attn_comm != nullptr && rt.attn_comm->comm != nullptr);
+    __nv_bfloat16 *o_dst = do_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_int8_linear(rt.attn_out_i8, rt.attn_out_sc, o_dst, nullptr, T,
                             aw.o_proj, &rt.lin_ws, stream);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_sum(rt.sub_out_local, rt.sub_out_reduced,
-                                static_cast<size_t>(T) * cfg.hidden_size,
-                                DType::BF16, rt.rank, stream);
+    if (do_ar) {
+      st = rt.attn_comm->comm->all_reduce_sum(
+          rt.sub_out_local, rt.sub_out_reduced,
+          static_cast<size_t>(T) * cfg.hidden_size, DType::BF16,
+          rt.shard.attn_tp_rank, stream);
     }
     return st;
   }
@@ -1379,42 +1405,49 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
 
-    // 5. Column-parallel TP2 out_proj + AllReduce.
-    const bool multi_gpu = (comm != nullptr && comm->world_size() > 1);
-    __nv_bfloat16 *o_dst = multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+    // 5. Column-parallel out_proj + component-scoped boundary transition.
+    const bool do_ar = (rt.shard.gdn_out_op == TransitionOp::AllReduce &&
+                        rt.gdn_comm != nullptr && rt.gdn_comm->comm != nullptr);
+    __nv_bfloat16 *o_dst = do_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_int8_linear(rt.attn_out_i8, rt.attn_out_sc, o_dst, nullptr, T,
                             gw.out_proj, &rt.lin_ws, stream);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_sum(rt.sub_out_local, rt.sub_out_reduced,
-                                static_cast<size_t>(T) * cfg.hidden_size,
-                                DType::BF16, rt.rank, stream);
+    if (do_ar) {
+      st = rt.gdn_comm->comm->all_reduce_sum(
+          rt.sub_out_local, rt.sub_out_reduced,
+          static_cast<size_t>(T) * cfg.hidden_size, DType::BF16,
+          rt.shard.gdn_tp_rank, stream);
     }
     return st;
   }
 
-  // Runs MoE Router + EP2 NVFP4 Experts + Split-Phase PCIe AllReduce OVERLAPPED
-  // with Shared Expert MLP!
+  // Runs MoE Router + slice-filtered NVFP4 Experts + boundary transition
+  // (Split-Phase AllReduce overlapped with Shared Expert MLP when EP > 1).
   Status run_nvfp4_moe_and_shared(RankRuntime &rt,
                                   const Qwen4DecoderLayerWeights &lw, int32_t T,
-                                  ICommunicator *comm, const Qwen4Config &cfg,
-                                  cudaStream_t stream) {
-    const int32_t world = comm ? comm->world_size() : 1;
-    const bool multi_gpu = (world > 1);
+                                  ICommunicator * /*comm*/,
+                                  const Qwen4Config &cfg, cudaStream_t stream) {
+    const bool do_split_ar =
+        (rt.shard.moe_out_op == TransitionOp::SplitPushOverlapWait &&
+         rt.moe_comm != nullptr && rt.moe_comm->comm != nullptr);
+    const bool do_sync_ar =
+        (rt.shard.moe_out_op == TransitionOp::AllReduce &&
+         rt.moe_comm != nullptr && rt.moe_comm->comm != nullptr);
+    const bool needs_ar = do_split_ar || do_sync_ar;
 
-    // 1. FP32 Router + Top-8 + EP2 local filter & permute.
-    auto st = launch_moe_router_ep2_permute(
+    // 1. FP32 Router + Top-8 + slice [expert_begin, +expert_count) permute.
+    auto st = launch_moe_router_slice_permute(
         rt.sub_in_bf16, lw.moe_common.router_w, T, cfg.hidden_size,
-        cfg.num_experts, rt.rank, world, cfg.norm_topk_prob,
-        rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
-        rt.moe_ws.permuted_weights, rt.d_total_local_assign, rt.router_ws,
-        stream);
+        cfg.num_experts, rt.shard.expert_begin, rt.shard.expert_count,
+        cfg.norm_topk_prob, rt.moe_ws.expert_offsets,
+        rt.moe_ws.permuted_tok_ids, rt.moe_ws.permuted_weights,
+        rt.d_total_local_assign, rt.router_ws, stream);
     if (!st.is_ok())
       return st;
 
     // 2. Persistent NVFP4 -> INT8 TC Routed Experts (upper bound T*8, 0 sync!).
-    __nv_bfloat16 *moe_dst = multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+    __nv_bfloat16 *moe_dst = needs_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_nvfp4_moe_ffn(rt.sub_in_bf16, moe_dst, T, T * 8,
                               lw.nvfp4_experts, rt.moe_ws,
                               Nvfp4ComputeMode::Int8TensorCore, stream);
@@ -1422,10 +1455,10 @@ struct Qwen4DualGpuEngine::Impl {
       return st;
 
     // 3. Split-Phase AllReduce Push -> hides PCIe transfer behind Shared MLP!
-    if (multi_gpu) {
-      st = comm->all_reduce_push(rt.sub_out_local,
-                                 static_cast<size_t>(T) * cfg.hidden_size,
-                                 DType::BF16, rt.rank, stream);
+    if (do_split_ar) {
+      st = rt.moe_comm->comm->all_reduce_push(
+          rt.sub_out_local, static_cast<size_t>(T) * cfg.hidden_size,
+          DType::BF16, rt.shard.moe_ep_rank, stream);
       if (!st.is_ok())
         return st;
     }
@@ -1439,12 +1472,17 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
 
-    // 5. Split-Phase AllReduce Wait + Reduce.
-    if (multi_gpu) {
-      st = comm->all_reduce_wait_reduce(
+    // 5. Split-Phase AllReduce Wait + Reduce (or synchronous AllReduce).
+    if (do_split_ar) {
+      st = rt.moe_comm->comm->all_reduce_wait_reduce(
           rt.sub_out_local, nullptr, rt.sub_out_reduced,
-          static_cast<size_t>(T) * cfg.hidden_size, DType::BF16, rt.rank,
-          stream);
+          static_cast<size_t>(T) * cfg.hidden_size, DType::BF16,
+          rt.shard.moe_ep_rank, stream);
+    } else if (do_sync_ar) {
+      st = rt.moe_comm->comm->all_reduce_sum(
+          rt.sub_out_local, rt.sub_out_reduced,
+          static_cast<size_t>(T) * cfg.hidden_size, DType::BF16,
+          rt.shard.moe_ep_rank, stream);
     }
     return st;
   }
@@ -1743,8 +1781,13 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
 
-    st = pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0, rt.pkt_rank1,
-                               M_logits, rt.rank, stream);
+    if (rt.shard.lm_out_op == TransitionOp::TpTopKPacket) {
+      st = pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0, rt.pkt_rank1,
+                                 M_logits, rt.shard.lm_tp_rank, stream);
+    } else {
+      st = pkt_exchange.exchange_local_only(rt.local_pkts, rt.pkt_rank0,
+                                            rt.pkt_rank1, M_logits, stream);
+    }
     if (!st.is_ok())
       return st;
 
@@ -1825,9 +1868,10 @@ struct Qwen4DualGpuEngine::Impl {
       int32_t draft_prob_slot, ICommunicator *comm, const Qwen4Config &cfg,
       cudaStream_t s, const DevKvBucket *dev_bkt) {
     const auto &mw = rt.weights.mtp;
-    const int32_t world = comm ? comm->world_size() : 1;
-    const bool multi_gpu = (world > 1);
-    const int32_t e_local = cfg.num_experts / world;
+    const bool do_split_ar =
+        (rt.shard.moe_out_op == TransitionOp::SplitPushOverlapWait &&
+         rt.moe_comm != nullptr && rt.moe_comm->comm != nullptr);
+    const int32_t e_local = rt.shard.expert_count;
 
     auto st = launch_qwen4_mtp_input_fuse(
         embed_in, hc_in, mw.pre_fc_norm_emb_w, mw.pre_fc_norm_hid_w,
@@ -1853,14 +1897,15 @@ struct Qwen4DualGpuEngine::Impl {
         1, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
     if (!st.is_ok())
       return st;
-    st = launch_moe_router_ep2_permute(
+    st = launch_moe_router_slice_permute(
         rt.sub_in_bf16, mw.moe_common.router_w, 1, cfg.hidden_size,
-        cfg.num_experts, rt.rank, world, cfg.norm_topk_prob,
+        cfg.num_experts, rt.shard.expert_begin, e_local, cfg.norm_topk_prob,
         rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
         rt.moe_ws.permuted_weights, rt.d_total_local_assign, rt.router_ws, s);
     if (!st.is_ok())
       return st;
-    __nv_bfloat16 *moe_dst = multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+    __nv_bfloat16 *moe_dst =
+        do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_qwen4_mtp_w8a8_experts(
         rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
         mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
@@ -1869,10 +1914,10 @@ struct Qwen4DualGpuEngine::Impl {
         rt.mtp_moe_ws, 1, e_local, s);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_push(rt.sub_out_local,
-                                 static_cast<size_t>(cfg.hidden_size),
-                                 DType::BF16, rt.rank, s);
+    if (do_split_ar) {
+      st = rt.moe_comm->comm->all_reduce_push(
+          rt.sub_out_local, static_cast<size_t>(cfg.hidden_size), DType::BF16,
+          rt.shard.moe_ep_rank, s);
       if (!st.is_ok())
         return st;
     }
@@ -1883,10 +1928,11 @@ struct Qwen4DualGpuEngine::Impl {
         rt.shared_ws, &rt.lin_ws, s);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_wait_reduce(
+    if (do_split_ar) {
+      st = rt.moe_comm->comm->all_reduce_wait_reduce(
           rt.sub_out_local, nullptr, rt.sub_out_reduced,
-          static_cast<size_t>(cfg.hidden_size), DType::BF16, rt.rank, s);
+          static_cast<size_t>(cfg.hidden_size), DType::BF16,
+          rt.shard.moe_ep_rank, s);
       if (!st.is_ok())
         return st;
     }
@@ -1922,9 +1968,10 @@ struct Qwen4DualGpuEngine::Impl {
                        const DevKvBucket *dev_bkt = nullptr) {
     cudaStream_t stream = rt.stream;
     const auto &mw = rt.weights.mtp;
-    const int32_t world = comm ? comm->world_size() : 1;
-    const bool multi_gpu = (world > 1);
-    const int32_t e_local = cfg.num_experts / world;
+    const bool do_split_ar =
+        (rt.shard.moe_out_op == TransitionOp::SplitPushOverlapWait &&
+         rt.moe_comm != nullptr && rt.moe_comm->comm != nullptr);
+    const int32_t e_local = rt.shard.expert_count;
 
     auto run_mtp_pre = [&](cudaStream_t s) -> Status {
       auto ps = launch_qwen4_mtp_input_fuse(
@@ -1950,16 +1997,16 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ts.is_ok())
         return ts;
 
-      ts = launch_moe_router_ep2_permute(
+      ts = launch_moe_router_slice_permute(
           rt.sub_in_bf16, mw.moe_common.router_w, T, cfg.hidden_size,
-          cfg.num_experts, rt.rank, world, cfg.norm_topk_prob,
+          cfg.num_experts, rt.shard.expert_begin, e_local, cfg.norm_topk_prob,
           rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
           rt.moe_ws.permuted_weights, rt.d_total_local_assign, rt.router_ws, s);
       if (!ts.is_ok())
         return ts;
 
       __nv_bfloat16 *moe_dst =
-          multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+          do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
       ts = launch_qwen4_mtp_w8a8_experts(
           rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
           mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
@@ -1969,10 +2016,10 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ts.is_ok())
         return ts;
 
-      if (multi_gpu) {
-        ts = comm->all_reduce_push(rt.sub_out_local,
-                                   static_cast<size_t>(T) * cfg.hidden_size,
-                                   DType::BF16, rt.rank, s);
+      if (do_split_ar) {
+        ts = rt.moe_comm->comm->all_reduce_push(
+            rt.sub_out_local, static_cast<size_t>(T) * cfg.hidden_size,
+            DType::BF16, rt.shard.moe_ep_rank, s);
         if (!ts.is_ok())
           return ts;
       }
@@ -1985,10 +2032,11 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ts.is_ok())
         return ts;
 
-      if (multi_gpu) {
-        ts = comm->all_reduce_wait_reduce(
+      if (do_split_ar) {
+        ts = rt.moe_comm->comm->all_reduce_wait_reduce(
             rt.sub_out_local, nullptr, rt.sub_out_reduced,
-            static_cast<size_t>(T) * cfg.hidden_size, DType::BF16, rt.rank, s);
+            static_cast<size_t>(T) * cfg.hidden_size, DType::BF16,
+            rt.shard.moe_ep_rank, s);
         if (!ts.is_ok())
           return ts;
       }
@@ -2318,17 +2366,19 @@ struct Qwen4DualGpuEngine::Impl {
       }
     }
 
-    // 3. Batched TP2 o_proj + AllReduce across ALL T tokens!
-    const bool multi_gpu = (comm != nullptr && comm->world_size() > 1);
-    __nv_bfloat16 *o_dst = multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+    // 3. Batched o_proj + component-scoped boundary transition across ALL T!
+    const bool do_ar =
+        (rt.shard.attn_out_op == TransitionOp::AllReduce &&
+         rt.attn_comm != nullptr && rt.attn_comm->comm != nullptr);
+    __nv_bfloat16 *o_dst = do_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_int8_linear(rt.attn_out_i8, rt.attn_out_sc, o_dst, nullptr, T,
                             aw.o_proj, &rt.lin_ws, stream);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_sum(rt.sub_out_local, rt.sub_out_reduced,
-                                static_cast<size_t>(T) * H, DType::BF16,
-                                rt.rank, stream);
+    if (do_ar) {
+      st = rt.attn_comm->comm->all_reduce_sum(
+          rt.sub_out_local, rt.sub_out_reduced, static_cast<size_t>(T) * H,
+          DType::BF16, rt.shard.attn_tp_rank, stream);
     }
     return st;
   }
@@ -2395,23 +2445,25 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
 
-    // 3. Batched RMSNorm*Sigmoid(z) + INT8 quant + TP2 out_proj + AllReduce!
+    // 3. Batched RMSNorm*Sigmoid(z) + INT8 quant + out_proj + AllReduce!
     st = launch_gdn_rmsnorm_gated_quant(
         rt.gdn_ws.o_f32, rt.proj_buf + z_off, gw.norm_w, rt.attn_out_i8,
         rt.attn_out_sc, nullptr, T, gcfg, stream);
     if (!st.is_ok())
       return st;
 
-    const bool multi_gpu = (comm != nullptr && comm->world_size() > 1);
-    __nv_bfloat16 *o_dst = multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+    const bool do_ar = (rt.shard.gdn_out_op == TransitionOp::AllReduce &&
+                        rt.gdn_comm != nullptr && rt.gdn_comm->comm != nullptr);
+    __nv_bfloat16 *o_dst = do_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_int8_linear(rt.attn_out_i8, rt.attn_out_sc, o_dst, nullptr, T,
                             gw.out_proj, &rt.lin_ws, stream);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_sum(rt.sub_out_local, rt.sub_out_reduced,
-                                static_cast<size_t>(T) * cfg.hidden_size,
-                                DType::BF16, rt.rank, stream);
+    if (do_ar) {
+      st = rt.gdn_comm->comm->all_reduce_sum(
+          rt.sub_out_local, rt.sub_out_reduced,
+          static_cast<size_t>(T) * cfg.hidden_size, DType::BF16,
+          rt.shard.gdn_tp_rank, stream);
     }
     return st;
   }
@@ -2649,9 +2701,10 @@ struct Qwen4DualGpuEngine::Impl {
                       const DevKvBucket *dev_bkt = nullptr) {
     cudaStream_t stream = rt.stream;
     const auto &mw = rt.weights.mtp;
-    const int32_t world = comm ? comm->world_size() : 1;
-    const bool multi_gpu = (world > 1);
-    const int32_t e_local = cfg.num_experts / world;
+    const bool do_split_ar =
+        (rt.shard.moe_out_op == TransitionOp::SplitPushOverlapWait &&
+         rt.moe_comm != nullptr && rt.moe_comm->comm != nullptr);
+    const int32_t e_local = rt.shard.expert_count;
     const int32_t hc_dim = cfg.hc_hidden_size();
 
     int32_t slot_mask = 0;
@@ -2683,16 +2736,16 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ts.is_ok())
         return ts;
 
-      ts = launch_moe_router_ep2_permute(
+      ts = launch_moe_router_slice_permute(
           rt.sub_in_bf16, mw.moe_common.router_w, T, cfg.hidden_size,
-          cfg.num_experts, rt.rank, world, cfg.norm_topk_prob,
+          cfg.num_experts, rt.shard.expert_begin, e_local, cfg.norm_topk_prob,
           rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
           rt.moe_ws.permuted_weights, rt.d_total_local_assign, rt.router_ws, s);
       if (!ts.is_ok())
         return ts;
 
       __nv_bfloat16 *moe_dst =
-          multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+          do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
       ts = launch_qwen4_mtp_w8a8_experts(
           rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
           mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
@@ -2702,10 +2755,10 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ts.is_ok())
         return ts;
 
-      if (multi_gpu) {
-        ts = comm->all_reduce_push(rt.sub_out_local,
-                                   static_cast<size_t>(T) * cfg.hidden_size,
-                                   DType::BF16, rt.rank, s);
+      if (do_split_ar) {
+        ts = rt.moe_comm->comm->all_reduce_push(
+            rt.sub_out_local, static_cast<size_t>(T) * cfg.hidden_size,
+            DType::BF16, rt.shard.moe_ep_rank, s);
         if (!ts.is_ok())
           return ts;
       }
@@ -2718,10 +2771,11 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ts.is_ok())
         return ts;
 
-      if (multi_gpu) {
-        ts = comm->all_reduce_wait_reduce(
+      if (do_split_ar) {
+        ts = rt.moe_comm->comm->all_reduce_wait_reduce(
             rt.sub_out_local, nullptr, rt.sub_out_reduced,
-            static_cast<size_t>(T) * cfg.hidden_size, DType::BF16, rt.rank, s);
+            static_cast<size_t>(T) * cfg.hidden_size, DType::BF16,
+            rt.shard.moe_ep_rank, s);
         if (!ts.is_ok())
           return ts;
       }
@@ -2764,8 +2818,13 @@ struct Qwen4DualGpuEngine::Impl {
             rt.weights.vocab_local, rt.local_pkts, rt.topk_ws, s);
         if (!ts.is_ok())
           return ts;
-        ts = pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0, rt.pkt_rank1, B,
-                                   rt.rank, s);
+        if (rt.shard.lm_out_op == TransitionOp::TpTopKPacket) {
+          ts = pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0, rt.pkt_rank1,
+                                     B, rt.shard.lm_tp_rank, s);
+        } else {
+          ts = pkt_exchange.exchange_local_only(rt.local_pkts, rt.pkt_rank0,
+                                                rt.pkt_rank1, B, s);
+        }
         if (!ts.is_ok())
           return ts;
 
@@ -2953,9 +3012,10 @@ struct Qwen4DualGpuEngine::Impl {
       ICommunicator *comm, const Qwen4Config &cfg, cudaStream_t s,
       const DevKvBucket *dev_bkt) {
     const auto &mw = rt.weights.mtp;
-    const int32_t world = comm ? comm->world_size() : 1;
-    const bool multi_gpu = (world > 1);
-    const int32_t e_local = cfg.num_experts / world;
+    const bool do_split_ar =
+        (rt.shard.moe_out_op == TransitionOp::SplitPushOverlapWait &&
+         rt.moe_comm != nullptr && rt.moe_comm->comm != nullptr);
+    const int32_t e_local = rt.shard.expert_count;
     const int32_t hc_dim = cfg.hc_hidden_size();
 
     for (int32_t b = 0; b < B; ++b) {
@@ -2992,14 +3052,15 @@ struct Qwen4DualGpuEngine::Impl {
         B, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
     if (!st.is_ok())
       return st;
-    st = launch_moe_router_ep2_permute(
+    st = launch_moe_router_slice_permute(
         rt.sub_in_bf16, mw.moe_common.router_w, B, cfg.hidden_size,
-        cfg.num_experts, rt.rank, world, cfg.norm_topk_prob,
+        cfg.num_experts, rt.shard.expert_begin, e_local, cfg.norm_topk_prob,
         rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
         rt.moe_ws.permuted_weights, rt.d_total_local_assign, rt.router_ws, s);
     if (!st.is_ok())
       return st;
-    __nv_bfloat16 *moe_dst = multi_gpu ? rt.sub_out_local : rt.sub_out_reduced;
+    __nv_bfloat16 *moe_dst =
+        do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_qwen4_mtp_w8a8_experts(
         rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
         mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
@@ -3008,10 +3069,10 @@ struct Qwen4DualGpuEngine::Impl {
         rt.mtp_moe_ws, B, e_local, s);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_push(rt.sub_out_local,
-                                 static_cast<size_t>(B) * cfg.hidden_size,
-                                 DType::BF16, rt.rank, s);
+    if (do_split_ar) {
+      st = rt.moe_comm->comm->all_reduce_push(
+          rt.sub_out_local, static_cast<size_t>(B) * cfg.hidden_size,
+          DType::BF16, rt.shard.moe_ep_rank, s);
       if (!st.is_ok())
         return st;
     }
@@ -3022,10 +3083,11 @@ struct Qwen4DualGpuEngine::Impl {
         rt.shared_ws, &rt.lin_ws, s);
     if (!st.is_ok())
       return st;
-    if (multi_gpu) {
-      st = comm->all_reduce_wait_reduce(
+    if (do_split_ar) {
+      st = rt.moe_comm->comm->all_reduce_wait_reduce(
           rt.sub_out_local, nullptr, rt.sub_out_reduced,
-          static_cast<size_t>(B) * cfg.hidden_size, DType::BF16, rt.rank, s);
+          static_cast<size_t>(B) * cfg.hidden_size, DType::BF16,
+          rt.shard.moe_ep_rank, s);
       if (!st.is_ok())
         return st;
     }
@@ -3063,8 +3125,13 @@ struct Qwen4DualGpuEngine::Impl {
                                rt.topk_ws, s);
     if (!st.is_ok())
       return st;
-    st = pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0, rt.pkt_rank1, B,
-                               rt.rank, s);
+    if (rt.shard.lm_out_op == TransitionOp::TpTopKPacket) {
+      st = pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0, rt.pkt_rank1, B,
+                                 rt.shard.lm_tp_rank, s);
+    } else {
+      st = pkt_exchange.exchange_local_only(rt.local_pkts, rt.pkt_rank0,
+                                            rt.pkt_rank1, B, s);
+    }
     if (!st.is_ok())
       return st;
     for (int32_t b = 0; b < B; ++b) {
@@ -3164,7 +3231,7 @@ Qwen4DualGpuEngine::~Qwen4DualGpuEngine() {
     impl_->workers.stop();
     impl_->ranks.clear();
     impl_->pkt_exchange.release();
-    comm_.reset();
+    comm_groups_.release();
     impl_.reset();
   }
 }
@@ -3172,6 +3239,8 @@ Qwen4DualGpuEngine::~Qwen4DualGpuEngine() {
 Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   eng_cfg_ = cfg;
   mem_plan_ = Qwen4MemoryPlan{};
+  parallel_plan_ = Qwen4ResolvedParallelPlan{};
+  comm_groups_.release();
   if (eng_cfg_.device_ids.empty() || eng_cfg_.device_ids.size() > 2) {
     return Status::error(-1, "Qwen4DualGpuEngine supports 1 or 2 GPUs");
   }
@@ -3187,19 +3256,60 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
 
   impl_ = std::make_unique<Impl>();
 
-  // 1. Open safetensors archive (zero-copy mmap) & bind Host RAM tables.
+  // 1. Open safetensors archive (zero-copy mmap), probe DeviceMesh, and load
+  //    optional vision / DFlash2 configs before compiling ParallelPlan.
   st = impl_->archive.open_dir(eng_cfg_.model_dir);
   if (!st.is_ok())
     return st;
+
+  st = DeviceMesh::probe(eng_cfg_.device_ids, device_mesh_);
+  if (!st.is_ok())
+    return st;
+
+  use_dflash2_ = false;
+  if (eng_cfg_.enable_mtp && !eng_cfg_.draft_model_dir.empty()) {
+    st = load_dflash2_config(eng_cfg_.draft_model_dir, dflash_cfg_);
+    if (!st.is_ok())
+      return st;
+    st = impl_->dflash_archive.open_dir(eng_cfg_.draft_model_dir);
+    if (!st.is_ok())
+      return st;
+    st = impl_->dflash_codebooks.load(impl_->dflash_archive, dflash_cfg_);
+    if (!st.is_ok())
+      return st;
+    use_dflash2_ = true;
+  }
+
+  const bool has_vis_weights =
+      eng_cfg_.enable_vision &&
+      impl_->archive.has("model.visual.patch_embed.proj.weight");
+  if (has_vis_weights) {
+    st = load_qwen4_vision_config(eng_cfg_.model_dir, vision_cfg_);
+    if (!st.is_ok())
+      return st;
+  }
+  const bool want_builtin_mtp = !use_dflash2_ && eng_cfg_.enable_mtp &&
+                                impl_->archive.has("mtp.fc_embedding.weight");
+
+  // 1b. Compile declarative ParallelPlan -> per-rank RankShardDesc (single
+  //     source of truth for weights, comm subgroups, vision stages, and KV).
+  st = Qwen4ParallelPlanner::resolve(
+      device_mesh_, model_cfg_, has_vis_weights ? &vision_cfg_ : nullptr,
+      use_dflash2_ ? &dflash_cfg_ : nullptr, has_vis_weights, want_builtin_mtp,
+      use_dflash2_, eng_cfg_.parallel_plan, parallel_plan_);
+  if (!st.is_ok())
+    return st;
+  std::fprintf(stderr, "[EdgeNG] Parallel Plan: %s\n",
+               parallel_plan_.summary.c_str());
 
   st = impl_->host_tables.bind(impl_->archive, model_cfg_);
   if (!st.is_ok())
     return st;
 
-  // Pin & UVA-map embed_tokens (~970 MiB) into portable mapped Host RAM so
-  // GPUs can read draft embeddings directly over PCIe inside a single Whole-
-  // Draft CUDA Graph without per-step host sync roundtrips.
-  if (impl_->host_tables.embed_bf16_data() != nullptr) {
+  // Pin & UVA-map embed_tokens (~970 MiB) when embed_mode == HostUva so GPUs
+  // read draft embeddings directly over PCIe inside Whole-Draft CUDA Graphs.
+  if (parallel_plan_.ranks[0].embed_mode == ParallelMode::HostUva &&
+      impl_->host_tables.embed_bf16_data() != nullptr) {
     const size_t emb_bytes = static_cast<size_t>(model_cfg_.vocab_size) *
                              static_cast<size_t>(model_cfg_.hidden_size) *
                              sizeof(uint16_t);
@@ -3215,71 +3325,112 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     }
   }
 
-  // 1b. Optional external DFlash2 parallel draft model.
-  use_dflash2_ = false;
-  if (eng_cfg_.enable_mtp && !eng_cfg_.draft_model_dir.empty()) {
-    st = load_dflash2_config(eng_cfg_.draft_model_dir, dflash_cfg_);
+  // 2. Materialize deduplicated per-component CommGroups via SPI registry &
+  //    optional LMHead TopK packet exchange.
+  const int world_size = parallel_plan_.world_size();
+  if (CommFactoryRegistry::instance().list_backends().empty()) {
+    CommFactoryRegistry::instance().register_backend(
+        "pcie_dual", comm::create_pcie_dual_communicator);
+  }
+  constexpr size_t kCommBufBytes = 32ULL * 1024 * 1024;
+  struct RankCommBindings {
+    const CommGroup *gdn = nullptr;
+    const CommGroup *attn = nullptr;
+    const CommGroup *moe = nullptr;
+    const CommGroup *lm = nullptr;
+    const CommGroup *dflash = nullptr;
+  };
+  std::vector<RankCommBindings> comm_bindings(static_cast<size_t>(world_size));
+  for (int r = 0; r < world_size; ++r) {
+    const auto &desc = parallel_plan_.ranks[static_cast<size_t>(r)];
+    auto &cb = comm_bindings[static_cast<size_t>(r)];
+    st = comm_groups_.get_or_create(desc.gdn_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.gdn);
     if (!st.is_ok())
       return st;
-    st = impl_->dflash_archive.open_dir(eng_cfg_.draft_model_dir);
+    st = comm_groups_.get_or_create(desc.attn_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.attn);
     if (!st.is_ok())
       return st;
-    st = impl_->dflash_codebooks.load(impl_->dflash_archive, dflash_cfg_);
+    st = comm_groups_.get_or_create(desc.moe_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.moe);
     if (!st.is_ok())
       return st;
-    use_dflash2_ = true;
+    st = comm_groups_.get_or_create(desc.lm_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.lm);
+    if (!st.is_ok())
+      return st;
+    if (use_dflash2_) {
+      st = comm_groups_.get_or_create(desc.dflash_group_ranks, device_mesh_,
+                                      kCommBufBytes, eng_cfg_.force_host_shm,
+                                      cb.dflash);
+      if (!st.is_ok())
+        return st;
+    }
   }
 
-  // 2. Initialize multi-GPU communicator (`pcie_dual`) & packet exchange.
-  const int world_size = static_cast<int>(eng_cfg_.device_ids.size());
-  if (eng_cfg_.weight_arena_bytes == 0) {
-    // Plan-B weights: ~10.33 GiB/GPU on TP2+EP2, ~20.6 GiB on 1-GPU.
-    eng_cfg_.weight_arena_bytes =
-        (world_size >= 2) ? (11008ULL * 1024 * 1024) : (22016ULL * 1024 * 1024);
-  }
-  if (world_size == 2) {
-    CommConfig ccfg;
-    ccfg.device_ids = eng_cfg_.device_ids;
-    ccfg.buffer_bytes = 32ULL * 1024 * 1024;
-    ccfg.force_host_shm = eng_cfg_.force_host_shm;
-    st = comm::create_pcie_dual_communicator(ccfg, comm_);
+  if (parallel_plan_.ranks[0].lm_out_op == TransitionOp::TpTopKPacket) {
+    std::vector<int> lm_devs;
+    for (int32_t mr : parallel_plan_.ranks[0].lm_group_ranks) {
+      lm_devs.push_back(device_mesh_.device_id(mr));
+    }
+    st = impl_->pkt_exchange.init(lm_devs);
+    if (!st.is_ok())
+      return st;
+  } else {
+    st = impl_->pkt_exchange.init({eng_cfg_.device_ids[0]});
     if (!st.is_ok())
       return st;
   }
-  st = impl_->pkt_exchange.init(eng_cfg_.device_ids);
-  if (!st.is_ok())
-    return st;
 
   // 3. Start 1-thread-per-GPU worker pool.
   st = impl_->workers.start(eng_cfg_.device_ids);
   if (!st.is_ok())
     return st;
 
-  // 4. Phase 1: Parallel weight loading + repacking + fixed compute scratch.
+  // 4. Phase 1: Parallel weight loading + repacking + fixed compute scratch
+  //    strictly driven by each rank's compiled `Qwen4RankShardDesc`.
   impl_->ranks.resize(static_cast<size_t>(world_size));
   st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
     CudaDeviceGuard guard(dev_id);
     auto rt = std::make_unique<RankRuntime>();
     rt->rank = rank;
     rt->device_id = dev_id;
+    rt->shard = parallel_plan_.ranks[static_cast<size_t>(rank)];
+    rt->gdn_comm = comm_bindings[static_cast<size_t>(rank)].gdn;
+    rt->attn_comm = comm_bindings[static_cast<size_t>(rank)].attn;
+    rt->moe_comm = comm_bindings[static_cast<size_t>(rank)].moe;
+    rt->lm_comm = comm_bindings[static_cast<size_t>(rank)].lm;
+    rt->dflash_comm = comm_bindings[static_cast<size_t>(rank)].dflash;
+
     EDGENG_CUDA_CHECK(
         cudaStreamCreateWithFlags(&rt->stream, cudaStreamNonBlocking));
-    auto r_st = rt->weight_arena.init(dev_id, eng_cfg_.weight_arena_bytes);
+    const size_t rank_weight_bytes =
+        (eng_cfg_.weight_arena_bytes > 0)
+            ? eng_cfg_.weight_arena_bytes
+            : Qwen4ParallelPlanner::estimate_rank_weight_arena_bytes(
+                  model_cfg_, use_dflash2_ ? &dflash_cfg_ : nullptr, rt->shard,
+                  want_builtin_mtp, use_dflash2_,
+                  eng_cfg_.dflash2_bf16_backbone);
+    auto r_st = rt->weight_arena.init(dev_id, rank_weight_bytes);
     if (!r_st.is_ok())
       return r_st;
 
-    r_st = load_qwen4_rank_weights(impl_->archive, model_cfg_, rank, world_size,
-                                   dev_id, rt->weight_arena, rt->weights,
-                                   rt->stream,
-                                   /*load_builtin_mtp=*/!use_dflash2_);
+    r_st = load_qwen4_rank_weights(impl_->archive, model_cfg_, rt->shard,
+                                   rt->weight_arena, rt->weights, rt->stream,
+                                   /*load_builtin_mtp=*/want_builtin_mtp);
     if (!r_st.is_ok())
       return r_st;
 
     if (use_dflash2_) {
       r_st = load_dflash2_rank_weights(
-          impl_->dflash_archive, dflash_cfg_, rank, world_size, dev_id,
-          eng_cfg_.dflash2_bf16_backbone, rt->weight_arena, rt->dflash2.weights,
-          rt->stream);
+          impl_->dflash_archive, dflash_cfg_, rt->shard.dflash_tp_rank,
+          rt->shard.dflash_tp_size, dev_id, eng_cfg_.dflash2_bf16_backbone,
+          rt->weight_arena, rt->dflash2.weights, rt->stream);
       if (!r_st.is_ok())
         return r_st;
     }
@@ -3290,7 +3441,8 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
 
     if (use_dflash2_) {
       r_st = rt->dflash2.init_runtime(
-          dflash_cfg_, dev_id, rank, world_size, eng_cfg_.max_batch_slots,
+          dflash_cfg_, dev_id, rt->shard.dflash_tp_rank,
+          rt->shard.dflash_tp_size, eng_cfg_.max_batch_slots,
           eng_cfg_.max_chunk_tokens, eng_cfg_.dflash2_bf16_backbone,
           eng_cfg_.dflash2_int4_lm_head, rt->scratch_arena, rt->stream);
       if (!r_st.is_ok())
@@ -3314,6 +3466,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
                      impl_->ranks[0]->weights.mtp.present;
   has_mtp_ = use_dflash2_ || has_builtin_mtp_;
   if (use_dflash2_) {
+    const int32_t df_tp = parallel_plan_.ranks[0].dflash_tp_size;
     std::fprintf(
         stderr,
         "[EdgeNG] DFlash2 Draft Enabled: layers=%d block_size=%d "
@@ -3324,18 +3477,14 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
         eng_cfg_.dflash2_bf16_backbone ? "BF16" : "W8A8",
         eng_cfg_.dflash2_int4_lm_head ? "INT4-G64" : "W8A8",
         dflash_cfg_.num_taps(),
-        static_cast<double>(dflash2_slot_kv_bytes(dflash_cfg_, world_size)) /
+        static_cast<double>(dflash2_slot_kv_bytes(dflash_cfg_, df_tp)) /
             (1024.0 * 1024.0));
   }
   has_vision_ = false;
-  if (eng_cfg_.enable_vision) {
-    st = load_qwen4_vision_config(eng_cfg_.model_dir, vision_cfg_);
-    if (!st.is_ok())
-      return st;
-    const int vit_dev1 = (world_size >= 2) ? eng_cfg_.device_ids[1] : -1;
-    st = impl_->vision_encoder.init(impl_->archive, vision_cfg_,
-                                    eng_cfg_.device_ids[0],
-                                    /*max_patches=*/6400, vit_dev1);
+  if (parallel_plan_.vision.enabled) {
+    st = impl_->vision_encoder.init_stages(impl_->archive, vision_cfg_,
+                                           parallel_plan_.vision.stages,
+                                           /*max_patches=*/6400);
     if (!st.is_ok())
       return st;
     has_vision_ = impl_->vision_encoder.is_initialized();
@@ -3394,12 +3543,13 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   }
 
   // Exact per-slot & per-page memory math matching `init_rank_kv_pool` and
-  // `Qwen4PrefixCache::init_multi_slot`.
+  // `Qwen4PrefixCache::init_multi_slot`, derived from `RankShardDesc`.
   const int32_t num_slots = eng_cfg_.max_batch_slots;
-  const int32_t hk_l = model_cfg_.linear_num_key_heads / world_size;
-  const int32_t hv_l = model_cfg_.linear_num_value_heads / world_size;
+  const auto &shard0 = parallel_plan_.ranks[0];
+  const int32_t hk_l = shard0.gdn_k_head_count;
+  const int32_t hv_l = shard0.gdn_v_head_count;
   const int32_t dqkv_l = (2 * hk_l + hv_l) * model_cfg_.linear_key_head_dim;
-  const int32_t hkv_l = model_cfg_.num_key_value_heads / world_size;
+  const int32_t hkv_l = shard0.attn_kv_head_count;
   const int32_t hc_dim = model_cfg_.hc_hidden_size();
 
   int32_t num_gdn = 0;
@@ -3450,7 +3600,8 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   // Per-snapshot GDN recurrent + conv + PLE + last_hc + rings + 1 tail page
   // (+ fixed 5 MiB DFlash2 sliding KV ring when DFlash2 is enabled).
   const size_t dflash2_ring_bytes =
-      use_dflash2_ ? dflash2_slot_kv_bytes(dflash_cfg_, world_size) : 0ULL;
+      use_dflash2_ ? dflash2_slot_kv_bytes(dflash_cfg_, shard0.dflash_tp_size)
+                   : 0ULL;
   const size_t raw_rec_snap =
       static_cast<size_t>(num_gdn) *
           (static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float) +
@@ -3877,8 +4028,7 @@ Status Qwen4DualGpuEngine::warmup(int32_t default_mtp_k) {
         max_phys = std::max(max_phys, p);
       }
       const int32_t zero_pages = max_phys + 1;
-      const int32_t world = static_cast<int32_t>(impl_->ranks.size());
-      const int32_t hkv_l = model_cfg_.num_key_value_heads / world;
+      const int32_t hkv_l = parallel_plan_.ranks[0].attn_kv_head_count;
       const size_t sc_bytes =
           static_cast<size_t>(zero_pages) * hkv_l * kKvPageSize * sizeof(float);
       const size_t kc_sc_bytes =
@@ -4624,7 +4774,7 @@ Status Qwen4DualGpuEngine::prefill_chunks_impl(
           rt.async_restore_evts.active ? &rt.async_restore_evts : nullptr;
       auto r_st = impl_->run_main_40_layers(rt, c_len, kv_before,
                                             /*update_state=*/true, eng_cfg_,
-                                            comm_.get(), model_cfg_, lw_evts);
+                                            nullptr, model_cfg_, lw_evts);
       if (!r_st.is_ok())
         return r_st;
 
@@ -4911,7 +5061,7 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
             ws = impl_->run_main_layer_range(
                 rt, 0, model_cfg_.num_hidden_layers, 1, kv_before,
                 /*update_state=*/true, eng_cfg_.force_fp32_gdn_verify, p_flag,
-                comm_.get(), model_cfg_, cap_s, &dev_bkt);
+                nullptr, model_cfg_, cap_s, &dev_bkt);
             if (!ws.is_ok())
               return ws;
             if (p_flag) {
@@ -4938,7 +5088,7 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
           });
     } else {
       r_st = impl_->run_main_40_layers(rt, 1, kv_before, /*update_state=*/true,
-                                       eng_cfg_, comm_.get(), model_cfg_);
+                                       eng_cfg_, nullptr, model_cfg_);
       if (!r_st.is_ok())
         return r_st;
 
@@ -5056,7 +5206,6 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
     for (int32_t s = 0; s < K; ++s) {
       r0.h_rand_u_pin[s] = Impl::next_uniform(rng_state_);
     }
-    const auto pkt_ex = impl_->make_dflash2_exchanger();
 
     auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
       CudaDeviceGuard guard(dev_id);
@@ -5080,6 +5229,13 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
                                         static_cast<size_t>(K) * sizeof(float),
                                         cudaMemcpyHostToDevice, stream));
 
+      const auto pkt_ex = impl_->make_dflash2_exchanger(rt);
+      ICommunicator *df_comm =
+          (rt.shard.dflash_out_op == TransitionOp::AllReduce &&
+           rt.dflash_comm != nullptr)
+              ? rt.dflash_comm->comm
+              : nullptr;
+
       auto run_dflash_draft = [&](cudaStream_t cap_s) -> Status {
         const auto *emb_uva =
             reinterpret_cast<const __nv_bfloat16 *>(rt.d_embed_uva);
@@ -5088,7 +5244,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
             impl_->dflash_codebooks, rt.weights.lm_head,
             rt.weights.lm_head_draft_i4, rt.weights.vocab_start,
             rt.weights.vocab_local, rt.lm_logits, rt.topk_ws, rt.local_pkts,
-            rt.pkt_rank0, rt.pkt_rank1, pkt_ex, comm_.get(), &rt.lin_ws,
+            rt.pkt_rank0, rt.pkt_rank1, pkt_ex, df_comm, &rt.lin_ws,
             rt.d_rand_u, temperature, rt.d_draft_tokens, rt.d_draft_probs,
             cap_s, rt.d_temperatures);
         if (!ds.is_ok())
@@ -5219,7 +5375,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
                     rt.embed_dev + static_cast<size_t>(s) * H;
                 const __nv_bfloat16 *hc_s = (s == 0) ? rt.last_hc : rt.mtp_hc;
                 auto ds = impl_->run_mtp_draft_step_on_stream(
-                    rt, emb_s, hc_s, m_kv_end, temperature, s, comm_.get(),
+                    rt, emb_s, hc_s, m_kv_end, temperature, s, nullptr,
                     model_cfg_, cap_s, &whole_d_bkt);
                 if (!ds.is_ok())
                   return ds;
@@ -5314,8 +5470,8 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
           const __nv_bfloat16 *hc_in = (s == 0) ? rt.last_hc : rt.mtp_hc;
           auto r_st = impl_->run_mtp_layer(rt, rt.embed_dev, hc_in, m_kv_before,
                                            1, /*do_sample=*/true, temperature,
-                                           s, eng_cfg_.use_cuda_graph,
-                                           comm_.get(), model_cfg_, &d_bkt);
+                                           s, eng_cfg_.use_cuda_graph, nullptr,
+                                           model_cfg_, &d_bkt);
           if (!r_st.is_ok())
             return r_st;
 
@@ -5467,7 +5623,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
             ws = impl_->run_main_layer_range(
                 rt, 0, model_cfg_.num_hidden_layers, W, kv_before,
                 /*update_state=*/false, eng_cfg_.force_fp32_gdn_verify, p_flag,
-                comm_.get(), model_cfg_, cap_s, &v_bkt);
+                nullptr, model_cfg_, cap_s, &v_bkt);
             if (!ws.is_ok())
               return ws;
             if (p_flag) {
@@ -5481,7 +5637,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
           });
     } else {
       r_st = impl_->run_main_40_layers(rt, W, kv_before, /*update_state=*/false,
-                                       eng_cfg_, comm_.get(), model_cfg_);
+                                       eng_cfg_, nullptr, model_cfg_);
       if (!r_st.is_ok())
         return r_st;
       if (eng_cfg_.use_cuda_graph) {
@@ -5709,7 +5865,6 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
         r0.h_rand_u_pin[b * K + s] = Impl::next_uniform(rng_state_);
       }
     }
-    const auto pkt_ex = impl_->make_dflash2_exchanger();
 
     auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
       CudaDeviceGuard guard(dev_id);
@@ -5735,6 +5890,13 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
                           static_cast<size_t>(B * K) * sizeof(float),
                           cudaMemcpyHostToDevice, stream));
 
+      const auto pkt_ex = impl_->make_dflash2_exchanger(rt);
+      ICommunicator *df_comm =
+          (rt.shard.dflash_out_op == TransitionOp::AllReduce &&
+           rt.dflash_comm != nullptr)
+              ? rt.dflash_comm->comm
+              : nullptr;
+
       auto run_dflash_batch = [&](cudaStream_t cap_s) -> Status {
         const auto *emb_uva =
             reinterpret_cast<const __nv_bfloat16 *>(rt.d_embed_uva);
@@ -5742,7 +5904,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
             B, W, emb_uva, impl_->dflash_codebooks, rt.weights.lm_head,
             rt.weights.lm_head_draft_i4, rt.weights.vocab_start,
             rt.weights.vocab_local, rt.lm_logits, rt.topk_ws, rt.local_pkts,
-            rt.pkt_rank0, rt.pkt_rank1, pkt_ex, comm_.get(), &rt.lin_ws,
+            rt.pkt_rank0, rt.pkt_rank1, pkt_ex, df_comm, &rt.lin_ws,
             rt.d_rand_u, 0.0f, rt.d_draft_tokens, rt.d_draft_probs, cap_s,
             rt.d_temperatures);
         if (!ds.is_ok())
@@ -5901,7 +6063,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
               for (int32_t s = 0; s < K; ++s) {
                 auto ds = impl_->run_mtp_draft_step_batch_on_stream(
                     rt, draft_emb_buf, slot_ids.data(), m_kv_end.data(),
-                    ones.data(), B, temps.data(), s, K, comm_.get(), model_cfg_,
+                    ones.data(), B, temps.data(), s, K, nullptr, model_cfg_,
                     cap_s, &whole_d_bkt);
                 if (!ds.is_ok())
                   return ds;
@@ -6011,8 +6173,8 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
           auto r_st = impl_->run_mtp_layer_batch(
               rt, rt.embed_dev, rt.batch_hc_in, slot_ids.data(),
               m_kv_cur.data(), ones.data(), B, B, /*do_sample=*/true,
-              temps.data(), s, K, eng_cfg_.use_cuda_graph, comm_.get(),
-              model_cfg_, &d_bkt);
+              temps.data(), s, K, eng_cfg_.use_cuda_graph, nullptr, model_cfg_,
+              &d_bkt);
           if (!r_st.is_ok())
             return r_st;
 
@@ -6160,8 +6322,14 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
                                  rt.topk_ws, s);
       if (!vs.is_ok())
         return vs;
-      vs = impl_->pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0,
-                                        rt.pkt_rank1, T, rt.rank, s);
+      if (rt.shard.lm_out_op == TransitionOp::TpTopKPacket) {
+        vs = impl_->pkt_exchange.exchange(rt.local_pkts, rt.pkt_rank0,
+                                          rt.pkt_rank1, T, rt.shard.lm_tp_rank,
+                                          s);
+      } else {
+        vs = impl_->pkt_exchange.exchange_local_only(
+            rt.local_pkts, rt.pkt_rank0, rt.pkt_rank1, T, s);
+      }
       if (!vs.is_ok())
         return vs;
 
@@ -6247,7 +6415,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
             ws = impl_->run_main_layer_range_batch(
                 rt, 0, model_cfg_.num_hidden_layers, slot_ids.data(),
                 kv_lens.data(), tok_counts_w.data(), B, W, update_main_in_place,
-                eng_cfg_.force_fp32_gdn_verify, p_flag, comm_.get(), model_cfg_,
+                eng_cfg_.force_fp32_gdn_verify, p_flag, nullptr, model_cfg_,
                 cap_s, &v_bkt);
             if (!ws.is_ok())
               return ws;
@@ -6263,7 +6431,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
     } else {
       r_st = impl_->run_main_40_layers_batch(
           rt, slot_ids.data(), kv_lens.data(), B, W, update_main_in_place,
-          eng_cfg_, comm_.get(), model_cfg_);
+          eng_cfg_, nullptr, model_cfg_);
       if (!r_st.is_ok())
         return r_st;
       if (eng_cfg_.use_cuda_graph) {
@@ -6399,7 +6567,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
       auto r_st = impl_->run_mtp_layer_batch(
           rt, rt.embed_dev, rt.batch_hc_in, slot_ids.data(),
           catch_mtp_before.data(), catch_counts.data(), B, total_catch,
-          /*do_sample=*/false, nullptr, -1, 0, false, comm_.get(), model_cfg_);
+          /*do_sample=*/false, nullptr, -1, 0, false, nullptr, model_cfg_);
       if (!r_st.is_ok())
         return r_st;
       EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -6437,8 +6605,25 @@ size_t Qwen4DualGpuEngine::scratch_bytes_used(int rank) const {
   return rt.scratch_arena.used_bytes() + rt.kv_arena.used_bytes();
 }
 
+CommBackendKind Qwen4DualGpuEngine::comm_backend() const {
+  for (size_t i = 0; i < comm_groups_.num_groups(); ++i) {
+    const CommGroup *g = comm_groups_.group_by_id(static_cast<int32_t>(i));
+    if (g != nullptr && g->comm != nullptr) {
+      return g->comm->active_kind();
+    }
+  }
+  return CommBackendKind::Unknown;
+}
+
 size_t Qwen4DualGpuEngine::vision_weight_bytes_used(int rank) const {
-  return impl_ ? impl_->vision_encoder.weight_bytes_used(rank) : 0;
+  if (!impl_)
+    return 0;
+  if (rank < 0)
+    return impl_->vision_encoder.weight_bytes_used(-1);
+  if (rank >= static_cast<int>(eng_cfg_.device_ids.size()))
+    return 0;
+  return impl_->vision_encoder.weight_bytes_for_device(
+      eng_cfg_.device_ids[static_cast<size_t>(rank)]);
 }
 
 // ============================================================================
@@ -6463,6 +6648,7 @@ public:
     qcfg.enable_mtp = cfg.enable_mtp;
     qcfg.enable_vision = cfg.enable_vision;
     qcfg.enable_prefix_cache = cfg.enable_prefix_cache;
+    qcfg.parallel_plan = cfg.parallel_plan;
 
     // Strictly parse & validate Qwen4-specific plugin options.
     for (const auto &[k, v] : cfg.model_options) {
@@ -6691,6 +6877,9 @@ public:
   }
   int32_t available_kv_pages() const override {
     return engine_.available_kv_pages();
+  }
+  std::string parallel_plan_summary() const override {
+    return engine_.parallel_plan_summary();
   }
 
 private:

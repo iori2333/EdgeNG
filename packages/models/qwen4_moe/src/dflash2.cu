@@ -1015,9 +1015,11 @@ Status DFlash2RankRuntime::draft_step(
 
   const kernels::sm86::LocalTopKPacket *p0 = local_pkts;
   const kernels::sm86::LocalTopKPacket *p1 = nullptr;
-  if (world_size > 1 && pkt_exchanger.exchange_fn != nullptr) {
+  if (pkt_exchanger.exchange_fn != nullptr) {
+    const int32_t ex_rank =
+        (pkt_exchanger.lm_rank >= 0) ? pkt_exchanger.lm_rank : rank;
     st = pkt_exchanger.exchange_fn(pkt_exchanger.ctx, local_pkts, pkt_rank0,
-                                   pkt_rank1, M_pred, rank, stream);
+                                   pkt_rank1, M_pred, ex_rank, stream);
     if (!st.is_ok())
       return st;
     p0 = pkt_rank0;

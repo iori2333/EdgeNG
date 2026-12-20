@@ -19,6 +19,7 @@
 #include "edgeng/kernels/sm86/int8_linear.h"
 #include "edgeng/kernels/sm86/mhc_router_sample.h"
 #include "edgeng/models/qwen4_moe/config.h"
+#include "edgeng/models/qwen4_moe/parallel_plan.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
 #include "edgeng/models/qwen4_moe/prefix_cache.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
@@ -1519,6 +1520,137 @@ bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
   return ok_i4 && ok_uva;
 }
 
+bool test_qwen4_parallel_planner() {
+  Qwen4Config cfg{};
+  cfg.layer_types.resize(40, LayerType::LinearAttention);
+  for (int i = 3; i < 40; i += 4)
+    cfg.layer_types[static_cast<size_t>(i)] = LayerType::FullAttention;
+  Qwen4VisionConfig vcfg{};
+  DFlash2Config dcfg{};
+
+  DeviceMesh mesh2 = DeviceMesh::from_specs(
+      {GpuDeviceInfo{0, "RTX3080", 8, 6, 20ULL << 30, 19ULL << 30, true, true},
+       GpuDeviceInfo{1, "RTX3080", 8, 6, 20ULL << 30, 19ULL << 30, true, true}},
+      64ULL << 30, 48ULL << 30);
+  DeviceMesh mesh1 =
+      DeviceMesh::from_specs({GpuDeviceInfo{0, "RTX5090", 12, 0, 32ULL << 30,
+                                            31ULL << 30, true, true}},
+                             64ULL << 30, 48ULL << 30);
+  DeviceMesh mesh4 = DeviceMesh::from_specs(
+      {GpuDeviceInfo{0, "G0", 8, 6, 20ULL << 30, 19ULL << 30, true, true},
+       GpuDeviceInfo{1, "G1", 8, 6, 20ULL << 30, 19ULL << 30, true, true},
+       GpuDeviceInfo{2, "G2", 8, 6, 20ULL << 30, 19ULL << 30, true, true},
+       GpuDeviceInfo{3, "G3", 8, 6, 20ULL << 30, 19ULL << 30, true, true}});
+
+  // 1. Default 2-GPU Auto-Planner (Plan-B + DFlash2).
+  ParallelPlan empty_plan;
+  Qwen4ResolvedParallelPlan rp2;
+  auto st = Qwen4ParallelPlanner::resolve(mesh2, cfg, &vcfg, &dcfg, true, false,
+                                          true, empty_plan, rp2);
+  bool ok =
+      st.is_ok() && rp2.world_size() == 2 && rp2.vision.enabled &&
+      rp2.vision.mode == ParallelMode::PP && rp2.vision.num_stages() == 2 &&
+      rp2.vision.stages[0].layer_count == 14 &&
+      rp2.vision.stages[1].layer_count == 13 &&
+      rp2.ranks[0].gdn_out_op == TransitionOp::AllReduce &&
+      rp2.ranks[0].attn_out_op == TransitionOp::AllReduce &&
+      rp2.ranks[0].moe_out_op == TransitionOp::SplitPushOverlapWait &&
+      rp2.ranks[0].lm_out_op == TransitionOp::TpTopKPacket &&
+      rp2.ranks[0].expert_begin == 0 && rp2.ranks[0].expert_count == 128 &&
+      rp2.ranks[1].expert_begin == 128 && rp2.ranks[1].expert_count == 128;
+  const size_t w0_sym = Qwen4ParallelPlanner::estimate_rank_weight_arena_bytes(
+      cfg, &dcfg, rp2.ranks[0], false, true, false);
+  const size_t w1_sym = Qwen4ParallelPlanner::estimate_rank_weight_arena_bytes(
+      cfg, &dcfg, rp2.ranks[1], false, true, false);
+  ok &=
+      (w0_sym == w1_sym && w0_sym >= (10ULL << 30) && w0_sym <= (11ULL << 30));
+
+  // 2. Default 1-GPU Auto-Planner (all NoOp transitions).
+  Qwen4ResolvedParallelPlan rp1;
+  st = Qwen4ParallelPlanner::resolve(mesh1, cfg, &vcfg, &dcfg, true, false,
+                                     true, empty_plan, rp1);
+  ok &= st.is_ok() && rp1.world_size() == 1 &&
+        rp1.vision.mode == ParallelMode::Single &&
+        rp1.vision.stages[0].layer_count == 27 &&
+        rp1.ranks[0].gdn_out_op == TransitionOp::NoOp &&
+        rp1.ranks[0].attn_out_op == TransitionOp::NoOp &&
+        rp1.ranks[0].moe_out_op == TransitionOp::NoOp &&
+        rp1.ranks[0].lm_out_op == TransitionOp::NoOp &&
+        rp1.ranks[0].dflash_out_op == TransitionOp::NoOp &&
+        rp1.ranks[0].expert_count == 256;
+
+  // 3. Asymmetric heterogeneous plan: EP 152+104, ViT PP 20+7, replicated
+  //    LMHead, host_mmap embed (builtin MTP). Also verify DFlash2 + host_mmap
+  //    fails fast.
+  ParallelPlan asym_plan;
+  ok &= apply_parallel_override(asym_plan, "moe_routed=ep:152,104").is_ok();
+  ok &= apply_parallel_override(asym_plan, "vision=pp:20+7").is_ok();
+  ok &= apply_parallel_override(asym_plan, "lm_head=replicated").is_ok();
+  ok &= apply_parallel_override(asym_plan, "embed=host_mmap").is_ok();
+  Qwen4ResolvedParallelPlan rp_asym;
+  ok &= !Qwen4ParallelPlanner::resolve(mesh2, cfg, &vcfg, &dcfg, true, false,
+                                       true, asym_plan, rp_asym)
+             .is_ok();
+  st = Qwen4ParallelPlanner::resolve(mesh2, cfg, &vcfg, nullptr, true, true,
+                                     false, asym_plan, rp_asym);
+  const size_t w0_asym = Qwen4ParallelPlanner::estimate_rank_weight_arena_bytes(
+      cfg, nullptr, rp_asym.ranks[0], true, false, false);
+  const size_t w1_asym = Qwen4ParallelPlanner::estimate_rank_weight_arena_bytes(
+      cfg, nullptr, rp_asym.ranks[1], true, false, false);
+  ok &= st.is_ok() && rp_asym.ranks[0].expert_begin == 0 &&
+        rp_asym.ranks[0].expert_count == 152 &&
+        rp_asym.ranks[1].expert_begin == 152 &&
+        rp_asym.ranks[1].expert_count == 104 &&
+        rp_asym.ranks[0].lm_out_op == TransitionOp::NoOp &&
+        rp_asym.ranks[0].vocab_count == cfg.vocab_size &&
+        rp_asym.ranks[1].vocab_begin == 0 &&
+        rp_asym.ranks[0].embed_mode == ParallelMode::HostMmap &&
+        rp_asym.vision.stages[0].layer_count == 20 &&
+        rp_asym.vision.stages[1].layer_count == 7 && (w0_asym > w1_asym);
+
+  // 4. ViT single:1 placement.
+  ParallelPlan vit1_plan;
+  ok &= apply_parallel_override(vit1_plan, "vision=single:1").is_ok();
+  Qwen4ResolvedParallelPlan rp_vit1;
+  st = Qwen4ParallelPlanner::resolve(mesh2, cfg, &vcfg, &dcfg, true, false,
+                                     true, vit1_plan, rp_vit1);
+  ok &= st.is_ok() && rp_vit1.vision.mode == ParallelMode::Single &&
+        rp_vit1.vision.stages[0].mesh_rank == 1 &&
+        rp_vit1.vision.estimate_rank_weight_bytes(vcfg, 0) == 0 &&
+        rp_vit1.vision.estimate_rank_weight_bytes(vcfg, 1) > 0;
+
+  // 5. Fail-fast validation cases.
+  ParallelPlan bad_comp;
+  ok &= apply_parallel_override(bad_comp, "nonexistent=tp:2").is_ok();
+  ok &= !Qwen4ParallelPlanner::resolve(mesh2, cfg, &vcfg, &dcfg, true, false,
+                                       true, bad_comp, rp2)
+             .is_ok();
+
+  ParallelPlan bad_ep;
+  ok &= apply_parallel_override(bad_ep, "moe_routed=ep:100,100").is_ok();
+  ok &= !Qwen4ParallelPlanner::resolve(mesh2, cfg, &vcfg, &dcfg, true, false,
+                                       true, bad_ep, rp2)
+             .is_ok();
+
+  ParallelPlan bad_vit;
+  ok &= apply_parallel_override(bad_vit, "vision=pp:10+10").is_ok();
+  ok &= !Qwen4ParallelPlanner::resolve(mesh2, cfg, &vcfg, &dcfg, true, false,
+                                       true, bad_vit, rp2)
+             .is_ok();
+
+  ok &= !Qwen4ParallelPlanner::resolve(mesh4, cfg, &vcfg, &dcfg, true, false,
+                                       true, empty_plan, rp2)
+             .is_ok();
+
+  std::printf("[Test 9] Qwen4ParallelPlanner (ok=%d | sym=%.2fGiB | "
+              "asym=%.2f/%.2fGiB | %s)\n",
+              ok, static_cast<double>(w0_sym) / (1024.0 * 1024.0 * 1024.0),
+              static_cast<double>(w0_asym) / (1024.0 * 1024.0 * 1024.0),
+              static_cast<double>(w1_asym) / (1024.0 * 1024.0 * 1024.0),
+              rp_asym.summary.c_str());
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1532,6 +1664,7 @@ int main() {
   all_ok &= test_vision_encoder(rng);
   all_ok &= test_prefix_cache(rng);
   all_ok &= test_batched_int4_g64_and_uva_prep(rng);
+  all_ok &= test_qwen4_parallel_planner();
   if (!all_ok) {
     std::printf("FAIL: test_qwen4_ops\n");
     return 1;

@@ -43,6 +43,13 @@ struct Qwen4VisionConfig {
 Status load_qwen4_vision_config(const std::string &model_dir,
                                 Qwen4VisionConfig &out);
 
+struct Qwen4VisionStageSpec {
+  int32_t mesh_rank = 0;
+  int device_id = 0;
+  int32_t layer_begin = 0;
+  int32_t layer_count = 0;
+};
+
 // Pure CUDA/cuBLAS 27-layer Qwen4 Vision Transformer (BF16 Tensor Core) with
 // 48x48 bilinear pos_embed interpolation, 2D Axial RoPE, tiled bidirectional
 // FlashAttention (head_dim=72), 2x2 PatchMerger, and 64-bit hash LRU cache.
@@ -54,9 +61,14 @@ public:
   Qwen4VisionEncoder(const Qwen4VisionEncoder &) = delete;
   Qwen4VisionEncoder &operator=(const Qwen4VisionEncoder &) = delete;
 
-  // Initializes single-GPU or 2-GPU pipeline-split ViT (when
-  // secondary_device_id >= 0 && secondary_device_id != device_id, splits the
-  // 27 transformer blocks across both GPUs for balanced VRAM usage).
+  // Initializes single-GPU or N-stage pipeline-split ViT from an explicit
+  // stage plan (e.g. single GPU on rank 0/1, or custom PP stage layer splits).
+  Status init_stages(const SafetensorsArchive &archive,
+                     const Qwen4VisionConfig &cfg,
+                     const std::vector<Qwen4VisionStageSpec> &stage_specs,
+                     int32_t max_patches = 6400);
+
+  // Backward-compatible helper initializing single-GPU or balanced 2-GPU PP.
   Status init(const SafetensorsArchive &archive, const Qwen4VisionConfig &cfg,
               int device_id, int32_t max_patches = 6400,
               int secondary_device_id = -1);
@@ -71,9 +83,10 @@ public:
                       uint64_t image_hash, std::vector<uint16_t> &out_bf16);
 
   bool is_initialized() const { return initialized_; }
-  // stage < 0 returns total across stages; stage = 0 or 1 returns per-GPU
+  // stage < 0 returns total across stages; stage >= 0 returns per-stage
   // weight bytes used.
   size_t weight_bytes_used(int stage = -1) const;
+  size_t weight_bytes_for_device(int device_id) const;
   const Qwen4VisionConfig &config() const { return cfg_; }
 
 private:

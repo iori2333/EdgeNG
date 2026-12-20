@@ -47,6 +47,8 @@ void print_usage(const char *prog) {
       "  --cuda-graph            Enable piecewise CUDA Graph capture\n"
       "  --mtp-pos-offset <off>  MTP RoPE position offset (default: 0)\n"
       "  --max-seq-len <N>       Max KV cache capacity (default: 32768)\n"
+      "  --parallel-plan <json>  Optional component ParallelPlan JSON file\n"
+      "  --parallel <comp=spec>  Override one component spec (repeatable)\n"
       "  --no-prefault           Skip PLE/embed host page-cache prefault\n"
       "  --emit-ids              Print generated token IDs as CSV\n"
       "  --ab-verify             Run BF16 vs FP32 GDN Verify A/B comparison\n"
@@ -126,6 +128,22 @@ int main(int argc, char **argv) {
       cfg.mtp_pos_offset = std::stoi(argv[++i]);
     } else if (arg == "--max-seq-len" && i + 1 < argc) {
       cfg.max_seq_len = std::stoi(argv[++i]);
+    } else if (arg == "--parallel-plan" && i + 1 < argc) {
+      auto pst = load_parallel_plan_json_file(argv[++i], cfg.parallel_plan);
+      if (!pst.is_ok()) {
+        std::fprintf(stderr, "Invalid --parallel-plan: %s\n",
+                     pst.message.c_str());
+        return 1;
+      }
+      if (!cfg.parallel_plan.devices.empty()) {
+        cfg.device_ids = cfg.parallel_plan.devices;
+      }
+    } else if (arg == "--parallel" && i + 1 < argc) {
+      auto pst = apply_parallel_override(cfg.parallel_plan, argv[++i]);
+      if (!pst.is_ok()) {
+        std::fprintf(stderr, "Invalid --parallel: %s\n", pst.message.c_str());
+        return 1;
+      }
     } else if (arg == "--no-prefault") {
       cfg.prefault_host_tables = false;
     } else if (arg == "--emit-ids") {

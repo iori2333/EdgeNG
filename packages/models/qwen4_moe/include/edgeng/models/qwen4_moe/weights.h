@@ -11,6 +11,7 @@
 #include "edgeng/kernels/sm86/nvfp4_moe.h"
 #include "edgeng/memory/arena.h"
 #include "edgeng/models/qwen4_moe/config.h"
+#include "edgeng/models/qwen4_moe/parallel_plan.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
 #include "edgeng/spi/types.h"
 
@@ -100,13 +101,15 @@ struct Qwen4MtpWeights {
   Qwen4GatedResidualWeights final_mixer;
 };
 
-// Complete per-GPU weight set for Plan B (TP2 GDN/Attn/LMHead + EP2 MoE).
+// Complete per-GPU weight set sliced strictly from `Qwen4RankShardDesc`.
 struct Qwen4RankWeights {
   int32_t rank = 0;
   int32_t world_size = 2;
   int32_t device_id = 0;
   int32_t vocab_start = 0;
   int32_t vocab_local = 0;
+  int32_t expert_start = 0;
+  int32_t expert_local = 0;
 
   std::vector<Qwen4DecoderLayerWeights> layers; // 40 layers
   Qwen4GatedResidualWeights final_mixer;
@@ -115,9 +118,17 @@ struct Qwen4RankWeights {
   Qwen4MtpWeights mtp;
 };
 
-// Loads, shards (TP2/EP2), quantizes non-expert BF16 linears on-the-fly to W8A8
-// INT8, and repacks NVFP4 routed experts into sm_86 INT8-TC layout inside
-// `weight_arena` for the given GPU rank.
+// Loads, shards strictly from `desc` slice ranges, quantizes non-expert BF16
+// linears on-the-fly to W8A8 INT8, and repacks NVFP4 routed experts into sm_86
+// INT8-TC layout inside `weight_arena`.
+Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
+                               const Qwen4Config &cfg,
+                               const Qwen4RankShardDesc &desc,
+                               StaticArena &weight_arena, Qwen4RankWeights &out,
+                               cudaStream_t stream,
+                               bool load_builtin_mtp = true);
+
+// Backward-compatible uniform-sharding wrapper.
 Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
                                const Qwen4Config &cfg, int32_t rank,
                                int32_t world_size, int32_t device_id,

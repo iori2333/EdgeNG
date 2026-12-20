@@ -167,6 +167,8 @@ class Qwen4ModelCodec(BaseModelCodec):
         enable_prefix_cache: bool,
         use_cuda_graph: bool,
         model_options: dict[str, str],
+        parallel_plan: dict[str, Any] | None = None,
+        parallel_overrides: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Analytical Qwen4-MoE unified paged KV memory plan matching `Qwen4DualGpuEngine::init()`."""
         cfg_path = Path(model_dir) / "config.json"
@@ -174,11 +176,22 @@ class Qwen4ModelCodec(BaseModelCodec):
             return None
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         tc = raw.get("text_config", raw)
+        vc = raw.get("vision_config") or {}
 
         world = len(gpu_total_bytes)
+        if world <= 0 or world > 2:
+            return {
+                "ok": False,
+                "error": f"Qwen4-MoE currently supports 1 or 2 GPUs (requested {world}).",
+            }
         num_slots = max(1, min(4, int(max_batch_size)))
         hidden_size = int(tc.get("hidden_size", 2048))
         hc_dim = hidden_size * int(tc.get("hc_num_streams", 4))
+        hc_lowrank = int(tc.get("hc_lowrank", 256))
+        num_experts = int(tc.get("num_experts", 256))
+        moe_inter = int(tc.get("moe_intermediate_size", 512))
+        shared_inter = int(tc.get("shared_expert_intermediate_size", 512))
+        vocab_size = int(tc.get("vocab_size", 248320))
         ple_conv_len = int(tc.get("ple_conv_kernel_size", 4)) * int(
             tc.get("ple_conv_dilation", 3)
         ) - int(tc.get("ple_conv_dilation", 3))
@@ -189,51 +202,325 @@ class Qwen4ModelCodec(BaseModelCodec):
         num_attn = sum(1 for lt in layer_types if lt != "linear_attention")
         if num_gdn == 0 and num_attn == 0:
             num_gdn, num_attn = 30, 10
+        num_layers = num_gdn + num_attn
         draft_dir = str(model_options.get("draft_model_dir", "")).strip()
         use_dflash2 = bool(enable_mtp and draft_dir)
+        dflash_bf16 = str(model_options.get("dflash_bf16", "")).lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         has_builtin_mtp = bool(
             not use_dflash2 and enable_mtp and int(tc.get("mtp_num_hidden_layers", 1)) > 0
         )
         total_kv_layers = num_attn + (1 if has_builtin_mtp else 0)
+        has_vis = bool(enable_vision and bool(vc))
+        vit_depth = int(vc.get("depth", 27)) if has_vis else 0
 
+        # Parse & merge ParallelPlan JSON + CLI overrides (mirrors Qwen4ParallelPlanner).
+        known_comps = {
+            "embed",
+            "ple",
+            "vision",
+            "linear_attn",
+            "full_attn",
+            "moe_routed",
+            "moe_shared",
+            "lm_head",
+            "mtp",
+            "dflash2",
+        }
+        comps: dict[str, Any] = {}
+        if isinstance(parallel_plan, dict):
+            raw_comps = parallel_plan.get("components")
+            if isinstance(raw_comps, dict):
+                comps.update(raw_comps)
+        for ov in parallel_overrides or []:
+            if "=" not in ov:
+                return {"ok": False, "error": f"Invalid --parallel override {ov!r}"}
+            ck, cv = ov.split("=", 1)
+            comps[ck.strip()] = cv.strip()
+        for ck in comps:
+            if ck not in known_comps:
+                return {
+                    "ok": False,
+                    "error": f"Unknown component {ck!r} in ParallelPlan.",
+                }
+
+        def _parse_spec(raw_spec: Any) -> dict[str, Any]:
+            if isinstance(raw_spec, dict):
+                out_d = dict(raw_spec)
+                out_d["mode"] = str(out_d.get("mode", "auto")).strip().lower()
+                if out_d["mode"] == "rep":
+                    out_d["mode"] = "replicated"
+                return out_d
+            s = str(raw_spec).strip()
+            mode_part, _, arg = s.partition(":")
+            m = mode_part.strip().lower()
+            if m == "rep":
+                m = "replicated"
+            arg = arg.strip()
+            res: dict[str, Any] = {"mode": m}
+            if not arg:
+                return res
+            if m == "single":
+                res["ranks"] = [int(arg)]
+            elif m in ("tp", "dp"):
+                res["size"] = int(arg)
+            elif m == "ep":
+                if "," in arg or "+" in arg:
+                    sep = "," if "," in arg else "+"
+                    res["experts_per_rank"] = [int(x.strip()) for x in arg.split(sep)]
+                else:
+                    res["size"] = int(arg)
+            elif m == "pp":
+                if "+" in arg:
+                    sl = [int(x.strip()) for x in arg.split("+")]
+                    res["stage_layers"] = sl
+                    res["stages"] = [[i] for i in range(len(sl))]
+                elif "," in arg:
+                    res["stages"] = [[int(x.strip())] for x in arg.split(",")]
+                else:
+                    res["size"] = int(arg)
+            return res
+
+        def _resolve_tp(name: str, div_a: int, div_b: int) -> tuple[str, int] | dict[str, Any]:
+            spec = _parse_spec(comps[name]) if name in comps else {"mode": "auto"}
+            m = spec["mode"]
+            if m == "auto":
+                m = "tp" if world > 1 else "single"
+                req_tp = world
+            else:
+                req_tp = int(spec.get("tp") or spec.get("size") or 0)
+            if m == "single":
+                if world > 1:
+                    return {"ok": False, "error": f"{name}=single is only valid on 1 GPU."}
+                return "single", 1
+            if m == "replicated":
+                return "replicated", 1
+            if m == "tp":
+                tp = req_tp if req_tp > 0 else world
+                if tp == 1:
+                    return ("replicated" if world > 1 else "single"), 1
+                if tp != world:
+                    return {"ok": False, "error": f"{name} requested tp={tp} on {world} GPU(s)."}
+                if (div_a % tp) != 0 or (div_b % tp) != 0:
+                    return {"ok": False, "error": f"{name} dimensions not divisible by tp={tp}."}
+                return "tp", tp
+            return {"ok": False, "error": f"{name}: unsupported mode {m!r}."}
+
+        # 1. embed / ple
+        embed_spec = _parse_spec(comps["embed"]) if "embed" in comps else {"mode": "auto"}
+        embed_mode = "host_uva" if embed_spec["mode"] == "auto" else embed_spec["mode"]
+        if embed_mode not in ("host_uva", "host_mmap"):
+            return {"ok": False, "error": f"embed supports host_uva/host_mmap (got {embed_mode!r})."}
+        if use_dflash2 and embed_mode != "host_uva":
+            return {"ok": False, "error": "DFlash2 draft requires embed=host_uva."}
+
+        # 2. vision stages
+        vit_layers_per_rank = [0] * world
+        vit_has_patch = [False] * world
+        vit_has_merger = [False] * world
+        vis_summary = "off"
+        if has_vis:
+            vspec = _parse_spec(comps["vision"]) if "vision" in comps else {"mode": "auto"}
+            vm = vspec["mode"]
+            if vm == "auto":
+                vm = "pp" if (world >= 2 and vit_depth >= 2) else "single"
+            if vm == "single":
+                owner = int((vspec.get("ranks") or [0])[0])
+                if owner < 0 or owner >= world:
+                    return {"ok": False, "error": f"vision single rank {owner} out of range."}
+                vit_layers_per_rank[owner] = vit_depth
+                vit_has_patch[owner] = True
+                vit_has_merger[owner] = True
+                vis_summary = f"single:{owner}"
+            elif vm == "pp":
+                if vspec.get("stages"):
+                    sranks = [int(s[0] if isinstance(s, list) else s) for s in vspec["stages"]]
+                else:
+                    nstg = int(vspec.get("size") or world)
+                    sranks = list(range(nstg))
+                if not sranks or any(r < 0 or r >= world for r in sranks):
+                    return {"ok": False, "error": "Invalid vision PP stage ranks."}
+                if vspec.get("stage_layers"):
+                    slayers = [int(x) for x in vspec["stage_layers"]]
+                    if len(slayers) != len(sranks) or sum(slayers) != vit_depth or any(x <= 0 for x in slayers):
+                        return {"ok": False, "error": f"vision stage_layers {slayers} must sum to {vit_depth}."}
+                else:
+                    base, rem = divmod(vit_depth, len(sranks))
+                    slayers = [base + (1 if i < rem else 0) for i in range(len(sranks))]
+                for i, (rk, lc) in enumerate(zip(sranks, slayers)):
+                    vit_layers_per_rank[rk] += lc
+                    if i == 0:
+                        vit_has_patch[rk] = True
+                    if i == len(sranks) - 1:
+                        vit_has_merger[rk] = True
+                vis_summary = (
+                    f"pp{len(sranks)}({'+'.join(str(x) for x in slayers)})"
+                    if len(sranks) > 1
+                    else f"single:{sranks[0]}"
+                )
+            else:
+                return {"ok": False, "error": f"vision supports single/pp (got {vm!r})."}
+
+        # 3. linear_attn, full_attn, lm_head, dflash2
+        gdn_res = _resolve_tp(
+            "linear_attn",
+            int(tc.get("linear_num_key_heads", 16)),
+            int(tc.get("linear_num_value_heads", 32)),
+        )
+        if isinstance(gdn_res, dict):
+            return gdn_res
+        gdn_mode, gdn_tp = gdn_res
+
+        attn_res = _resolve_tp(
+            "full_attn",
+            int(tc.get("num_attention_heads", 16)),
+            int(tc.get("num_key_value_heads", 2)),
+        )
+        if isinstance(attn_res, dict):
+            return attn_res
+        attn_mode, attn_tp = attn_res
+
+        lm_res = _resolve_tp("lm_head", vocab_size, vocab_size)
+        if isinstance(lm_res, dict):
+            return lm_res
+        lm_mode, lm_tp = lm_res
+
+        # 4. moe_routed (uniform EP, asymmetric experts_per_rank, replicated, single)
+        mspec = _parse_spec(comps["moe_routed"]) if "moe_routed" in comps else {"mode": "auto"}
+        mm = mspec["mode"]
+        if mm == "auto":
+            mm = "ep" if world > 1 else "single"
+        if mm == "single":
+            if world > 1:
+                return {"ok": False, "error": "moe_routed=single is only valid on 1 GPU."}
+            experts_per_rank = [num_experts]
+            moe_summary = "single"
+        elif mm == "replicated":
+            experts_per_rank = [num_experts] * world
+            moe_summary = "rep"
+        elif mm == "ep":
+            if mspec.get("experts_per_rank"):
+                experts_per_rank = [int(x) for x in mspec["experts_per_rank"]]
+                if (
+                    len(experts_per_rank) != world
+                    or sum(experts_per_rank) != num_experts
+                    or any(x <= 0 for x in experts_per_rank)
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"moe_routed experts_per_rank {experts_per_rank} must have {world} positive entries summing to {num_experts}.",
+                    }
+            else:
+                ep = int(mspec.get("ep") or mspec.get("size") or world)
+                if ep == 1:
+                    experts_per_rank = [num_experts] * world
+                elif ep != world or (num_experts % ep) != 0:
+                    return {"ok": False, "error": f"Invalid moe_routed ep={ep} on {world} GPU(s)."}
+                else:
+                    experts_per_rank = [num_experts // ep] * world
+            moe_summary = (
+                f"ep{world}({'+'.join(str(x) for x in experts_per_rank)})"
+                if world > 1 and any(x < num_experts for x in experts_per_rank)
+                else ("rep" if world > 1 else "single")
+            )
+        else:
+            return {"ok": False, "error": f"moe_routed supports ep/replicated/single (got {mm!r})."}
+
+        # 5. DFlash2 draft config & sharding
         dflash2_ring_bytes = 0
+        df_layers, df_win, df_hq, df_hkv, df_hd, df_inter = 5, 2048, 16, 2, 128, 6144
+        df_mode, df_tp = "single", 1
         if use_dflash2:
-            df_layers, df_win, df_hkv, df_hd = 5, 2048, 2, 128
             df_cfg_path = Path(draft_dir) / "config.json"
             if df_cfg_path.is_file():
                 try:
                     dc = json.loads(df_cfg_path.read_text(encoding="utf-8"))
                     df_layers = int(dc.get("num_hidden_layers", df_layers))
                     df_win = int(dc.get("sliding_window", df_win))
+                    df_hq = int(dc.get("num_attention_heads", df_hq))
                     df_hkv = int(dc.get("num_key_value_heads", df_hkv))
                     df_hd = int(dc.get("head_dim", df_hd))
+                    df_inter = int(dc.get("intermediate_size", df_inter))
                 except Exception:
                     pass
-            df_hkv_l = max(1, df_hkv // world)
+            df_res = _resolve_tp("dflash2", df_hkv, df_inter)
+            if isinstance(df_res, dict):
+                return df_res
+            df_mode, df_tp = df_res
+            df_hkv_l = max(1, df_hkv // df_tp)
             dflash2_ring_bytes = df_layers * 2 * df_win * df_hkv_l * df_hd * 2
 
-        hk_l = int(tc.get("linear_num_key_heads", 16)) // world
-        hv_l = int(tc.get("linear_num_value_heads", 32)) // world
+        def _fmt_tp(m: str, sz: int) -> str:
+            return f"tp{sz}" if m == "tp" else ("rep" if m == "replicated" else "single")
+
+        parallel_summary = (
+            f"embed={embed_mode} ple=host_mmap vision={vis_summary} "
+            f"gdn={_fmt_tp(gdn_mode, gdn_tp)} attn={_fmt_tp(attn_mode, attn_tp)} "
+            f"moe={moe_summary} shared=rep lm_head={_fmt_tp(lm_mode, lm_tp)}"
+            + (
+                f" dflash2={_fmt_tp(df_mode, df_tp)}"
+                if use_dflash2
+                else (" mtp=builtin" if has_builtin_mtp else "")
+            )
+        )
+
+        hk_l = int(tc.get("linear_num_key_heads", 16)) // gdn_tp
+        hv_l = int(tc.get("linear_num_value_heads", 32)) // gdn_tp
         kd = int(tc.get("linear_key_head_dim", 128))
         dqkv_l = (2 * hk_l + hv_l) * kd
-        hkv_l = int(tc.get("num_key_value_heads", 2)) // world
+        hq_l = int(tc.get("num_attention_heads", 16)) // attn_tp
+        hkv_l = int(tc.get("num_key_value_heads", 2)) // attn_tp
         head_dim = int(tc.get("head_dim", 256))
+        vocab_l = vocab_size // lm_tp
 
-        # Fixed per-GPU allocations matching runner.cu Phase 1:
-        # Weight arena (10.75 GiB TP2 / 21.5 GiB 1-GPU), fixed scratch (384 MiB),
-        # CUDA context + comm buffers (~360 MiB), plus 2-GPU pipeline-split ViT
-        # (~600 MiB/GPU on 2 GPUs, or ~1060 MiB on 1 GPU).
-        weight_arena = (11008 * _MIB) if world >= 2 else (22016 * _MIB)
-        fixed_scratch = 384 * _MIB
+        # Per-GPU fixed weight & ViT estimation matching `estimate_rank_weight_arena_bytes`.
+        def _align64m(b: int) -> int:
+            return ((b + 64 * _MIB - 1) // (64 * _MIB)) * (64 * _MIB)
+
+        common_w = (
+            (hc_dim * hidden_size + hidden_size * hidden_size)
+            + num_layers * 2 * (hc_lowrank * hc_dim * 2)
+            + num_gdn * ((2 * hk_l * kd + 2 * hv_l * kd + 2 * hv_l) * hidden_size + hidden_size * hv_l * kd)
+            + num_attn * ((2 * hq_l + 2 * hkv_l) * head_dim * hidden_size + hidden_size * hq_l * head_dim + 640 * hidden_size)
+            + num_layers * (num_experts * hidden_size * 2 + 3 * shared_inter * hidden_size)
+            + (vocab_l * hidden_size + vocab_l * (64 * 16 + 32 * 2))
+        )
+        nvfp4_per_exp_all_layers = num_layers * (
+            2 * moe_inter * (hidden_size // 2 + hidden_size // 16)
+            + hidden_size * (moe_inter // 2 + moe_inter // 16)
+        )
+        mtp_per_exp = (2 * moe_inter * hidden_size + hidden_size * moe_inter) if has_builtin_mtp else 0
+        df_bytes = 0
+        if use_dflash2:
+            df_bpe = 2 if dflash_bf16 else 1
+            df_ql = (df_hq // df_tp) * df_hd
+            df_kvl = (df_hkv // df_tp) * df_hd
+            df_il = df_inter // df_tp
+            df_bytes = df_bpe * (
+                hidden_size * 5 * hidden_size
+                + df_layers * ((df_ql + 2 * df_kvl) * hidden_size + hidden_size * df_ql + 3 * df_il * hidden_size)
+            )
+
+        vit_D = int(vc.get("hidden_size", 1152))
+        vit_I = int(vc.get("intermediate_size", 4304))
+        vit_block_b = (4 * vit_D * vit_D + 2 * vit_D * vit_I) * 2
+        vit_patch_b = (vit_D * 1536 + 2304 * vit_D) * 2
+        vit_merger_b = (4608 * 4608 + hidden_size * 4608) * 2
+        vit_scratch_b = 180 * _MIB
+
+        lm_extra_scr = (64 * _MIB) if (lm_tp == 1 and world > 1) else 0
+        fixed_scratch = (432 * _MIB if use_dflash2 else 384 * _MIB) + lm_extra_scr
         cuda_ctx_comm = 360 * _MIB
-        has_vis = bool(enable_vision and "vision_config" in raw)
-        vit_per_gpu = (600 * _MIB if world >= 2 else 1060 * _MIB) if has_vis else 0
         runtime_headroom = (512 * _MIB) if use_cuda_graph else (192 * _MIB)
 
         gpu_kv_budget = 1 << 62
         min_total = min(gpu_total_bytes)
         min_target = 1 << 62
         max_fixed = 0
+        per_gpu_fixed: list[int] = []
         for r, total_b in enumerate(gpu_total_bytes):
             if r < len(max_vram_bytes_per_gpu) and max_vram_bytes_per_gpu[r] > 0:
                 target_b = min(total_b, max_vram_bytes_per_gpu[r])
@@ -242,7 +529,20 @@ class Qwen4ModelCodec(BaseModelCodec):
             else:
                 util = max(0.10, min(0.98, float(gpu_memory_utilization)))
                 target_b = int(total_b * util)
-            fixed_r = weight_arena + fixed_scratch + cuda_ctx_comm + vit_per_gpu
+            e_r = experts_per_rank[r]
+            weight_r = _align64m(
+                common_w + e_r * (nvfp4_per_exp_all_layers + mtp_per_exp) + df_bytes + 320 * _MIB
+            )
+            vit_r = 0
+            if vit_layers_per_rank[r] > 0:
+                vit_r = (
+                    vit_layers_per_rank[r] * vit_block_b
+                    + (vit_patch_b if vit_has_patch[r] else 0)
+                    + (vit_merger_b if vit_has_merger[r] else 0)
+                    + vit_scratch_b
+                )
+            fixed_r = weight_r + fixed_scratch + cuda_ctx_comm + vit_r
+            per_gpu_fixed.append(fixed_r)
             min_target = min(min_target, target_b)
             max_fixed = max(max_fixed, fixed_r)
             avail_r = target_b - fixed_r - runtime_headroom
@@ -400,6 +700,8 @@ class Qwen4ModelCodec(BaseModelCodec):
             "ok": True,
             "model_type": "qwen4_moe",
             "world_size": world,
+            "parallel_plan_summary": parallel_summary,
+            "per_gpu_fixed_est_bytes": per_gpu_fixed,
             "gpu_total_bytes_min": min_total,
             "gpu_target_bytes_min": min_target,
             "gpu_fixed_est_max": max_fixed,

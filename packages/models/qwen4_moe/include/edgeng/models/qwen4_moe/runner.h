@@ -18,6 +18,7 @@
 #include "edgeng/memory/arena.h"
 #include "edgeng/models/qwen4_moe/config.h"
 #include "edgeng/models/qwen4_moe/dflash2.h"
+#include "edgeng/models/qwen4_moe/parallel_plan.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
 #include "edgeng/models/qwen4_moe/prefix_cache.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
@@ -26,6 +27,7 @@
 #include "edgeng/runtime/graph_pool.h"
 #include "edgeng/runtime/worker_group.h"
 #include "edgeng/spi/comm.h"
+#include "edgeng/spi/parallel.h"
 #include "edgeng/spi/serving_engine.h"
 #include "edgeng/spi/types.h"
 
@@ -72,6 +74,7 @@ struct Qwen4EngineConfig {
   int32_t max_gpu_kv_pages_override = 0; // 0 = use full VRAM budget
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
+  ParallelPlan parallel_plan; // Empty => Qwen4ParallelPlanner auto-plan
 };
 
 struct Qwen4StepStats {
@@ -223,14 +226,18 @@ public:
   bool has_vision() const { return has_vision_; }
   bool has_prefix_cache() const { return has_prefix_cache_; }
   const Qwen4MemoryPlan &memory_plan() const { return mem_plan_; }
+  const Qwen4ResolvedParallelPlan &parallel_plan() const {
+    return parallel_plan_;
+  }
+  const std::string &parallel_plan_summary() const {
+    return parallel_plan_.summary;
+  }
   int32_t effective_max_seq_len() const {
     return mem_plan_.effective_max_seq_len;
   }
   int32_t available_kv_pages() const;
   Qwen4PrefixCacheStats prefix_cache_stats() const;
-  CommBackendKind comm_backend() const {
-    return comm_ ? comm_->active_kind() : CommBackendKind::Unknown;
-  }
+  CommBackendKind comm_backend() const;
   size_t weight_bytes_used(int rank) const;
   size_t scratch_bytes_used(int rank) const;
   size_t vision_weight_bytes_used(int rank = -1) const;
@@ -308,7 +315,9 @@ private:
   bool has_vision_ = false;
   bool has_prefix_cache_ = false;
   uint64_t rng_state_ = 0x517CC1B727220A95ULL;
-  std::unique_ptr<ICommunicator> comm_;
+  DeviceMesh device_mesh_;
+  Qwen4ResolvedParallelPlan parallel_plan_;
+  CommGroupManager comm_groups_;
 };
 
 // Registers the `"qwen4_moe"` plugin in `ModelFactoryRegistry`.

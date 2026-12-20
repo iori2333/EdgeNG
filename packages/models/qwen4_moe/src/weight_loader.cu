@@ -258,14 +258,10 @@ public:
 
   Status load_full_attn(const SafetensorsArchive &arch,
                         const std::string &attn_pfx, const Qwen4Config &cfg,
-                        int32_t rank, int32_t world_size,
-                        Qwen4FullAttnLayerWeights &out) {
+                        int32_t hq_start, int32_t hq_l, int32_t hkv_start,
+                        int32_t hkv_l, Qwen4FullAttnLayerWeights &out) {
     const int32_t H = cfg.hidden_size;
     const int32_t D = cfg.head_dim;
-    const int32_t hq_l = cfg.num_attention_heads / world_size;
-    const int32_t hkv_l = cfg.num_key_value_heads / world_size;
-    const int32_t hq_start = rank * hq_l;
-    const int32_t hkv_start = rank * hkv_l;
 
     const SafetensorInfo *qt = arch.find(attn_pfx + "q_proj.weight");
     const SafetensorInfo *kt = arch.find(attn_pfx + "k_proj.weight");
@@ -464,31 +460,45 @@ private:
 } // namespace
 
 Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
-                               const Qwen4Config &cfg, int32_t rank,
-                               int32_t world_size, int32_t device_id,
+                               const Qwen4Config &cfg,
+                               const Qwen4RankShardDesc &desc,
                                StaticArena &weight_arena, Qwen4RankWeights &out,
                                cudaStream_t stream, bool load_builtin_mtp) {
-  if (world_size <= 0 || rank < 0 || rank >= world_size ||
-      (cfg.num_experts % world_size) != 0 ||
-      (cfg.num_key_value_heads % world_size) != 0 ||
-      (cfg.linear_num_key_heads % world_size) != 0 ||
-      (cfg.vocab_size % world_size) != 0) {
-    return Status::error(-1,
-                         "Unsupported world_size for Qwen4 Plan B sharding");
+  if (desc.world_size <= 0 || desc.rank < 0 || desc.rank >= desc.world_size ||
+      desc.expert_begin < 0 || desc.expert_count <= 0 ||
+      desc.expert_begin + desc.expert_count > cfg.num_experts ||
+      desc.attn_q_head_begin < 0 || desc.attn_q_head_count <= 0 ||
+      desc.attn_q_head_begin + desc.attn_q_head_count >
+          cfg.num_attention_heads ||
+      desc.attn_kv_head_begin < 0 || desc.attn_kv_head_count <= 0 ||
+      desc.attn_kv_head_begin + desc.attn_kv_head_count >
+          cfg.num_key_value_heads ||
+      desc.gdn_k_head_begin < 0 || desc.gdn_k_head_count <= 0 ||
+      desc.gdn_k_head_begin + desc.gdn_k_head_count >
+          cfg.linear_num_key_heads ||
+      desc.gdn_v_head_begin < 0 || desc.gdn_v_head_count <= 0 ||
+      desc.gdn_v_head_begin + desc.gdn_v_head_count >
+          cfg.linear_num_value_heads ||
+      desc.vocab_begin < 0 || desc.vocab_count <= 0 ||
+      desc.vocab_begin + desc.vocab_count > cfg.vocab_size) {
+    return Status::error(-1, "Invalid Qwen4RankShardDesc slice ranges");
   }
 
+  const int32_t device_id = desc.device_id;
   CudaDeviceGuard guard(device_id);
   out = Qwen4RankWeights{};
-  out.rank = rank;
-  out.world_size = world_size;
+  out.rank = desc.rank;
+  out.world_size = desc.world_size;
   out.device_id = device_id;
-  out.vocab_local = cfg.vocab_size / world_size;
-  out.vocab_start = rank * out.vocab_local;
+  out.vocab_start = desc.vocab_begin;
+  out.vocab_local = desc.vocab_count;
+  out.expert_start = desc.expert_begin;
+  out.expert_local = desc.expert_count;
 
   const int32_t H = cfg.hidden_size;
   const int32_t hc_dim = cfg.hc_hidden_size();
-  const int32_t e_local = cfg.num_experts / world_size;
-  const int32_t e_start = rank * e_local;
+  const int32_t e_local = desc.expert_count;
+  const int32_t e_start = desc.expert_begin;
 
   StagingLoader loader(device_id, weight_arena, stream);
   const size_t max_nvfp4_w =
@@ -549,7 +559,7 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
     if (!st.is_ok())
       return st;
 
-    // 3. Attention or GDN sublayer (TP2 sharded!).
+    // 3. Attention or GDN sublayer (sliced per RankShardDesc).
     if (lw.type == LayerType::LinearAttention) {
       lw.gdn_idx = gdn_counter++;
       const std::string gpfx = lpfx + "linear_attn.";
@@ -557,9 +567,13 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
           cfg.linear_num_key_heads * cfg.linear_key_head_dim;
       const int32_t dv_full =
           cfg.linear_num_value_heads * cfg.linear_value_head_dim;
-      const int32_t dk_l = dk_full / world_size;
-      const int32_t dv_l = dv_full / world_size;
-      const int32_t hv_l = cfg.linear_num_value_heads / world_size;
+      const int32_t dk_start = desc.gdn_k_head_begin * cfg.linear_key_head_dim;
+      const int32_t dk_l = desc.gdn_k_head_count * cfg.linear_key_head_dim;
+      const int32_t dv_start =
+          desc.gdn_v_head_begin * cfg.linear_value_head_dim;
+      const int32_t dv_l = desc.gdn_v_head_count * cfg.linear_value_head_dim;
+      const int32_t hv_start = desc.gdn_v_head_begin;
+      const int32_t hv_l = desc.gdn_v_head_count;
 
       const SafetensorInfo *qkv_t = archive.find(gpfx + "in_proj_qkv.weight");
       const SafetensorInfo *z_t = archive.find(gpfx + "in_proj_z.weight");
@@ -584,12 +598,12 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
                     static_cast<size_t>(nr) * H * 2);
         off += static_cast<size_t>(nr) * H;
       };
-      append_rows(qkv_s, rank * dk_l, dk_l);
-      append_rows(qkv_s, dk_full + rank * dk_l, dk_l);
-      append_rows(qkv_s, 2 * dk_full + rank * dv_l, dv_l);
-      append_rows(z_s, rank * dv_l, dv_l);
-      append_rows(a_s, rank * hv_l, hv_l);
-      append_rows(b_s, rank * hv_l, hv_l);
+      append_rows(qkv_s, dk_start, dk_l);
+      append_rows(qkv_s, dk_full + dk_start, dk_l);
+      append_rows(qkv_s, 2 * dk_full + dv_start, dv_l);
+      append_rows(z_s, dv_start, dv_l);
+      append_rows(a_s, hv_start, hv_l);
+      append_rows(b_s, hv_start, hv_l);
 
       st = loader.load_int8_linear_from_host(hs.data(), fused_n, H,
                                              lw.gdn.qkvzab_proj);
@@ -604,13 +618,13 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
       const auto *cw_s = reinterpret_cast<const uint16_t *>(cw_t->data);
       const int32_t dqkv_l = 2 * dk_l + dv_l;
       hs.resize(static_cast<size_t>(dqkv_l) * 4);
-      std::memcpy(hs.data(), cw_s + static_cast<size_t>(rank * dk_l) * 4,
+      std::memcpy(hs.data(), cw_s + static_cast<size_t>(dk_start) * 4,
                   static_cast<size_t>(dk_l) * 8);
       std::memcpy(hs.data() + static_cast<size_t>(dk_l) * 4,
-                  cw_s + static_cast<size_t>(dk_full + rank * dk_l) * 4,
+                  cw_s + static_cast<size_t>(dk_full + dk_start) * 4,
                   static_cast<size_t>(dk_l) * 8);
       std::memcpy(hs.data() + static_cast<size_t>(2 * dk_l) * 4,
-                  cw_s + static_cast<size_t>(2 * dk_full + rank * dv_l) * 4,
+                  cw_s + static_cast<size_t>(2 * dk_full + dv_start) * 4,
                   static_cast<size_t>(dv_l) * 8);
       st = loader.copy_bf16_to_arena(hs.data(), static_cast<size_t>(dqkv_l) * 4,
                                      lw.gdn.conv1d_w);
@@ -626,20 +640,20 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
       std::vector<float> a_log_f32(static_cast<size_t>(hv_l));
       if (al_t->dtype == DType::FP32) {
         std::memcpy(a_log_f32.data(),
-                    reinterpret_cast<const float *>(al_t->data) + rank * hv_l,
+                    reinterpret_cast<const float *>(al_t->data) + hv_start,
                     static_cast<size_t>(hv_l) * 4);
       } else {
         const auto *al_bf = reinterpret_cast<const uint16_t *>(al_t->data);
         for (int32_t i = 0; i < hv_l; ++i) {
           a_log_f32[static_cast<size_t>(i)] =
-              bf16_bits_to_f32(al_bf[rank * hv_l + i]);
+              bf16_bits_to_f32(al_bf[hv_start + i]);
         }
       }
       st = loader.copy_f32_to_arena(a_log_f32.data(), hv_l, lw.gdn.A_log);
       if (!st.is_ok())
         return st;
       st = loader.copy_bf16_to_arena(
-          reinterpret_cast<const uint16_t *>(dt_t->data) + rank * hv_l, hv_l,
+          reinterpret_cast<const uint16_t *>(dt_t->data) + hv_start, hv_l,
           lw.gdn.dt_bias);
       if (!st.is_ok())
         return st;
@@ -651,14 +665,16 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
         return st;
 
       st = loader.load_int8_linear_col_shard(archive, gpfx + "out_proj.weight",
-                                             H, dv_full, rank * dv_l, dv_l,
+                                             H, dv_full, dv_start, dv_l,
                                              lw.gdn.out_proj);
       if (!st.is_ok())
         return st;
     } else {
       lw.attn_idx = attn_counter++;
-      st = loader.load_full_attn(archive, lpfx + "self_attn.", cfg, rank,
-                                 world_size, lw.attn);
+      st = loader.load_full_attn(archive, lpfx + "self_attn.", cfg,
+                                 desc.attn_q_head_begin, desc.attn_q_head_count,
+                                 desc.attn_kv_head_begin,
+                                 desc.attn_kv_head_count, lw.attn);
       if (!st.is_ok())
         return st;
     }
@@ -723,8 +739,10 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
                                     hc_dim, cfg.hc_lowrank, out.mtp.attn_hc);
     if (!st.is_ok())
       return st;
-    st = loader.load_full_attn(archive, "mtp.layers.0.self_attn.", cfg, rank,
-                               world_size, out.mtp.attn);
+    st = loader.load_full_attn(archive, "mtp.layers.0.self_attn.", cfg,
+                               desc.attn_q_head_begin, desc.attn_q_head_count,
+                               desc.attn_kv_head_begin, desc.attn_kv_head_count,
+                               out.mtp.attn);
     if (!st.is_ok())
       return st;
     st = loader.load_gated_residual(archive,
@@ -775,6 +793,47 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
 
   EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
   return Status::ok();
+}
+
+Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
+                               const Qwen4Config &cfg, int32_t rank,
+                               int32_t world_size, int32_t device_id,
+                               StaticArena &weight_arena, Qwen4RankWeights &out,
+                               cudaStream_t stream, bool load_builtin_mtp) {
+  if (world_size <= 0 || rank < 0 || rank >= world_size ||
+      (cfg.num_experts % world_size) != 0 ||
+      (cfg.num_key_value_heads % world_size) != 0 ||
+      (cfg.linear_num_key_heads % world_size) != 0 ||
+      (cfg.vocab_size % world_size) != 0) {
+    return Status::error(-1,
+                         "Unsupported world_size for Qwen4 Plan B sharding");
+  }
+  Qwen4RankShardDesc desc;
+  desc.rank = rank;
+  desc.world_size = world_size;
+  desc.device_id = device_id;
+  desc.gdn_tp_rank = rank;
+  desc.gdn_tp_size = world_size;
+  desc.gdn_k_head_count = cfg.linear_num_key_heads / world_size;
+  desc.gdn_k_head_begin = rank * desc.gdn_k_head_count;
+  desc.gdn_v_head_count = cfg.linear_num_value_heads / world_size;
+  desc.gdn_v_head_begin = rank * desc.gdn_v_head_count;
+  desc.attn_tp_rank = rank;
+  desc.attn_tp_size = world_size;
+  desc.attn_q_head_count = cfg.num_attention_heads / world_size;
+  desc.attn_q_head_begin = rank * desc.attn_q_head_count;
+  desc.attn_kv_head_count = cfg.num_key_value_heads / world_size;
+  desc.attn_kv_head_begin = rank * desc.attn_kv_head_count;
+  desc.moe_ep_rank = rank;
+  desc.moe_ep_size = world_size;
+  desc.expert_count = cfg.num_experts / world_size;
+  desc.expert_begin = rank * desc.expert_count;
+  desc.lm_tp_rank = rank;
+  desc.lm_tp_size = world_size;
+  desc.vocab_count = cfg.vocab_size / world_size;
+  desc.vocab_begin = rank * desc.vocab_count;
+  return load_qwen4_rank_weights(archive, cfg, desc, weight_arena, out, stream,
+                                 load_builtin_mtp);
 }
 
 } // namespace edgeng::models::qwen4_moe

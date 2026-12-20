@@ -511,13 +511,12 @@ struct Qwen4VisionEncoder::Impl {
   };
 
   int32_t max_patches = 6400;
-  int32_t num_stages = 1;
-  int32_t split_layer = 27; // Stage 0 owns [0, split_layer); Stage 1 owns rest.
-  StageState stages[2];
-  uint16_t *h_stage_handoff = nullptr; // Pinned [max_patches, D] for 2-GPU pipe
+  std::vector<Qwen4VisionStageSpec> stage_specs;
+  std::vector<std::unique_ptr<StageState>> stages;
+  uint16_t *h_stage_handoff = nullptr; // Pinned [max_patches, D] for PP relay
 
-  // Weights (stage 0: patch/pos + blocks[0..split_layer-1];
-  //          final stage: blocks[split_layer..depth-1] + merger).
+  // Weights (stage 0: patch/pos; each stage owns its [layer_begin, +count);
+  //          final stage: PatchMerger).
   __nv_bfloat16 *patch_w = nullptr;   // [1152, 1536]
   __nv_bfloat16 *patch_b = nullptr;   // [1152]
   __nv_bfloat16 *pos_embed = nullptr; // [2304, 1152]
@@ -540,9 +539,11 @@ struct Qwen4VisionEncoder::Impl {
       cudaFreeHost(h_stage_handoff);
       h_stage_handoff = nullptr;
     }
-    for (int i = 0; i < num_stages; ++i) {
-      stages[i].release();
+    for (auto &stg : stages) {
+      if (stg)
+        stg->release();
     }
+    stages.clear();
   }
 
   Status run_block(StageState &st_s, const VitBlockWeights &bw, int32_t N,
@@ -601,22 +602,35 @@ struct Qwen4VisionEncoder::Impl {
 Qwen4VisionEncoder::Qwen4VisionEncoder() = default;
 Qwen4VisionEncoder::~Qwen4VisionEncoder() = default;
 
-Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
-                                const Qwen4VisionConfig &cfg, int device_id,
-                                int32_t max_patches, int secondary_device_id) {
+Status Qwen4VisionEncoder::init_stages(
+    const SafetensorsArchive &archive, const Qwen4VisionConfig &cfg,
+    const std::vector<Qwen4VisionStageSpec> &stage_specs, int32_t max_patches) {
   cfg_ = cfg;
   initialized_ = false;
   if (!archive.has("model.visual.patch_embed.proj.weight")) {
     return Status::ok(); // Text-only checkpoint (no vision tower).
   }
+  if (stage_specs.empty()) {
+    return Status::error(-1, "Qwen4VisionEncoder: empty stage_specs");
+  }
+
+  int32_t total_layers = 0;
+  for (const auto &sp : stage_specs) {
+    if (sp.layer_begin != total_layers || sp.layer_count <= 0) {
+      return Status::error(-1,
+                           "Qwen4VisionEncoder: non-contiguous or empty stage");
+    }
+    total_layers += sp.layer_count;
+  }
+  if (total_layers != cfg_.depth) {
+    return Status::error(-1,
+                         "Qwen4VisionEncoder: stage layer sum != vision depth");
+  }
 
   impl_ = std::make_unique<Impl>();
   impl_->max_patches = max_patches;
-
-  const bool dual_pipe = (secondary_device_id >= 0 &&
-                          secondary_device_id != device_id && cfg_.depth >= 2);
-  impl_->num_stages = dual_pipe ? 2 : 1;
-  impl_->split_layer = dual_pipe ? ((cfg_.depth + 1) / 2) : cfg_.depth;
+  impl_->stage_specs = stage_specs;
+  const int32_t n_stg = static_cast<int32_t>(stage_specs.size());
 
   const size_t D = static_cast<size_t>(cfg_.hidden_size);
   const size_t I = static_cast<size_t>(cfg_.intermediate_size);
@@ -639,23 +653,24 @@ Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
                               tbytes(out_H);
   constexpr size_t kArenaMargin = 4ULL * 1024 * 1024;
 
-  const size_t s0_w_bytes =
-      patch_bytes + static_cast<size_t>(impl_->split_layer) * block_bytes +
-      (dual_pipe ? 0 : merger_bytes) + kArenaMargin;
-  auto st =
-      impl_->stages[0].init_runtime(device_id, s0_w_bytes, max_patches, cfg_);
-  if (!st.is_ok())
-    return st;
-
-  if (dual_pipe) {
-    const size_t s1_blocks =
-        static_cast<size_t>(cfg_.depth - impl_->split_layer);
-    const size_t s1_w_bytes =
-        s1_blocks * block_bytes + merger_bytes + kArenaMargin;
-    st = impl_->stages[1].init_runtime(secondary_device_id, s1_w_bytes,
-                                       max_patches, cfg_);
+  impl_->stages.resize(static_cast<size_t>(n_stg));
+  for (int32_t si = 0; si < n_stg; ++si) {
+    const auto &sp = stage_specs[static_cast<size_t>(si)];
+    size_t w_bytes =
+        static_cast<size_t>(sp.layer_count) * block_bytes + kArenaMargin;
+    if (si == 0)
+      w_bytes += patch_bytes;
+    if (si == n_stg - 1)
+      w_bytes += merger_bytes;
+    impl_->stages[static_cast<size_t>(si)] =
+        std::make_unique<Impl::StageState>();
+    auto st = impl_->stages[static_cast<size_t>(si)]->init_runtime(
+        sp.device_id, w_bytes, max_patches, cfg_);
     if (!st.is_ok())
       return st;
+  }
+
+  if (n_stg > 1) {
     EDGENG_CUDA_CHECK(
         cudaHostAlloc(&impl_->h_stage_handoff,
                       static_cast<size_t>(max_patches) * D * sizeof(uint16_t),
@@ -663,8 +678,9 @@ Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
   }
 
   // Load Stage 0 patch/pos embeddings.
+  Status st;
   {
-    auto &s0 = impl_->stages[0];
+    auto &s0 = *impl_->stages[0];
     CudaDeviceGuard guard(s0.device_id);
     st = s0.load_bf16(archive, "model.visual.patch_embed.proj.weight", D * Pin,
                       impl_->patch_w);
@@ -681,55 +697,59 @@ Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
       return st;
   }
 
-  // Load 27 ViT blocks across Stage 0 [0, split_layer) and Stage 1
-  // [split_layer, depth).
+  // Load ViT blocks onto their assigned pipeline stages.
   impl_->blocks.resize(static_cast<size_t>(cfg_.depth));
-  for (int32_t b = 0; b < cfg_.depth; ++b) {
-    auto &stg = impl_->stages[(b < impl_->split_layer) ? 0 : 1];
+  for (int32_t si = 0; si < n_stg; ++si) {
+    auto &stg = *impl_->stages[static_cast<size_t>(si)];
+    const auto &sp = stage_specs[static_cast<size_t>(si)];
     CudaDeviceGuard guard(stg.device_id);
-    const std::string bp = "model.visual.blocks." + std::to_string(b) + ".";
-    auto &bw = impl_->blocks[static_cast<size_t>(b)];
-    st = stg.load_bf16(archive, bp + "norm1.weight", D, bw.norm1_w);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "norm1.bias", D, bw.norm1_b);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "attn.qkv.weight", 3 * D * D, bw.qkv_w);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "attn.qkv.bias", 3 * D, bw.qkv_b);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "attn.proj.weight", D * D, bw.proj_w);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "attn.proj.bias", D, bw.proj_b);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "norm2.weight", D, bw.norm2_w);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "norm2.bias", D, bw.norm2_b);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "mlp.linear_fc1.weight", I * D, bw.fc1_w);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "mlp.linear_fc1.bias", I, bw.fc1_b);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "mlp.linear_fc2.weight", D * I, bw.fc2_w);
-    if (!st.is_ok())
-      return st;
-    st = stg.load_bf16(archive, bp + "mlp.linear_fc2.bias", D, bw.fc2_b);
-    if (!st.is_ok())
-      return st;
+    for (int32_t b = sp.layer_begin; b < sp.layer_begin + sp.layer_count; ++b) {
+      const std::string bp = "model.visual.blocks." + std::to_string(b) + ".";
+      auto &bw = impl_->blocks[static_cast<size_t>(b)];
+      st = stg.load_bf16(archive, bp + "norm1.weight", D, bw.norm1_w);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "norm1.bias", D, bw.norm1_b);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "attn.qkv.weight", 3 * D * D, bw.qkv_w);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "attn.qkv.bias", 3 * D, bw.qkv_b);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "attn.proj.weight", D * D, bw.proj_w);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "attn.proj.bias", D, bw.proj_b);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "norm2.weight", D, bw.norm2_w);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "norm2.bias", D, bw.norm2_b);
+      if (!st.is_ok())
+        return st;
+      st =
+          stg.load_bf16(archive, bp + "mlp.linear_fc1.weight", I * D, bw.fc1_w);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "mlp.linear_fc1.bias", I, bw.fc1_b);
+      if (!st.is_ok())
+        return st;
+      st =
+          stg.load_bf16(archive, bp + "mlp.linear_fc2.weight", D * I, bw.fc2_w);
+      if (!st.is_ok())
+        return st;
+      st = stg.load_bf16(archive, bp + "mlp.linear_fc2.bias", D, bw.fc2_b);
+      if (!st.is_ok())
+        return st;
+    }
   }
 
-  // Load PatchMerger on final stage (Stage 1 if 2-GPU, else Stage 0).
+  // Load PatchMerger on final stage.
   {
-    auto &sf = impl_->stages[impl_->num_stages - 1];
+    auto &sf = *impl_->stages[static_cast<size_t>(n_stg - 1)];
     CudaDeviceGuard guard(sf.device_id);
     st = sf.load_bf16(archive, "model.visual.merger.norm.weight", D,
                       impl_->merger_norm_w);
@@ -757,12 +777,29 @@ Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
       return st;
   }
 
-  for (int i = 0; i < impl_->num_stages; ++i) {
-    CudaDeviceGuard guard(impl_->stages[i].device_id);
-    EDGENG_CUDA_CHECK(cudaStreamSynchronize(impl_->stages[i].stream));
+  for (int32_t si = 0; si < n_stg; ++si) {
+    CudaDeviceGuard guard(impl_->stages[static_cast<size_t>(si)]->device_id);
+    EDGENG_CUDA_CHECK(
+        cudaStreamSynchronize(impl_->stages[static_cast<size_t>(si)]->stream));
   }
   initialized_ = true;
   return Status::ok();
+}
+
+Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
+                                const Qwen4VisionConfig &cfg, int device_id,
+                                int32_t max_patches, int secondary_device_id) {
+  std::vector<Qwen4VisionStageSpec> specs;
+  const bool dual_pipe = (secondary_device_id >= 0 &&
+                          secondary_device_id != device_id && cfg.depth >= 2);
+  if (dual_pipe) {
+    const int32_t split = (cfg.depth + 1) / 2;
+    specs.push_back({0, device_id, 0, split});
+    specs.push_back({1, secondary_device_id, split, cfg.depth - split});
+  } else {
+    specs.push_back({0, device_id, 0, cfg.depth});
+  }
+  return init_stages(archive, cfg, specs, max_patches);
 }
 
 Status Qwen4VisionEncoder::encode_image(const uint16_t *pixels_bf16,
@@ -802,81 +839,70 @@ Status Qwen4VisionEncoder::encode_image(const uint16_t *pixels_bf16,
   const float attn_scale =
       1.0f / std::sqrt(static_cast<float>(cfg_.head_dim()));
 
-  // Stage 0 (GPU 0): PatchEmbed + PosEmbed + blocks[0 .. split_layer - 1]
-  {
-    auto &s0 = impl_->stages[0];
-    CudaDeviceGuard guard(s0.device_id);
-    cudaStream_t s = s0.stream;
-    EDGENG_CUDA_CHECK(
-        cudaMemcpyAsync(s0.d_pixels, pixels_bf16,
-                        static_cast<size_t>(N) * Pin * sizeof(uint16_t),
-                        cudaMemcpyHostToDevice, s));
-    auto st = s0.gemm_nt(s0.d_pixels, impl_->patch_w, s0.d_x, N, D, Pin);
-    if (!st.is_ok())
-      return st;
-    vit_add_bias_and_pos_embed_kernel<<<N, 256, 0, s>>>(
-        s0.d_x, impl_->patch_b, impl_->pos_embed, H_p, W_p, D);
-    EDGENG_CUDA_CHECK(cudaGetLastError());
+  const int32_t n_stg = static_cast<int32_t>(impl_->stages.size());
+  for (int32_t si = 0; si < n_stg; ++si) {
+    auto &stg = *impl_->stages[static_cast<size_t>(si)];
+    const auto &sp = impl_->stage_specs[static_cast<size_t>(si)];
+    CudaDeviceGuard guard(stg.device_id);
+    cudaStream_t s = stg.stream;
 
-    for (int32_t b = 0; b < impl_->split_layer; ++b) {
-      st = impl_->run_block(s0, impl_->blocks[static_cast<size_t>(b)], N, H_p,
-                            W_p, cfg_, attn_scale);
+    if (si == 0) {
+      EDGENG_CUDA_CHECK(
+          cudaMemcpyAsync(stg.d_pixels, pixels_bf16,
+                          static_cast<size_t>(N) * Pin * sizeof(uint16_t),
+                          cudaMemcpyHostToDevice, s));
+      auto st = stg.gemm_nt(stg.d_pixels, impl_->patch_w, stg.d_x, N, D, Pin);
+      if (!st.is_ok())
+        return st;
+      vit_add_bias_and_pos_embed_kernel<<<N, 256, 0, s>>>(
+          stg.d_x, impl_->patch_b, impl_->pos_embed, H_p, W_p, D);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+    } else {
+      EDGENG_CUDA_CHECK(
+          cudaMemcpyAsync(stg.d_x, impl_->h_stage_handoff,
+                          static_cast<size_t>(N) * D * sizeof(uint16_t),
+                          cudaMemcpyHostToDevice, s));
+    }
+
+    for (int32_t b = sp.layer_begin; b < sp.layer_begin + sp.layer_count; ++b) {
+      auto st = impl_->run_block(stg, impl_->blocks[static_cast<size_t>(b)], N,
+                                 H_p, W_p, cfg_, attn_scale);
       if (!st.is_ok())
         return st;
     }
 
-    if (impl_->num_stages == 2) {
+    if (si + 1 < n_stg) {
       EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(impl_->h_stage_handoff, s0.d_x,
+          cudaMemcpyAsync(impl_->h_stage_handoff, stg.d_x,
                           static_cast<size_t>(N) * D * sizeof(uint16_t),
                           cudaMemcpyDeviceToHost, s));
       EDGENG_CUDA_CHECK(cudaStreamSynchronize(s));
+    } else {
+      // Final stage: PatchMerger + D2H copy.
+      vit_layernorm_kernel<<<N, 256, 0, s>>>(stg.d_x, impl_->merger_norm_w,
+                                             impl_->merger_norm_b, stg.d_norm,
+                                             D, cfg_.layer_norm_eps);
+      auto st = stg.gemm_nt(stg.d_norm, impl_->merger_fc1_w, stg.d_m_fc1,
+                            N_merged, Mdim, Mdim);
+      if (!st.is_ok())
+        return st;
+      vit_bias_gelu_kernel<true><<<(N_merged * Mdim + 255) / 256, 256, 0, s>>>(
+          stg.d_m_fc1, impl_->merger_fc1_b, N_merged, Mdim);
+      st = stg.gemm_nt(stg.d_m_fc1, impl_->merger_fc2_w, stg.d_m_out, N_merged,
+                       cfg_.out_hidden_size, Mdim);
+      if (!st.is_ok())
+        return st;
+      vit_add_bias_kernel<<<(N_merged * cfg_.out_hidden_size + 255) / 256, 256,
+                            0, s>>>(stg.d_m_out, impl_->merger_fc2_b, N_merged,
+                                    cfg_.out_hidden_size);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+
+      out_bf16.resize(static_cast<size_t>(N_merged) * cfg_.out_hidden_size);
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(out_bf16.data(), stg.d_m_out,
+                                        out_bf16.size() * sizeof(uint16_t),
+                                        cudaMemcpyDeviceToHost, s));
+      EDGENG_CUDA_CHECK(cudaStreamSynchronize(s));
     }
-  }
-
-  // Stage 1 (GPU 1, if dual_pipe): blocks[split_layer .. depth - 1]
-  // Final stage (Stage 1 or Stage 0): PatchMerger + D2H copy
-  {
-    auto &sf = impl_->stages[impl_->num_stages - 1];
-    CudaDeviceGuard guard(sf.device_id);
-    cudaStream_t s = sf.stream;
-
-    if (impl_->num_stages == 2) {
-      EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(sf.d_x, impl_->h_stage_handoff,
-                          static_cast<size_t>(N) * D * sizeof(uint16_t),
-                          cudaMemcpyHostToDevice, s));
-      for (int32_t b = impl_->split_layer; b < cfg_.depth; ++b) {
-        auto st = impl_->run_block(sf, impl_->blocks[static_cast<size_t>(b)], N,
-                                   H_p, W_p, cfg_, attn_scale);
-        if (!st.is_ok())
-          return st;
-      }
-    }
-
-    vit_layernorm_kernel<<<N, 256, 0, s>>>(sf.d_x, impl_->merger_norm_w,
-                                           impl_->merger_norm_b, sf.d_norm, D,
-                                           cfg_.layer_norm_eps);
-    auto st = sf.gemm_nt(sf.d_norm, impl_->merger_fc1_w, sf.d_m_fc1, N_merged,
-                         Mdim, Mdim);
-    if (!st.is_ok())
-      return st;
-    vit_bias_gelu_kernel<true><<<(N_merged * Mdim + 255) / 256, 256, 0, s>>>(
-        sf.d_m_fc1, impl_->merger_fc1_b, N_merged, Mdim);
-    st = sf.gemm_nt(sf.d_m_fc1, impl_->merger_fc2_w, sf.d_m_out, N_merged,
-                    cfg_.out_hidden_size, Mdim);
-    if (!st.is_ok())
-      return st;
-    vit_add_bias_kernel<<<(N_merged * cfg_.out_hidden_size + 255) / 256, 256, 0,
-                          s>>>(sf.d_m_out, impl_->merger_fc2_b, N_merged,
-                               cfg_.out_hidden_size);
-    EDGENG_CUDA_CHECK(cudaGetLastError());
-
-    out_bf16.resize(static_cast<size_t>(N_merged) * cfg_.out_hidden_size);
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(out_bf16.data(), sf.d_m_out,
-                                      out_bf16.size() * sizeof(uint16_t),
-                                      cudaMemcpyDeviceToHost, s));
-    EDGENG_CUDA_CHECK(cudaStreamSynchronize(s));
   }
 
   if (image_hash != 0) {
@@ -896,13 +922,29 @@ size_t Qwen4VisionEncoder::weight_bytes_used(int stage) const {
     return 0;
   if (stage < 0) {
     size_t tot = 0;
-    for (int i = 0; i < impl_->num_stages; ++i)
-      tot += impl_->stages[i].weight_arena.used_bytes();
+    for (const auto &stg : impl_->stages) {
+      if (stg)
+        tot += stg->weight_arena.used_bytes();
+    }
     return tot;
   }
-  if (stage >= impl_->num_stages)
+  if (static_cast<size_t>(stage) >= impl_->stages.size() ||
+      !impl_->stages[static_cast<size_t>(stage)]) {
     return 0;
-  return impl_->stages[stage].weight_arena.used_bytes();
+  }
+  return impl_->stages[static_cast<size_t>(stage)]->weight_arena.used_bytes();
+}
+
+size_t Qwen4VisionEncoder::weight_bytes_for_device(int device_id) const {
+  if (!impl_)
+    return 0;
+  size_t tot = 0;
+  for (const auto &stg : impl_->stages) {
+    if (stg && stg->device_id == device_id) {
+      tot += stg->weight_arena.used_bytes();
+    }
+  }
+  return tot;
 }
 
 } // namespace edgeng::models::qwen4_moe

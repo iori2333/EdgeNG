@@ -148,6 +148,7 @@ size_t dflash2_slot_kv_bytes(const DFlash2Config &cfg, int32_t world_size);
 // Tp2PacketExchange::exchange).
 struct DFlash2PacketExchanger {
   void *ctx = nullptr;
+  int32_t lm_rank = -1; // >=0 overrides draft backbone rank for LMHead exchange
   Status (*exchange_fn)(void *ctx,
                         const kernels::sm86::LocalTopKPacket *local_pkts,
                         kernels::sm86::LocalTopKPacket *out_rank0,

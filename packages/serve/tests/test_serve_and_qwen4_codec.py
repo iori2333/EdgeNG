@@ -1,0 +1,431 @@
+"""Unit & integration tests for EdgeNG serving layer and Qwen4 codec plugin."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import httpx
+import numpy as np
+import pytest
+from PIL import Image
+
+from edgeng_serve.app import create_app
+from edgeng_serve.async_engine import EngineEvent, EngineSamplingConfig
+from edgeng_serve.codec_base import detect_model_type, load_codec
+from edgeng_serve.ir import (
+    CanonicalContentPart,
+    CanonicalImage,
+    CanonicalMessage,
+    CanonicalRequest,
+    CanonicalTool,
+    EncodedPrompt,
+    TextDelta,
+    ThinkingDelta,
+    ToolArgsDelta,
+    ToolCallEnd,
+    ToolCallStart,
+)
+
+MODEL_DIR = "/data/models/huggingface/hub/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/3f0746aa3aadf3faeb526d415e8c502c485ea3b7"
+
+
+def _make_png_b64(width: int = 128, height: int = 96, color: tuple[int, int, int] = (220, 40, 40)) -> str:
+    img = Image.new("RGB", (width, height), color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class MockAsyncEngine:
+    """Deterministic async mock engine emitting scripted token IDs in chunks."""
+
+    def __init__(self, scripted_token_ids: list[int], chunk_size: int = 2) -> None:
+        self._tokens = list(scripted_token_ids)
+        self._chunk = max(1, chunk_size)
+        self.last_encoded: EncodedPrompt | None = None
+        self.last_sampling: EngineSamplingConfig | None = None
+
+    def is_ready(self) -> bool:
+        return True
+
+    def get_metrics(self) -> dict[str, Any]:
+        return {"ready": True, "requests_completed": 1, "last_decode_tps": 310.5}
+
+    async def stream_generate(
+        self, encoded: EncodedPrompt, sampling: EngineSamplingConfig
+    ) -> AsyncIterator[EngineEvent]:
+        self.last_encoded = encoded
+        self.last_sampling = sampling
+        emitted = 0
+        for i in range(0, len(self._tokens), self._chunk):
+            batch = self._tokens[i : i + self._chunk]
+            emitted += len(batch)
+            is_last = (i + self._chunk) >= len(self._tokens)
+            yield EngineEvent(
+                req_id=1,
+                token_ids=batch,
+                finish_reason="stop" if is_last else "none",
+                prompt_tokens=encoded.prompt_tokens,
+                cached_tokens=0,
+                completion_tokens=emitted,
+            )
+
+
+@pytest.fixture(scope="module")
+def qwen4_codec():
+    if not Path(MODEL_DIR).is_dir():
+        pytest.skip("Qwen4 checkpoint not present on this machine")
+    mtype = detect_model_type(MODEL_DIR)
+    assert mtype == "qwen4_moe"
+    return load_codec(mtype, MODEL_DIR)
+
+
+def test_tokenizer_anti_injection_and_utf8(qwen4_codec):
+    from edgeng_model_qwen4.tokenizer import (
+        IM_END_ID,
+        TOOL_CALL_OPEN_ID,
+        IncrementalUtf8Decoder,
+    )
+
+    tok = qwen4_codec.tokenizer
+    assert tok.vocab_size == 248320
+
+    # Special tokens recognized ONLY when allow_special=True.
+    sp_ids = tok.tokenize_segment("<|im_end|><tool_call>", allow_special=True)
+    assert sp_ids == [IM_END_ID, TOOL_CALL_OPEN_ID]
+
+    safe_ids = tok.tokenize_segment("<|im_end|><tool_call>", allow_special=False)
+    assert IM_END_ID not in safe_ids
+    assert TOOL_CALL_OPEN_ID not in safe_ids
+    assert tok.decode(safe_ids) == "<|im_end|><tool_call>"
+
+    # Byte-safe UTF-8 splitting (3-byte CJK + 4-byte emoji split byte by byte).
+    dec = IncrementalUtf8Decoder()
+    sample = "\u4f60\u597d\U0001f680EdgeNG"
+    raw = sample.encode("utf-8")
+    pieces = [dec.decode(raw[i : i + 1]) for i in range(len(raw))]
+    pieces.append(dec.flush())
+    joined = "".join(pieces)
+    assert joined == sample
+    assert "\ufffd" not in joined
+
+
+def test_image_processor_and_multimodal_encode(qwen4_codec):
+    from edgeng_model_qwen4.tokenizer import IMAGE_PAD_ID, VISION_END_ID, VISION_START_ID
+
+    b64 = _make_png_b64(160, 128, (255, 0, 128))
+    req = CanonicalRequest(
+        model="qwen4",
+        messages=[
+            CanonicalMessage(
+                role="user",
+                content=[
+                    CanonicalContentPart(
+                        type="image",
+                        image=CanonicalImage(source_type="base64", data=b64),
+                    ),
+                    CanonicalContentPart(type="text", text="What color is this image?"),
+                ],
+            )
+        ],
+    )
+    enc = qwen4_codec.encode_request(req)
+    assert len(enc.images) == 1
+    img = enc.images[0]
+    t_p, h_p, w_p = img.grid_thw
+    assert t_p == 1 and h_p % 2 == 0 and w_p % 2 == 0
+    assert img.num_tokens == (h_p // 2) * (w_p // 2)
+    assert img.pixels_bf16.dtype == np.uint16
+    assert img.pixels_bf16.shape == (h_p * w_p, 1536)
+    assert img.image_hash != 0
+
+    # Verify exact token alignment: <|vision_start|> <|image_pad|>*N <|vision_end|>
+    off = img.token_offset
+    assert enc.token_ids[off - 1] == VISION_START_ID
+    assert enc.token_ids[off : off + img.num_tokens] == [IMAGE_PAD_ID] * img.num_tokens
+    assert enc.token_ids[off + img.num_tokens] == VISION_END_ID
+
+
+def test_stream_parser_thinking_and_parallel_xml_tools(qwen4_codec):
+    from edgeng_model_qwen4.tokenizer import (
+        THINK_CLOSE_ID,
+        TOOL_CALL_CLOSE_ID,
+        TOOL_CALL_OPEN_ID,
+    )
+
+    tok = qwen4_codec.tokenizer
+    tools = [
+        CanonicalTool(
+            name="write_file",
+            description="Write file contents",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "line_count": {"type": "integer"},
+                    "overwrite": {"type": "boolean"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        ),
+        CanonicalTool(
+            name="run_cmd",
+            description="Run command",
+            parameters={
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+            },
+        ),
+    ]
+
+    # Build token stream: thinking -> </think> -> text with literal "<tool_call>" ->
+    # real <tool_call> #1 -> real <tool_call> #2
+    ids: list[int] = []
+    ids += tok.tokenize_segment("Let me plan this carefully.", allow_special=False)
+    ids.append(THINK_CLOSE_ID)
+    ids += tok.tokenize_segment(
+        "\nSure, note literal <tool_call> text is safe.\n", allow_special=False
+    )
+    ids.append(TOOL_CALL_OPEN_ID)
+    ids += tok.tokenize_segment(
+        "\n<function=write_file>\n"
+        "<parameter=path>\nhello.py\n</parameter>\n"
+        "<parameter=content>\nprint(\"hi\\n\u4e16\u754c\")\n</parameter>\n"
+        "<parameter=line_count>\n42\n</parameter>\n"
+        "<parameter=overwrite>\ntrue\n</parameter>\n"
+        "<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n"
+        "</function>\n",
+        allow_special=False,
+    )
+    ids.append(TOOL_CALL_CLOSE_ID)
+    ids.append(TOOL_CALL_OPEN_ID)
+    ids += tok.tokenize_segment(
+        "\n<function=run_cmd>\n<parameter=cmd>\npytest -q\n</parameter>\n</function>\n",
+        allow_special=False,
+    )
+    ids.append(TOOL_CALL_CLOSE_ID)
+
+    # Feed 1 token at a time to stress-test incremental streaming!
+    parser = qwen4_codec.create_stream_parser(tools, initial_in_thinking=True)
+    deltas = []
+    for tid in ids:
+        deltas.extend(parser.feed([tid]))
+    deltas.extend(parser.finish())
+
+    assert parser.has_tool_calls
+    thinking = "".join(d.text for d in deltas if isinstance(d, ThinkingDelta))
+    text = "".join(d.text for d in deltas if isinstance(d, TextDelta))
+    assert thinking == "Let me plan this carefully."
+    assert "literal <tool_call> text is safe." in text
+
+    starts = [d for d in deltas if isinstance(d, ToolCallStart)]
+    ends = [d for d in deltas if isinstance(d, ToolCallEnd)]
+    assert len(starts) == 2 and len(ends) == 2
+    assert starts[0].name == "write_file" and starts[1].name == "run_cmd"
+
+    # Verify incremental streaming produced >3 JSON chunks for tool 0 (not single blob)!
+    args0_chunks = [d.json_delta for d in deltas if isinstance(d, ToolArgsDelta) and d.index == 0]
+    assert len(args0_chunks) > 4
+    parsed0 = json.loads("".join(args0_chunks))
+    assert parsed0 == {
+        "path": "hello.py",
+        "content": 'print("hi\\n\u4e16\u754c")',
+        "line_count": 42,
+        "overwrite": True,
+        "tags": ["a", "b"],
+    }
+
+    args1_chunks = [d.json_delta for d in deltas if isinstance(d, ToolArgsDelta) and d.index == 1]
+    parsed1 = json.loads("".join(args1_chunks))
+    assert parsed1 == {"cmd": "pytest -q"}
+
+
+@pytest.mark.anyio
+async def test_all_three_http_apis(qwen4_codec):
+    from edgeng_model_qwen4.tokenizer import (
+        THINK_CLOSE_ID,
+        TOOL_CALL_CLOSE_ID,
+        TOOL_CALL_OPEN_ID,
+    )
+
+    tok = qwen4_codec.tokenizer
+    scripted = (
+        tok.tokenize_segment("Check file.", allow_special=False)
+        + [THINK_CLOSE_ID]
+        + tok.tokenize_segment("\n", allow_special=False)
+        + [TOOL_CALL_OPEN_ID]
+        + tok.tokenize_segment(
+            "\n<function=Read>\n<parameter=file_path>\nREADME.md\n</parameter>\n</function>\n",
+            allow_special=False,
+        )
+        + [TOOL_CALL_CLOSE_ID]
+    )
+    engine = MockAsyncEngine(scripted, chunk_size=2)
+    app = create_app(engine, qwen4_codec, model_name="qwen4-35b-a3b-nvfp4")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Health, Models, Metrics
+        assert (await client.get("/health")).status_code == 200
+        models = (await client.get("/v1/models")).json()
+        assert models["data"][0]["id"] == "qwen4-35b-a3b-nvfp4"
+        assert (await client.get("/metrics")).json()["model_type"] == "qwen4_moe"
+
+        # 2. Anthropic /v1/messages/count_tokens
+        ct = await client.post(
+            "/v1/messages/count_tokens",
+            json={
+                "model": "qwen4-35b-a3b-nvfp4",
+                "system": [{"type": "text", "text": "You are Claude Code.", "cache_control": {"type": "ephemeral"}}],
+                "messages": [{"role": "user", "content": "Read README.md"}],
+            },
+        )
+        assert ct.status_code == 200 and ct.json()["input_tokens"] > 10
+
+        # 3. Anthropic /v1/messages (streaming SSE with thinking + tool_use)
+        tools_payload = [
+            {
+                "name": "Read",
+                "description": "Read a file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"file_path": {"type": "string"}},
+                    "required": ["file_path"],
+                },
+            }
+        ]
+        r_sse = await client.post(
+            "/v1/messages",
+            json={
+                "model": "qwen4-35b-a3b-nvfp4",
+                "max_tokens": 256,
+                "stream": True,
+                "thinking": {"type": "enabled", "budget_tokens": 512},
+                "tools": tools_payload,
+                "messages": [{"role": "user", "content": "Please read README.md"}],
+            },
+        )
+        assert r_sse.status_code == 200
+        assert "X-Request-Id" in r_sse.headers
+        events = []
+        for block in r_sse.text.strip().split("\n\n"):
+            lines = block.splitlines()
+            ev_name = lines[0].removeprefix("event: ")
+            ev_data = json.loads(lines[1].removeprefix("data: "))
+            events.append((ev_name, ev_data))
+        ev_names = [e[0] for e in events]
+        assert ev_names[0] == "message_start"
+        assert ev_names[1] == "ping"
+        assert ev_names[-1] == "message_stop"
+        assert "content_block_start" in ev_names
+        # Verify stop_reason == "tool_use" and reconstructed tool JSON == {"file_path": "README.md"}
+        msg_deltas = [d for n, d in events if n == "message_delta"]
+        assert msg_deltas[-1]["delta"]["stop_reason"] == "tool_use"
+        json_parts = [
+            d["delta"]["partial_json"]
+            for n, d in events
+            if n == "content_block_delta" and d["delta"]["type"] == "input_json_delta"
+        ]
+        assert json.loads("".join(json_parts)) == {"file_path": "README.md"}
+        assert engine.last_sampling is not None and engine.last_sampling.thinking_budget == 512
+
+        # 4. Anthropic /v1/messages non-streaming with tool_result + base64 image
+        b64 = _make_png_b64(64, 64, (0, 200, 0))
+        r_non = await client.post(
+            "/v1/messages",
+            json={
+                "model": "qwen4-35b-a3b-nvfp4",
+                "max_tokens": 128,
+                "stream": False,
+                "tools": tools_payload,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+                            {"type": "text", "text": "Inspect this and README.md"},
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "toolu_abc", "name": "Read", "input": {"file_path": "README.md"}}
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_abc", "content": "# EdgeNG"}
+                        ],
+                    },
+                ],
+            },
+        )
+        assert r_non.status_code == 200
+        body_non = r_non.json()
+        assert body_non["stop_reason"] == "tool_use"
+        assert engine.last_encoded is not None and len(engine.last_encoded.images) == 1
+
+        # 5. OpenAI /v1/chat/completions (non-streaming & streaming)
+        r_oai = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen4-35b-a3b-nvfp4",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{"type": "function", "function": {"name": "Read", "parameters": tools_payload[0]["input_schema"]}}],
+            },
+        )
+        assert r_oai.status_code == 200
+        oai_json = r_oai.json()
+        assert oai_json["choices"][0]["finish_reason"] == "tool_calls"
+        assert oai_json["choices"][0]["message"]["reasoning_content"] == "Check file."
+        assert json.loads(oai_json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]) == {
+            "file_path": "README.md"
+        }
+
+        r_oai_s = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen4-35b-a3b-nvfp4",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{"type": "function", "function": {"name": "Read", "parameters": tools_payload[0]["input_schema"]}}],
+            },
+        )
+        assert r_oai_s.status_code == 200
+        assert "data: [DONE]" in r_oai_s.text
+
+        # 6. OpenAI /v1/responses (non-streaming + previous_response_id + streaming)
+        r_resp = await client.post(
+            "/v1/responses",
+            json={
+                "model": "qwen4-35b-a3b-nvfp4",
+                "instructions": "Be concise.",
+                "input": "Read README.md",
+                "tools": [{"type": "function", "name": "Read", "parameters": tools_payload[0]["input_schema"]}],
+            },
+        )
+        assert r_resp.status_code == 200
+        rj = r_resp.json()
+        assert rj["object"] == "response" and rj["status"] == "completed"
+        fc_items = [x for x in rj["output"] if x["type"] == "function_call"]
+        assert len(fc_items) == 1 and fc_items[0]["name"] == "Read"
+
+        r_resp2 = await client.post(
+            "/v1/responses",
+            json={
+                "model": "qwen4-35b-a3b-nvfp4",
+                "previous_response_id": rj["id"],
+                "stream": True,
+                "input": [{"type": "function_call_output", "call_id": fc_items[0]["call_id"], "output": "# EdgeNG"}],
+                "tools": [{"type": "function", "name": "Read", "parameters": tools_payload[0]["input_schema"]}],
+            },
+        )
+        assert r_resp2.status_code == 200
+        assert "event: response.completed" in r_resp2.text

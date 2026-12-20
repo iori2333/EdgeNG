@@ -1,0 +1,43 @@
+# Build outputs
+build/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+compile_commands.json
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+CMakeUserPresets.json
+
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Profiling & caches
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+*.qdrep
+*.edgeng_cache
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~

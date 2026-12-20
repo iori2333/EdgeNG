@@ -31,7 +31,7 @@ int main() {
   constexpr int32_t kMaxKvLen = 131072; // 128K context!
   constexpr int32_t kMaxPages = kMaxKvLen / kKvPageSize;
   constexpr int32_t kMaxCompBlocks = kMaxKvLen / 4; // 32768 blocks
-  constexpr int32_t kMaxPrefillT = 2048;
+  constexpr int32_t kMaxPrefillT = 4096;
 
   // Allocate 10 layers of Paged INT8 KV Cache at 2048 active budget (plus
   // 1-layer 128K Indexer compressed keys = 4 MB!).
@@ -129,6 +129,10 @@ int main() {
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.split_l, 8ULL * 8 * 64 * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scores, 8ULL * kMaxCompBlocks * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.selected_blocks, 8ULL * 512 * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.combine_sync, 8ULL * 2 * 4));
+  EDGENG_CUDA_ABORT(cudaMemset(ws.combine_sync, 0, 8ULL * 2 * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scratch, 8ULL * 272 * 4));
+  EDGENG_CUDA_ABORT(cudaMemset(ws.idx_scratch, 0, 8ULL * 272 * 4));
 
   edgeng::CudaStream stream;
   die_if_err(stream.create(0), "stream");
@@ -211,10 +215,12 @@ int main() {
     cudaGraphDestroy(graph);
   }
 
-  // Prefill INT8 TC FlashAttention-2 benchmark (1 layer, causal T=512, 2048).
-  std::printf("\n=== sm_86 Causal INT8-TC Prefill Attention (1 Layer, H_q=8, "
-              "D=256) ===\n");
-  for (int32_t T : {512, 2048}) {
+  // Prefill Dual-INT8 TC FlashAttention-2 benchmark (1 layer, T=512, 2048,
+  // 4096).
+  constexpr double kInt8TcPeakTops = 238.0;
+  std::printf("\n=== sm_86 Causal Dual-INT8-TC Prefill Attention (1 Layer, "
+              "H_q=8, D=256) ===\n");
+  for (int32_t T : {512, 2048, 4096}) {
     for (int i = 0; i < 5; ++i) {
       die_if_err(launch_int8_kv_prefill_attn(d_q_i8, d_q_sc, d_gate, kvs[0],
                                              d_pt, T, T, d_out_bf16, nullptr,
@@ -241,9 +247,10 @@ int main() {
     const double flops =
         2.0 * cfg.num_q_heads * static_cast<double>(T) * T * cfg.head_dim;
     const double tflops = (flops / (us * 1e-6)) / 1e12;
-    std::printf("  Causal Prefill T=%-4d : %8.2f us | %6.2f Eff TFLOPS (QK^T "
-                "INT8 TC + PV BF16 TC)\n",
-                T, us, tflops);
+    const double sol_us = (flops / (kInt8TcPeakTops * 1e12)) * 1e6;
+    std::printf("  Causal Prefill T=%-4d : %8.2f us (SoL %6.2f us) | %6.2f "
+                "TFLOPS (%5.1f%% of 238 TOPS)\n",
+                T, us, sol_us, tflops, 100.0 * tflops / kInt8TcPeakTops);
   }
 
   for (auto &kv : kvs) {
@@ -269,5 +276,7 @@ int main() {
   cudaFree(ws.split_l);
   cudaFree(ws.idx_scores);
   cudaFree(ws.selected_blocks);
+  cudaFree(ws.combine_sync);
+  cudaFree(ws.idx_scratch);
   return 0;
 }

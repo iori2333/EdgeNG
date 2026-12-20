@@ -49,12 +49,16 @@ struct SparseAttnWorkspace {
   float *split_l = nullptr;
   __nv_bfloat16 *combine_bf16 =
       nullptr; // [max_T, H_q * D] scratch if out_bf16==nullptr
+  uint32_t *combine_sync =
+      nullptr; // Optional [max_T * 2] zero-init sync for fused multi-SM quant
   int32_t max_splits = 64;
 
   // Sparse Indexer scratch: scores [max_T, max_comp_blocks] & selected [max_T,
   // 512]
   float *idx_scores = nullptr;
   int32_t *selected_blocks = nullptr;
+  uint32_t *idx_scratch =
+      nullptr; // Optional [max_T * 272] zero-init scratch for multi-SM Top-K
   int32_t max_comp_blocks = 0;
 };
 

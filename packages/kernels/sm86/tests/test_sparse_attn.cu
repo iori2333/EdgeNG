@@ -268,6 +268,10 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
                                                 H_q * ws.max_splits * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.split_l, static_cast<size_t>(num_q_tokens) *
                                                 H_q * ws.max_splits * 4));
+  EDGENG_CUDA_ABORT(
+      cudaMalloc(&ws.combine_sync, static_cast<size_t>(num_q_tokens) * 2 * 4));
+  EDGENG_CUDA_ABORT(cudaMemset(ws.combine_sync, 0,
+                               static_cast<size_t>(num_q_tokens) * 2 * 4));
 
   const int8_t *d_q_slice = d_q_i8_all + static_cast<size_t>(q_start) * H_q * D;
   const float *d_qsc_slice = d_q_sc_all + static_cast<size_t>(q_start) * H_q;
@@ -321,6 +325,7 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
   cudaFree(ws.split_o);
   cudaFree(ws.split_m);
   cudaFree(ws.split_l);
+  cudaFree(ws.combine_sync);
   if (d_sel)
     cudaFree(d_sel);
   cudaFree(kv.k_cache);
@@ -343,18 +348,17 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
   cudaFree(d_out_sc);
 }
 
-void test_indexer_topk() {
+void test_indexer_topk(const char *label, int32_t num_blocks) {
   SparseAttnConfig cfg{};
   constexpr int32_t kT = 4;
-  constexpr int32_t kNumBlocks = 4096; // 16K context
   constexpr int32_t kTopK = 512;
   constexpr int32_t kLocalKeep = 32;
 
-  std::mt19937 rng(2026);
+  std::mt19937 rng(2026 + num_blocks);
   std::uniform_int_distribution<int> i8_dist(-64, 64);
 
-  std::vector<int8_t> h_q(kT * 4 * 128), h_k(kNumBlocks * 128);
-  std::vector<float> h_qs(kT * 4, 0.02f), h_ks(kNumBlocks, 0.02f),
+  std::vector<int8_t> h_q(kT * 4 * 128), h_k(num_blocks * 128);
+  std::vector<float> h_qs(kT * 4, 0.02f), h_ks(num_blocks, 0.02f),
       h_qw(kT * 4, 1.0f);
   for (auto &v : h_q)
     v = static_cast<int8_t>(i8_dist(rng));
@@ -363,8 +367,9 @@ void test_indexer_topk() {
 
   // Inject 100 needle blocks with very high dot product against token 0!
   std::unordered_set<int32_t> needles;
+  const int32_t stride = std::max(1, (num_blocks - kLocalKeep - 32) / 100);
   for (int i = 0; i < 100; ++i) {
-    int32_t b = 17 + i * 37;
+    int32_t b = 17 + i * stride;
     needles.insert(b);
     for (int d = 0; d < 128; ++d) {
       h_k[b * 128 + d] = h_q[0 * 512 + d];
@@ -375,14 +380,16 @@ void test_indexer_topk() {
   int8_t *d_q, *d_k;
   float *d_qs, *d_ks, *d_qw;
   SparseAttnWorkspace ws{};
-  ws.max_comp_blocks = kNumBlocks;
+  ws.max_comp_blocks = num_blocks;
   EDGENG_CUDA_ABORT(cudaMalloc(&d_q, h_q.size()));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_k, h_k.size()));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_qs, h_qs.size() * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_ks, h_ks.size() * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_qw, h_qw.size() * 4));
-  EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scores, kT * kNumBlocks * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scores, kT * num_blocks * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.selected_blocks, kT * kTopK * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scratch, kT * 272 * 4));
+  EDGENG_CUDA_ABORT(cudaMemset(ws.idx_scratch, 0, kT * 272 * 4));
 
   EDGENG_CUDA_ABORT(
       cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
@@ -395,10 +402,13 @@ void test_indexer_topk() {
   EDGENG_CUDA_ABORT(
       cudaMemcpy(d_qw, h_qw.data(), h_qw.size() * 4, cudaMemcpyHostToDevice));
 
-  check(launch_indexer_topk_blocks(d_q, d_qs, d_qw, d_k, d_ks, kT, kNumBlocks,
-                                   kTopK, kLocalKeep, ws, cfg, nullptr)
-            .is_ok(),
-        "indexer topk");
+  // Run TWICE back-to-back to verify self-resetting scratch for Graph replay!
+  for (int rep = 0; rep < 2; ++rep) {
+    check(launch_indexer_topk_blocks(d_q, d_qs, d_qw, d_k, d_ks, kT, num_blocks,
+                                     kTopK, kLocalKeep, ws, cfg, nullptr)
+              .is_ok(),
+          "indexer topk");
+  }
   EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
 
   std::vector<int32_t> h_sel(kT * kTopK);
@@ -412,13 +422,12 @@ void test_indexer_topk() {
       ++hits;
   }
   int local_hits = 0;
-  for (int32_t b = kNumBlocks - kLocalKeep; b < kNumBlocks; ++b) {
+  for (int32_t b = num_blocks - kLocalKeep; b < num_blocks; ++b) {
     if (got_set.count(b))
       ++local_hits;
   }
-  std::printf("[PASS] Indexer Top-512 (16K ctx)       | needles=%d/100 | "
-              "local=%d/%d | unique=%zu\n",
-              hits, local_hits, kLocalKeep, got_set.size());
+  std::printf("[PASS] %-30s | needles=%d/100 | local=%d/%d | unique=%zu\n",
+              label, hits, local_hits, kLocalKeep, got_set.size());
   check(hits == 100, "Indexer missed injected needle blocks!");
   check(local_hits == kLocalKeep, "Indexer missed recent local blocks!");
   check(static_cast<int32_t>(got_set.size()) == kTopK,
@@ -431,12 +440,14 @@ void test_indexer_topk() {
   cudaFree(d_qw);
   cudaFree(ws.idx_scores);
   cudaFree(ws.selected_blocks);
+  cudaFree(ws.idx_scratch);
 }
 
 } // namespace
 
 int main() {
-  test_indexer_topk();
+  test_indexer_topk("Indexer Top-512 (16K ctx)", 4096);
+  test_indexer_topk("Indexer Top-512 (128K MultiSM)", 32768);
   test_qknorm_mrope_and_attn("Dense Decode  (KV=517, T=1)", 517, 1, false,
                              false);
   test_qknorm_mrope_and_attn("Dense Verify  (KV=517, T=6)", 517, 6, false,

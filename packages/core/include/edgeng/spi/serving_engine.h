@@ -74,10 +74,12 @@ struct ServingEngineConfig {
   std::string model_dir;
   std::vector<int> device_ids = {0, 1};
   int32_t max_seq_len = 65536;
+  int32_t max_batch_size = 4;
   int32_t max_mtp_k = 3;
   bool use_cuda_graph = true;
   bool enable_mtp = true;
   bool enable_vision = true;
+  bool enable_prefix_cache = true;
   bool prefault_host_tables = true;
   bool force_fp32_gdn_verify = false;
 };
@@ -85,6 +87,8 @@ struct ServingEngineConfig {
 struct ServingMetrics {
   uint64_t requests_completed = 0;
   uint64_t total_prompt_tokens = 0;
+  uint64_t total_cached_tokens = 0;
+  uint64_t prefix_cache_hits = 0;
   uint64_t total_generated_tokens = 0;
   uint64_t total_draft_proposed = 0;
   uint64_t total_draft_accepted = 0;
@@ -94,14 +98,22 @@ struct ServingMetrics {
   size_t weight_bytes_gpu1 = 0;
   bool mtp_enabled = false;
   bool vision_enabled = false;
+  bool prefix_cache_enabled = false;
 };
 
 struct BackendStepOutput {
   std::vector<int32_t> token_ids;
+  int32_t cached_tokens = 0;
   int32_t draft_proposed = 0;
   int32_t draft_accepted = 0;
   bool hit_eos = false;
   double elapsed_ms = 0.0;
+};
+
+struct BatchedStepItem {
+  int32_t slot_id = 0;
+  float temperature = 0.0f;
+  int32_t mtp_k = 0;
 };
 
 // Model-specific serving backend SPI implemented in packages/models/<model>/.
@@ -125,12 +137,44 @@ public:
   virtual Status force_tokens(const std::vector<int32_t> &tokens,
                               float temperature, BackendStepOutput &out) = 0;
 
+  // Optional multi-slot continuous batching API (default: single-slot
+  // fallback).
+  virtual int32_t max_batch_size() const { return 1; }
+  virtual Status acquire_slot(int32_t &slot_id_out) {
+    slot_id_out = 0;
+    return reset_sequence();
+  }
+  virtual void release_slot(int32_t /*slot_id*/) {}
+  virtual Status prefill_slot(int32_t /*slot_id*/,
+                              const std::vector<int32_t> &prompt_ids,
+                              const std::vector<OwnedImageInput> &images,
+                              float temperature, uint64_t seed,
+                              BackendStepOutput &out) {
+    return prefill(prompt_ids, images, temperature, seed, out);
+  }
+  virtual Status force_tokens_slot(int32_t /*slot_id*/,
+                                   const std::vector<int32_t> &tokens,
+                                   float temperature, BackendStepOutput &out) {
+    return force_tokens(tokens, temperature, out);
+  }
+  virtual Status step_batch(const std::vector<BatchedStepItem> &items,
+                            std::vector<BackendStepOutput> &outs) {
+    outs.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      auto st = step(items[i].mtp_k, items[i].temperature, outs[i]);
+      if (!st.is_ok())
+        return st;
+    }
+    return Status::ok();
+  }
+
   virtual int32_t eos_token_id() const = 0;
   virtual int32_t think_open_token_id() const { return -1; }
   virtual int32_t think_close_token_id() const { return -1; }
   virtual int32_t default_mtp_k() const = 0;
   virtual bool has_mtp() const = 0;
   virtual bool has_vision() const = 0;
+  virtual bool has_prefix_cache() const { return false; }
   virtual size_t weight_bytes(int rank) const = 0;
 };
 

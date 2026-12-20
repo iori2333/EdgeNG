@@ -422,10 +422,93 @@ private:
   int32_t forced_count_ = 0;
 };
 
+class MockBatchServingBackend final : public edgeng::IServingBackend {
+public:
+  edgeng::Status init(const edgeng::ServingEngineConfig & /*cfg*/) override {
+    return edgeng::Status::ok();
+  }
+  edgeng::Status reset_sequence() override { return edgeng::Status::ok(); }
+  int32_t max_batch_size() const override { return 4; }
+  edgeng::Status acquire_slot(int32_t &slot_id_out) override {
+    for (int32_t i = 0; i < 4; ++i) {
+      if (!in_use_[i]) {
+        in_use_[i] = true;
+        steps_[i] = 0;
+        slot_id_out = i;
+        return edgeng::Status::ok();
+      }
+    }
+    return edgeng::Status::error(-1, "No free mock slot");
+  }
+  void release_slot(int32_t slot_id) override {
+    if (slot_id >= 0 && slot_id < 4)
+      in_use_[slot_id] = false;
+  }
+  edgeng::Status prefill(const std::vector<int32_t> &,
+                         const std::vector<edgeng::OwnedImageInput> &, float,
+                         uint64_t, edgeng::BackendStepOutput &) override {
+    return edgeng::Status::ok();
+  }
+  edgeng::Status prefill_slot(int32_t slot_id,
+                              const std::vector<int32_t> &prompt_ids,
+                              const std::vector<edgeng::OwnedImageInput> &,
+                              float, uint64_t,
+                              edgeng::BackendStepOutput &out) override {
+    out.token_ids = {100 + slot_id};
+    out.cached_tokens = static_cast<int32_t>(prompt_ids.size()) - 1;
+    out.elapsed_ms = 0.5;
+    return edgeng::Status::ok();
+  }
+  edgeng::Status step(int32_t, float, edgeng::BackendStepOutput &) override {
+    return edgeng::Status::ok();
+  }
+  edgeng::Status
+  step_batch(const std::vector<edgeng::BatchedStepItem> &items,
+             std::vector<edgeng::BackendStepOutput> &outs) override {
+    if (static_cast<int32_t>(items.size()) > max_observed_batch)
+      max_observed_batch = static_cast<int32_t>(items.size());
+    outs.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      const int32_t s = items[i].slot_id;
+      steps_[s] += 1;
+      outs[i].elapsed_ms = 1.0;
+      if (steps_[s] >= 3) {
+        outs[i].token_ids = {200 + s, 999};
+      } else {
+        outs[i].token_ids = {200 + s * 10 + steps_[s]};
+      }
+    }
+    return edgeng::Status::ok();
+  }
+  edgeng::Status force_tokens(const std::vector<int32_t> &, float,
+                              edgeng::BackendStepOutput &) override {
+    return edgeng::Status::ok();
+  }
+  int32_t eos_token_id() const override { return 999; }
+  int32_t default_mtp_k() const override { return 3; }
+  bool has_mtp() const override { return true; }
+  bool has_vision() const override { return false; }
+  bool has_prefix_cache() const override { return true; }
+  size_t weight_bytes(int) const override { return 0; }
+
+  static int32_t max_observed_batch;
+
+private:
+  bool in_use_[4] = {false, false, false, false};
+  int32_t steps_[4] = {0, 0, 0, 0};
+};
+
+int32_t MockBatchServingBackend::max_observed_batch = 0;
+
 void test_async_serving_engine() {
   edgeng::ServingBackendRegistry::instance().register_backend(
       "mock_test_backend", [](std::unique_ptr<edgeng::IServingBackend> &out) {
         out = std::make_unique<MockServingBackend>();
+        return edgeng::Status::ok();
+      });
+  edgeng::ServingBackendRegistry::instance().register_backend(
+      "mock_batch_backend", [](std::unique_ptr<edgeng::IServingBackend> &out) {
+        out = std::make_unique<MockBatchServingBackend>();
         return edgeng::Status::ok();
       });
 
@@ -477,7 +560,47 @@ void test_async_serving_engine() {
         "ServingMetrics mismatch");
 
   engine.stop();
-  std::printf("[PASS] AsyncServingEngine (eventfd + thinking_budget + SPI)\n");
+
+  // Test B=4 concurrent continuous batching + cached_tokens metrics!
+  MockBatchServingBackend::max_observed_batch = 0;
+  edgeng::AsyncServingEngine batch_engine;
+  edgeng::ServingEngineConfig bcfg;
+  bcfg.model_type = "mock_batch_backend";
+  bcfg.max_batch_size = 4;
+  check(batch_engine.start(bcfg).is_ok(), "Batch AsyncServingEngine start");
+
+  edgeng::SamplingParams bsp;
+  bsp.max_tokens = 16;
+  for (int i = 0; i < 4; ++i) {
+    batch_engine.submit({10, 20, 30, 40 + i}, {}, bsp);
+  }
+  int done_cnt = 0;
+  int cached_sum = 0;
+  for (int iter = 0; iter < 100 && done_cnt < 4; ++iter) {
+    struct pollfd pfd{};
+    pfd.fd = batch_engine.event_fd();
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, 500);
+    check(pr > 0, "batch eventfd poll timeout");
+    for (const auto &ev : batch_engine.drain_events()) {
+      if (ev.finish_reason == edgeng::FinishReason::StopToken) {
+        ++done_cnt;
+        cached_sum += ev.cached_tokens;
+      }
+    }
+  }
+  check(done_cnt == 4, "Expected all 4 batched requests to finish");
+  check(cached_sum == 12, "Expected cached_tokens=3 per request");
+  check(MockBatchServingBackend::max_observed_batch >= 2,
+        "Expected multi-slot step_batch invocation");
+  auto bm = batch_engine.metrics();
+  check(bm.requests_completed == 4 && bm.prefix_cache_hits == 4 &&
+            bm.total_cached_tokens == 12,
+        "Batch ServingMetrics mismatch");
+  batch_engine.stop();
+
+  std::printf("[PASS] AsyncServingEngine (eventfd + thinking_budget + B=4 "
+              "continuous batching)\n");
 }
 
 } // namespace

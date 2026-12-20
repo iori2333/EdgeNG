@@ -106,6 +106,7 @@ Status AsyncServingEngine::start(const ServingEngineConfig &cfg,
     metrics_.weight_bytes_gpu1 = backend_->weight_bytes(1);
     metrics_.mtp_enabled = backend_->has_mtp();
     metrics_.vision_enabled = backend_->has_vision();
+    metrics_.prefix_cache_enabled = backend_->has_prefix_cache();
     total_decode_ms_ = 0.0;
   }
 
@@ -182,9 +183,129 @@ ServingMetrics AsyncServingEngine::metrics() const {
 }
 
 void AsyncServingEngine::worker_main() {
-  while (true) {
+  const int32_t max_batch = std::max(1, backend_->max_batch_size());
+  const int32_t eos_id = backend_->eos_token_id();
+  const int32_t think_open = backend_->think_open_token_id();
+  const int32_t think_close = backend_->think_close_token_id();
+
+  struct ActiveRequest {
     PendingRequest req;
+    int32_t slot_id = -1;
+    std::vector<int32_t> stops;
+    int32_t max_tokens = 1;
+    int32_t mtp_k = 0;
+    int32_t prompt_len = 0;
+    int32_t cached_tokens = 0;
+    int32_t generated = 0;
+    bool in_thinking = false;
+    int32_t thinking_tokens = 0;
+    bool thinking_closed_by_budget = false;
+    bool finished = false;
+    bool finalized = false;
+    double decode_ms = 0.0;
+    uint64_t draft_prop = 0;
+    uint64_t draft_acc = 0;
+  };
+
+  auto emit_error = [&](uint64_t req_id, int32_t prompt_len,
+                        int32_t cached_tokens, int32_t gen_so_far,
+                        const std::string &msg) {
+    TokenEvent ev;
+    ev.req_id = req_id;
+    ev.finish_reason = FinishReason::Error;
+    ev.prompt_tokens = prompt_len;
+    ev.cached_tokens = cached_tokens;
+    ev.completion_tokens = gen_so_far;
+    ev.error_message = msg;
+    push_event(std::move(ev));
+  };
+
+  auto finalize_request = [&](ActiveRequest &ar) {
+    if (ar.finalized)
+      return;
+    ar.finalized = true;
+    if (ar.slot_id >= 0) {
+      backend_->release_slot(ar.slot_id);
+      ar.slot_id = -1;
+    }
     {
+      std::lock_guard<std::mutex> lock(req_mu_);
+      cancelled_ids_.erase(ar.req.req_id);
+    }
+    {
+      std::lock_guard<std::mutex> lock(metrics_mu_);
+      metrics_.requests_completed += 1;
+      metrics_.total_prompt_tokens += static_cast<uint64_t>(ar.prompt_len);
+      metrics_.total_cached_tokens += static_cast<uint64_t>(ar.cached_tokens);
+      if (ar.cached_tokens > 0)
+        metrics_.prefix_cache_hits += 1;
+      metrics_.total_generated_tokens += static_cast<uint64_t>(ar.generated);
+      metrics_.total_draft_proposed += ar.draft_prop;
+      metrics_.total_draft_accepted += ar.draft_acc;
+      if (ar.decode_ms > 0.0 && ar.generated > 1) {
+        metrics_.last_decode_tps =
+            static_cast<double>(ar.generated - 1) * 1000.0 / ar.decode_ms;
+      }
+      if (total_decode_ms_ > 0.0) {
+        metrics_.avg_decode_tps =
+            static_cast<double>(metrics_.total_generated_tokens) * 1000.0 /
+            total_decode_ms_;
+      }
+    }
+  };
+
+  auto process_emitted = [&](ActiveRequest &ar,
+                             const std::vector<int32_t> &raw_tokens) {
+    std::vector<int32_t> emit;
+    emit.reserve(raw_tokens.size());
+    FinishReason fr = FinishReason::None;
+
+    for (int32_t t : raw_tokens) {
+      if (contains_token(ar.stops, t)) {
+        fr = FinishReason::StopToken;
+        ar.finished = true;
+        break;
+      }
+      emit.push_back(t);
+      ++ar.generated;
+      if (think_open >= 0 && t == think_open) {
+        ar.in_thinking = true;
+      } else if (think_close >= 0 && t == think_close) {
+        ar.in_thinking = false;
+      } else if (ar.in_thinking) {
+        ++ar.thinking_tokens;
+      }
+      if (ar.generated >= ar.max_tokens) {
+        fr = FinishReason::Length;
+        ar.finished = true;
+        break;
+      }
+    }
+
+    if (ar.finished) {
+      // Finalize slot & metrics BEFORE signaling terminal TokenEvent via
+      // eventfd.
+      finalize_request(ar);
+    }
+
+    if (!emit.empty() || fr != FinishReason::None) {
+      TokenEvent ev;
+      ev.req_id = ar.req.req_id;
+      ev.token_ids = std::move(emit);
+      ev.finish_reason = fr;
+      ev.prompt_tokens = ar.prompt_len;
+      ev.cached_tokens = ar.cached_tokens;
+      ev.completion_tokens = ar.generated;
+      push_event(std::move(ev));
+    }
+  };
+
+  std::vector<ActiveRequest> active;
+  active.reserve(static_cast<size_t>(max_batch));
+
+  while (true) {
+    // 1. Wait if nothing is active and queue is empty.
+    if (active.empty()) {
       std::unique_lock<std::mutex> lock(req_mu_);
       req_cv_.wait(lock, [&]() {
         return stopping_.load(std::memory_order_acquire) || !req_queue_.empty();
@@ -192,190 +313,199 @@ void AsyncServingEngine::worker_main() {
       if (stopping_.load(std::memory_order_acquire) && req_queue_.empty()) {
         break;
       }
-      req = std::move(req_queue_.front());
-      req_queue_.pop_front();
     }
 
-    const int32_t prompt_len = static_cast<int32_t>(req.prompt_ids.size());
-    if (is_cancelled(req.req_id)) {
-      TokenEvent ev;
-      ev.req_id = req.req_id;
-      ev.finish_reason = FinishReason::Aborted;
-      ev.prompt_tokens = prompt_len;
-      push_event(std::move(ev));
-      std::lock_guard<std::mutex> lock(req_mu_);
-      cancelled_ids_.erase(req.req_id);
-      continue;
-    }
-
-    // Build stop token list (always include backend EOS).
-    std::vector<int32_t> stops = req.params.stop_token_ids;
-    const int32_t eos_id = backend_->eos_token_id();
-    if (eos_id >= 0 && !contains_token(stops, eos_id)) {
-      stops.push_back(eos_id);
-    }
-    const int32_t max_tokens = std::max(1, req.params.max_tokens);
-    const int32_t mtp_k =
-        (req.params.mtp_k >= 0) ? req.params.mtp_k : backend_->default_mtp_k();
-    const int32_t think_open = backend_->think_open_token_id();
-    const int32_t think_close = backend_->think_close_token_id();
-
-    auto emit_error = [&](const std::string &msg, int32_t gen_so_far) {
-      TokenEvent ev;
-      ev.req_id = req.req_id;
-      ev.finish_reason = FinishReason::Error;
-      ev.prompt_tokens = prompt_len;
-      ev.completion_tokens = gen_so_far;
-      ev.error_message = msg;
-      push_event(std::move(ev));
-    };
-
-    auto st = backend_->reset_sequence();
-    if (!st.is_ok()) {
-      emit_error(st.message, 0);
-      continue;
-    }
-
-    BackendStepOutput p_out;
-    st = backend_->prefill(req.prompt_ids, req.images, req.params.temperature,
-                           req.params.seed, p_out);
-    if (!st.is_ok()) {
-      emit_error(st.message, 0);
-      continue;
-    }
-
-    int32_t generated = 0;
-    bool in_thinking = false;
-    int32_t thinking_tokens = 0;
-    bool thinking_closed_by_budget = false;
-    bool finished = false;
-    double req_decode_ms = 0.0;
-    uint64_t req_draft_prop = 0;
-    uint64_t req_draft_acc = 0;
-
-    // Check if prompt already ended inside `<think>` (e.g. assistant prefill).
-    for (int32_t tid : req.prompt_ids) {
-      if (think_open >= 0 && tid == think_open)
-        in_thinking = true;
-      else if (think_close >= 0 && tid == think_close)
-        in_thinking = false;
-    }
-
-    auto process_emitted = [&](const std::vector<int32_t> &raw_tokens) {
-      std::vector<int32_t> emit;
-      emit.reserve(raw_tokens.size());
-      FinishReason fr = FinishReason::None;
-
-      for (int32_t t : raw_tokens) {
-        if (contains_token(stops, t)) {
-          // Emit the stop token too? Keep stop token out of visible text,
-          // just signal StopToken cleanly (caller knows stop_reason).
-          fr = FinishReason::StopToken;
-          finished = true;
+    // 2. Admit queued requests into available slots immediately (no HoL wait!).
+    //    Cap cumulative cold-prefill admission time per tick when requests are
+    //    already streaming so long cold prefills never freeze active decoders,
+    //    while warm prefix-cached waves (<200 ms) admit all 4 slots
+    //    immediately.
+    double admitted_prefill_ms = 0.0;
+    while (static_cast<int32_t>(active.size()) < max_batch) {
+      if (!active.empty() && admitted_prefill_ms >= 250.0)
+        break;
+      PendingRequest req;
+      {
+        std::lock_guard<std::mutex> lock(req_mu_);
+        if (req_queue_.empty())
           break;
-        }
-        emit.push_back(t);
-        ++generated;
-        if (think_open >= 0 && t == think_open) {
-          in_thinking = true;
-        } else if (think_close >= 0 && t == think_close) {
-          in_thinking = false;
-        } else if (in_thinking) {
-          ++thinking_tokens;
-        }
-        if (generated >= max_tokens) {
-          fr = FinishReason::Length;
-          finished = true;
-          break;
-        }
+        req = std::move(req_queue_.front());
+        req_queue_.pop_front();
       }
 
-      if (!emit.empty() || fr != FinishReason::None) {
-        TokenEvent ev;
-        ev.req_id = req.req_id;
-        ev.token_ids = std::move(emit);
-        ev.finish_reason = fr;
-        ev.prompt_tokens = prompt_len;
-        ev.cached_tokens = 0;
-        ev.completion_tokens = generated;
-        push_event(std::move(ev));
-      }
-    };
-
-    process_emitted(p_out.token_ids);
-
-    while (!finished) {
+      const int32_t prompt_len = static_cast<int32_t>(req.prompt_ids.size());
       if (stopping_.load(std::memory_order_acquire) ||
           is_cancelled(req.req_id)) {
         TokenEvent ev;
         ev.req_id = req.req_id;
         ev.finish_reason = FinishReason::Aborted;
         ev.prompt_tokens = prompt_len;
-        ev.completion_tokens = generated;
         push_event(std::move(ev));
-        finished = true;
-        break;
+        std::lock_guard<std::mutex> lock(req_mu_);
+        cancelled_ids_.erase(req.req_id);
+        continue;
       }
 
-      // Engine-side hard thinking_budget enforcement: inject `</think>`!
-      if (req.params.thinking_budget > 0 && in_thinking &&
-          !thinking_closed_by_budget && think_close >= 0 &&
-          thinking_tokens >= req.params.thinking_budget) {
-        thinking_closed_by_budget = true;
-        in_thinking = false;
+      ActiveRequest ar;
+      ar.req = std::move(req);
+      ar.prompt_len = prompt_len;
+      ar.stops = ar.req.params.stop_token_ids;
+      if (eos_id >= 0 && !contains_token(ar.stops, eos_id)) {
+        ar.stops.push_back(eos_id);
+      }
+      ar.max_tokens = std::max(1, ar.req.params.max_tokens);
+      ar.mtp_k = (ar.req.params.mtp_k >= 0) ? ar.req.params.mtp_k
+                                            : backend_->default_mtp_k();
+      for (int32_t tid : ar.req.prompt_ids) {
+        if (think_open >= 0 && tid == think_open)
+          ar.in_thinking = true;
+        else if (think_close >= 0 && tid == think_close)
+          ar.in_thinking = false;
+      }
+
+      auto st = backend_->acquire_slot(ar.slot_id);
+      if (!st.is_ok()) {
+        emit_error(ar.req.req_id, prompt_len, 0, 0, st.message);
+        continue;
+      }
+
+      BackendStepOutput p_out;
+      st = backend_->prefill_slot(ar.slot_id, ar.req.prompt_ids, ar.req.images,
+                                  ar.req.params.temperature, ar.req.params.seed,
+                                  p_out);
+      if (!st.is_ok()) {
+        backend_->release_slot(ar.slot_id);
+        emit_error(ar.req.req_id, prompt_len, 0, 0, st.message);
+        continue;
+      }
+
+      ar.cached_tokens = p_out.cached_tokens;
+      admitted_prefill_ms += p_out.elapsed_ms;
+      // Release prompt/image payload memory once prefilled.
+      ar.req.prompt_ids.clear();
+      ar.req.images.clear();
+
+      process_emitted(ar, p_out.token_ids);
+      if (ar.finished) {
+        finalize_request(ar);
+      } else {
+        active.push_back(std::move(ar));
+      }
+    }
+
+    if (active.empty()) {
+      if (stopping_.load(std::memory_order_acquire))
+        break;
+      continue;
+    }
+
+    // 3. Handle cancellations & engine-side thinking_budget per active slot.
+    for (size_t i = 0; i < active.size();) {
+      auto &ar = active[i];
+      if (stopping_.load(std::memory_order_acquire) ||
+          is_cancelled(ar.req.req_id)) {
+        TokenEvent ev;
+        ev.req_id = ar.req.req_id;
+        ev.finish_reason = FinishReason::Aborted;
+        ev.prompt_tokens = ar.prompt_len;
+        ev.cached_tokens = ar.cached_tokens;
+        ev.completion_tokens = ar.generated;
+        push_event(std::move(ev));
+        ar.finished = true;
+        finalize_request(ar);
+        active.erase(active.begin() + static_cast<ptrdiff_t>(i));
+        continue;
+      }
+
+      if (ar.req.params.thinking_budget > 0 && ar.in_thinking &&
+          !ar.thinking_closed_by_budget && think_close >= 0 &&
+          ar.thinking_tokens >= ar.req.params.thinking_budget) {
+        ar.thinking_closed_by_budget = true;
+        ar.in_thinking = false;
         BackendStepOutput f_out;
-        st = backend_->force_tokens({think_close}, req.params.temperature,
-                                    f_out);
+        auto st = backend_->force_tokens_slot(ar.slot_id, {think_close},
+                                              ar.req.params.temperature, f_out);
         if (!st.is_ok()) {
-          emit_error(st.message, generated);
-          finished = true;
-          break;
+          emit_error(ar.req.req_id, ar.prompt_len, ar.cached_tokens,
+                     ar.generated, st.message);
+          ar.finished = true;
+          finalize_request(ar);
+          active.erase(active.begin() + static_cast<ptrdiff_t>(i));
+          continue;
         }
         std::vector<int32_t> forced;
         forced.push_back(think_close);
         for (int32_t nt : f_out.token_ids)
           forced.push_back(nt);
-        process_emitted(forced);
-        continue;
+        process_emitted(ar, forced);
+        if (ar.finished) {
+          finalize_request(ar);
+          active.erase(active.begin() + static_cast<ptrdiff_t>(i));
+          continue;
+        }
       }
-
-      // Cap MTP K when close to max_tokens to avoid wasted drafts.
-      const int32_t rem = max_tokens - generated;
-      const int32_t eff_k = (rem <= 1) ? 0 : std::min(mtp_k, rem - 1);
-
-      BackendStepOutput s_out;
-      st = backend_->step(eff_k, req.params.temperature, s_out);
-      if (!st.is_ok()) {
-        emit_error(st.message, generated);
-        finished = true;
-        break;
-      }
-      req_decode_ms += s_out.elapsed_ms;
-      req_draft_prop += static_cast<uint64_t>(s_out.draft_proposed);
-      req_draft_acc += static_cast<uint64_t>(s_out.draft_accepted);
-      process_emitted(s_out.token_ids);
+      ++i;
     }
 
-    {
-      std::lock_guard<std::mutex> lock(req_mu_);
-      cancelled_ids_.erase(req.req_id);
+    if (active.empty())
+      continue;
+
+    // 4. Execute ONE batched decode/MTP step across all active sequences!
+    //    Adaptive speculative depth by batch size (keeps total verify tokens
+    //    compact while maximizing throughput): B=1->K<=7, B=2->K=2, B>=3->K=1.
+    const int32_t B = static_cast<int32_t>(active.size());
+    const int32_t max_k_for_b = (B == 1) ? 7 : ((B == 2) ? 2 : 1);
+    int32_t batch_k = max_k_for_b;
+    for (const auto &ar : active) {
+      int32_t k_i = std::min(ar.mtp_k, max_k_for_b);
+      if (B == 1) {
+        const int32_t rem = ar.max_tokens - ar.generated;
+        k_i = (rem <= 1) ? 0 : std::min(k_i, rem - 1);
+      }
+      batch_k = std::min(batch_k, k_i);
     }
+
+    std::vector<BatchedStepItem> items;
+    items.reserve(static_cast<size_t>(B));
+    for (const auto &ar : active) {
+      items.push_back(
+          BatchedStepItem{ar.slot_id, ar.req.params.temperature, batch_k});
+    }
+
+    std::vector<BackendStepOutput> outs;
+    auto st = backend_->step_batch(items, outs);
+    if (!st.is_ok()) {
+      for (auto &ar : active) {
+        emit_error(ar.req.req_id, ar.prompt_len, ar.cached_tokens, ar.generated,
+                   st.message);
+        finalize_request(ar);
+      }
+      active.clear();
+      continue;
+    }
+
+    // Track true wall-clock GPU decode time once per batched step.
+    const double step_wall_ms = (!outs.empty()) ? outs[0].elapsed_ms : 0.0;
     {
       std::lock_guard<std::mutex> lock(metrics_mu_);
-      metrics_.requests_completed += 1;
-      metrics_.total_prompt_tokens += static_cast<uint64_t>(prompt_len);
-      metrics_.total_generated_tokens += static_cast<uint64_t>(generated);
-      metrics_.total_draft_proposed += req_draft_prop;
-      metrics_.total_draft_accepted += req_draft_acc;
-      total_decode_ms_ += req_decode_ms;
-      if (req_decode_ms > 0.0 && generated > 1) {
-        metrics_.last_decode_tps =
-            static_cast<double>(generated - 1) * 1000.0 / req_decode_ms;
-      }
-      if (total_decode_ms_ > 0.0) {
-        metrics_.avg_decode_tps =
-            static_cast<double>(metrics_.total_generated_tokens) * 1000.0 /
-            total_decode_ms_;
+      total_decode_ms_ += step_wall_ms;
+    }
+
+    for (size_t i = 0; i < active.size(); ++i) {
+      auto &ar = active[i];
+      const auto &o = outs[i];
+      ar.decode_ms += step_wall_ms;
+      ar.draft_prop += static_cast<uint64_t>(o.draft_proposed);
+      ar.draft_acc += static_cast<uint64_t>(o.draft_accepted);
+      process_emitted(ar, o.token_ids);
+    }
+
+    for (size_t i = 0; i < active.size();) {
+      if (active[i].finished) {
+        finalize_request(active[i]);
+        active.erase(active.begin() + static_cast<ptrdiff_t>(i));
+      } else {
+        ++i;
       }
     }
   }

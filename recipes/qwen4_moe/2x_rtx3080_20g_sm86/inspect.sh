@@ -32,15 +32,20 @@ MAX_VRAM="${MAX_VRAM:-18G}"
 HOST_KV_CACHE_SIZE="${HOST_KV_CACHE_SIZE:-auto}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-auto}"
 MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-4}"
-DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-}"
-if [[ "${DRAFT_MODEL_DIR}" == "auto" ]]; then
-  DFLASH_SNAP_ROOT="${HF_HUB_CACHE}/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots"
-  if [[ -d "${DFLASH_SNAP_ROOT}" ]]; then
-    DRAFT_MODEL_DIR="$(find "${DFLASH_SNAP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
-  else
+DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-auto}"
+case "${DRAFT_MODEL_DIR}" in
+  0|off|none|false)
     DRAFT_MODEL_DIR=""
-  fi
-fi
+    ;;
+  auto)
+    DFLASH_SNAP_ROOT="${HF_HUB_CACHE}/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots"
+    if [[ -d "${DFLASH_SNAP_ROOT}" ]]; then
+      DRAFT_MODEL_DIR="$(find "${DFLASH_SNAP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+    else
+      DRAFT_MODEL_DIR=""
+    fi
+    ;;
+esac
 MTP_K="${MTP_K:-}"
 ENABLE_MTP="${ENABLE_MTP:-1}"
 ENABLE_VISION="${ENABLE_VISION:-1}"

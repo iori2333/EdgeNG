@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
+
+EDGENG_BIN="${EDGENG_BIN:-${REPO_ROOT}/.venv/bin/edgeng}"
+if [[ ! -x "${EDGENG_BIN}" ]]; then
+  if command -v edgeng >/dev/null 2>&1; then
+    EDGENG_BIN="$(command -v edgeng)"
+  else
+    echo "error: edgeng executable not found (checked ${EDGENG_BIN} and PATH)" >&2
+    exit 1
+  fi
+fi
+
+HF_HUB_CACHE="${HF_HUB_CACHE:-/data/models/huggingface/hub}"
+if [[ -z "${MODEL_DIR:-}" ]]; then
+  SNAP_ROOT="${HF_HUB_CACHE}/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots"
+  if [[ -d "${SNAP_ROOT}" ]]; then
+    MODEL_DIR="$(find "${SNAP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+  fi
+fi
+if [[ -z "${MODEL_DIR:-}" || ! -f "${MODEL_DIR}/config.json" ]]; then
+  echo "error: MODEL_DIR not set or missing config.json." >&2
+  echo "Set MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 before running this script." >&2
+  exit 1
+fi
+
+DEVICES="${DEVICES:-0,1}"
+MAX_VRAM="${MAX_VRAM:-18G}"
+HOST_KV_CACHE_SIZE="${HOST_KV_CACHE_SIZE:-auto}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-auto}"
+MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-4}"
+MTP_K="${MTP_K:-3}"
+ENABLE_MTP="${ENABLE_MTP:-1}"
+ENABLE_VISION="${ENABLE_VISION:-1}"
+ENABLE_PREFIX_CACHE="${ENABLE_PREFIX_CACHE:-1}"
+ENABLE_CUDA_GRAPH="${ENABLE_CUDA_GRAPH:-1}"
+
+CMD=(
+  "${EDGENG_BIN}" inspect
+  --model-dir "${MODEL_DIR}"
+  --model-type qwen4_moe
+  --devices "${DEVICES}"
+  --max-vram "${MAX_VRAM}"
+  --host-kv-cache-size "${HOST_KV_CACHE_SIZE}"
+  --max-seq-len "${MAX_SEQ_LEN}"
+  --max-batch-size "${MAX_BATCH_SIZE}"
+  --mtp-k "${MTP_K}"
+)
+
+[[ "${ENABLE_MTP}" == "0" ]] && CMD+=(--no-mtp)
+[[ "${ENABLE_VISION}" == "0" ]] && CMD+=(--no-vision)
+[[ "${ENABLE_PREFIX_CACHE}" == "0" ]] && CMD+=(--no-prefix-cache)
+[[ "${ENABLE_CUDA_GRAPH}" == "0" ]] && CMD+=(--no-cuda-graph)
+
+exec "${CMD[@]}" "$@"

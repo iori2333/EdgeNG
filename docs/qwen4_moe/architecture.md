@@ -1,0 +1,92 @@
+# Qwen4-35B-A3B-NVFP4 模型结构、并行切分与状态管理
+
+本文档说明 `packages/models/qwen4_moe/` 中架构无关的模型实现，涵盖权重维度与放置策略、双卡 Plan-B 并行拓扑、Host RAM PLE 异步查表、GDN 混合状态 MTP 回滚、双层 GPU+Host prefix cache、双阶段 KV Pool 内存计算以及模型专属 CLI 选项。
+
+> `sm_86`（RTX 3080 20GB）相关的 CUDA/PTX 算子实现、通信协议及 `ncu`/`nsys`/端到端实测数据见 [sm86.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/sm86.md)；Tokenizer、模板编码、流式解析与图像预处理见 [codec.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/codec.md)。
+
+---
+
+## 1. 模型模块维度与放置（基于 Checkpoint Safetensors 与 `config.json`）
+
+| 子模块 | 数量与维度 | 原始精度 | 原始大小 | Plan-B 放置与并行策略 |
+| :--- | :--- | :--- | :--- | :--- |
+| **PLE N-gram 表** (`layers.1.ple.ple_embedding`) | 128 shards × `[1250028, 128]`（16 heads, 2/3-gram） | FP8 E4M3 + F32 scale | 20.48 GB | Host RAM `mmap` 常驻 + prefault；CPU 异步查表（2 KB/token），与 Layer 0 计算重叠 |
+| **Routed Experts** (`layers.0..39.mlp.experts`) | 40 层 × 256 Experts, Top-8, `inter=512, H=2048` | NVFP4 (U8 + Block-16 F8_E4M3 + F32) | 18.12 GB | EP=2 分片（每卡 128 experts，约 9.06 GB），保留完整 `[512, 2048]` 形状 |
+| **Linear Attention (GDN)** (`layers.*.linear_attn`) | 30 层（每 4 层前 3 层）；K: `16×128`, V: `32×128`, `conv1d(k=4)` | BF16（state 为 FP32） | 2.02 GB | TP=2 按 head 切分（每卡 `8K / 16V` heads），每卡权重与 GDN state 减半 |
+| **Full Attention + Sparse Indexer** (`layers.*.self_attn`) | 10 层（第 3, 7, …, 39 层）；GQA `16:2`, `D=256`, sigmoid gate, 25% MRoPE, indexer `budget=2048, compress=4` | BF16 | 0.57 GB | TP=2 按 head 切分（每卡 `8Q / 1KV` heads），每卡 INT8 KV 字节成本减半 |
+| **Hyper-Connections (mHC)** (`*hyper_connection*`) | `hc_count=4`（残差流宽 `8192`）, `hc_lowrank=256` | BF16 | 0.69 GB | 双卡复制（加载期可选转 W8A8） |
+| **Shared Experts + Router + PLE Proj** | 40 层 Shared (`inter=512`) + Router (`256×2048`) + `layers.1.ple.{conv1d,k,v}` | BF16 | 0.38 GB | 双卡复制；Shared Expert 与 EP2 all-reduce 重叠执行 |
+| **MTP Layer** (`mtp.*`) | 1 层 Full Attn（含 Indexer）+ HC + 256 Experts + Shared | BF16 | 1.72 GB | MTP Attn 采用 TP=2，MTP Experts 采用 EP=2（每卡 128 experts），支持 W8A8 量化 |
+| **`embed_tokens` & `lm_head`** | `vocab_size = 248,320`, `H = 2048`，权重不共享 | BF16 | 2.03 GB | `embed_tokens` 置于 Host RAM 查表（零 GPU 显存占用）；`lm_head` 采用 TP=2（每卡 `124,160` 行），另配低比特 Draft LM head |
+| **Vision Encoder (`model.visual.*`)** | 27 层 ViT (`H=1152, 16 heads, head_dim=72`) + 2×2 Merger (`4608->2048`) | BF16 | 0.89 GB | 驻留 GPU 0，配合 64-bit `image_hash` LRU 缓存复用视觉嵌入 |
+
+---
+
+## 2. 双卡并行拓扑：Plan-A 与 Plan-B 权衡
+
+双卡部署存在两种主要切分方案：
+- **Plan-A（Replicated Non-Experts + Zero-Dispatch EP2）**：两卡复制全部 GDN 与 Full Attention 权重，每层仅在 MoE 末尾做 1 次 all-reduce（40 次/步），但每卡需重复读取 30 层 GDN + 10 层 Full Attention 权重并保存完整 GDN state 与 KV cache。
+- **Plan-B（TP2 GDN / FullAttn / LMHead + Zero-Dispatch EP2 MoE，当前默认实现）**：
+  1. **保留完整 Expert 矩阵**：EP2 保持每个 routed expert 为完整的 `[512, 2048]` 矩阵；两卡在进入 MoE 前激活一致，无需 all-to-all dispatch。
+  2. **Attention 权重与状态减半**：30 层 GDN（`16K / 32V -> 8K / 16V`）和 10+1 层 Full Attention（`16Q / 2KV -> 8Q / 1KV`）可整除 TP2，使每卡权重读取量、30 层 GDN state（`60 MB -> 30 MB/slot`）及 11 层 INT8 KV cache（`~5.94 KiB/token`）均减半。
+  3. **通信开销可控**：每层 attention 末尾增加 1 次 `4 KB ~ 32 KB`（`T × H × 2B`）的小消息 all-reduce；当该小包 all-reduce 延迟低于减少的固定权重访存时间时，Plan-B 在延迟与上下文容量两方面均优于 Plan-A。
+
+---
+
+## 3. Host RAM PLE 与 `embed_tokens` 异步流水
+
+`layers.1.ple` 位于 Layer 1（第 2 层），其 2-gram / 3-gram 查表（16 heads × 128 B FP8 = `2 KB/token`）仅依赖输入 token 窗口 `(t-2, t-1, t)`：
+- **Host RAM 常驻**：20.48 GB PLE 表与 1.02 GB `embed_tokens` 通过 `SafetensorsArchive` `mmap` 驻留主机内存，单步 decode 仅传输数 KB 数据至 GPU。
+- **与 Layer 0 重叠**：入口处异步执行 CPU 查表与 H2D 拷贝，在 GPU 计算 Layer 0 期间完成数据准备。
+- **Page Cache 控制**：GPU 权重加载完毕后调用 `advise_dontneed_except({"ple_embedding", "embed_tokens"})` 释放已拷贝至显存的权重页缓存，再以多线程 `prefault_tables(8)` 预热 21.5 GB Host 表，避免运行期出现磁盘缺页。
+
+---
+
+## 4. 混合状态管理与双层 Prefix Cache
+
+每条活跃序列维护三类状态：
+1. **11 层 Full Attention INT8 Paged KV + Sparse Indexer**（10 层主模型 + 1 层 MTP，`BLOCK_SIZE = 16`）：包含 INT8 `k_cache/v_cache`、per-token scales、每 4-token 压缩的 `k_comp_i8/scale` 以及尾部 `k_raw_ring / k_pos_ring`。TP2 下每槽每页占用 `97,328 B`（`5.94 KiB/token`）；MTP 回滚为 O(1) 长度截断。
+2. **30 层 GDN 卷积与 Layer 1 PLE 卷积状态**：因果深度卷积状态体量较小，verify 窗口保存连续输入并按接受步数 `n_accept` 滑动更新。
+3. **30 层 GDN 递推状态（TP2 下 `16 × 128 × 128 FP32 = 1 MiB/L`，30 层共 `30 MiB/slot`）**：
+   - 采用 **Read-Only Verify + Fast Commit**：verify 阶段只读稳定状态 $S_t$ 推进 $W = K+1$ 步产出输出，将中间 $(q, k, v, \alpha, \beta)$ 与 `qkv_raw` 暂存于 per-slot verify buffer；rejection sampling 确定接受长度 $n_{\text{accept}} \in [1, W]$ 后，由 batched Fast Commit 核按 `n_accept` 步提交卷积与状态矩阵 $S$，避免为每条序列维护 $K$ 份 30 MiB 状态副本。
+
+### 4.1 双层 GPU + Pinned Host Prefix Cache（`packages/models/qwen4_moe/src/prefix_cache.cu`）
+因 GDN 递推状态无法按 KV 页任意拼接，前缀缓存由 **16-token 引用计数去重 KV 页池** 与 **断点循环状态快照池** 组成：
+- **Tier-1 GPU 池**：
+  - **去重 KV 页池**：对 11 层完整 16-token 页按 `链式 token 哈希 + PrefixImageSig(image_hash, offset, num_tokens)` 索引并引用计数，跨请求共享相同前缀页且隔离不同图像。
+  - **断点快照池**：单槽约 `30.95 MiB/GPU`（含 30 层 GDN 状态/卷积、PLE 卷积、`last_hc`、最多 2 个非对齐边界 KV 尾页、最多 3 行环表尾行），支持任意非 16/4 对齐长度的比特级恢复，并在恢复后清零尾部 `k_comp` 以避免稀疏索引残留。
+- **Tier-2 Pinned Host RAM 池**：
+  - 启动期按 `--host-kv-cache-size` 一次性 `cudaHostAlloc` 预分配，运行期不动态分配。
+  - 当 GPU 快照槽或 GPU KV 页池满时，LRU 淘汰条目的快照与 KV 页 D2H 溢出至 Tier-2 Host 池（保留页级去重）；再次命中时自动 H2D 晋升回 GPU，晋升过程中保护目标条目不被淘汰。
+- **Lazy Reset**：单流连续请求命中当前槽位活跃前缀时直接复用活跃 KV，跳过拷贝。
+
+---
+
+## 5. 双阶段 KV Pool 内存模型与 Qwen4 CLI 选项
+
+`Qwen4DualGpuEngine::init()` 与 `Qwen4ModelCodec.estimate_memory_plan()`（供 `edgeng inspect` 使用）共享同一套内存计算模型：
+- **Phase 1 固定占用**：TP2 权重 Arena 默认 `10.75 GiB/GPU`（单卡 `21.5 GiB`）、fixed scratch `384 MiB/GPU`、GPU 0 ViT 约 `0.89 GiB`、CUDA Graph/运行期余量（`512 MiB` 开启 Graph / `192 MiB` 关闭）。
+- **Phase 2 活跃 KV 与 Prefix Cache 分配**：
+  - 每活跃槽固定状态（30 层 GDN + verify buffer + PLE/HC + indexer ring）：约 `38.4 MiB/slot`；
+  - 每 16-token 上下文页（全槽位合计 + 页表 + indexer 打分缓冲）：`num_slots × 97,328 B + 132 B`；
+  - `--max-seq-len auto`（`0`）时，扣除固定状态后的可用 GPU 预算按 `1 - prefix_kv_ratio`（默认 `0.65`）计算 `effective_max_seq_len`（向下对齐 256 tokens，上限为 `max_position_embeddings = 262,144`），余量分配给 GPU prefix cache（约 25% 快照槽、75% 去重 KV 页）；
+  - Tier-2 Host 池在 `--host-kv-cache-size auto` 下读取 `/proc/meminfo MemAvailable`，扣留 `30 GiB`（22 GiB Host PLE/embed + 8 GiB OS 余量）后取余量的 25%（默认上限 `8 GiB`，显式传参可超过该上限），在各 rank 均分并按约 25% 快照 / 75% Host KV 页预分配。
+
+### Qwen4 专属 CLI 选项（由 `Qwen4ModelCodec` 注册）
+| CLI 参数 | 对应 `model_options` 键 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `--qwen4-no-prefault` | `prefault_host_tables=false` | `true` | 跳过启动期 prefault 20.5 GiB Host PLE 表 |
+| `--qwen4-fp32-gdn-verify` | `force_fp32_gdn_verify=true` | `false` | MTP verify 阶段使用 FP32 GDN 递推 |
+| `--qwen4-force-host-shm` | `force_host_shm=true` | `false` | 强制使用 host-mapped SHM 通信路径 |
+| `--qwen4-mtp-pos-offset N` | `mtp_pos_offset` | `0` | 设置 MTP 层的 RoPE 位置偏移 |
+| `--qwen4-gpu-snapshots N` | `gpu_snapshots` | `0` (auto) | 覆盖 GPU prefix cache 快照槽数量 |
+| `--qwen4-prefix-kv-ratio R` | `prefix_kv_ratio` | `0.35` | `--max-seq-len auto` 下 GPU prefix cache 预算占比（`0.0..0.75`） |
+
+---
+
+## 6. MTP × EP2 特性与自适应 `K(B)` 策略
+
+1. **固定权重均摊**：NVFP4 routed experts 单个约 `1.77 MB`，单 token 仅激活 8 个专家，占单步访存比例较低；大部分带宽消耗为与 token 数无关的非专家权重和状态，因此多步 MTP 验证能够有效均摊固定读量。
+2. **EP2 负载随窗口趋于均衡**：$K=0$ 时单层仅 8 个专家分配给 2 卡，随机偏斜较明显；验证窗口 $W \ge 4$ 时去重激活专家增至约 25–45 个，双卡负载方差显著下降。
+3. **Draft LM Head 轻量化**：1 层 MTP 主体读取量远小于 248K 全词表 `lm_head`；在 draft 阶段使用低比特 `lm_head`（如 INT4-G64）降低单步 draft 开销，主模型 verify 仍使用全词表执行 rejection sampling，保持输出分布无损。
+4. **自适应批大小推测深度 $K(B)$**：`B=1` 使用较高 $K$（`K <= 3..7`）降低单流 TPOT；并发增大时有效 token 数 $T = B(K+1)$ 上升，按实测拐点收敛至 `B=2 -> K=2`、`B>=3 -> K=1`。

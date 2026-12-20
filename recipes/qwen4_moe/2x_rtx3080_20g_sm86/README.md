@@ -73,8 +73,9 @@ Environment variables supported by `serve.sh` (and `inspect.sh` where applicable
 | `HOST_KV_CACHE_SIZE` | `auto` | Tier-2 pinned Host RAM KV Pool (`auto`, `8G`, `16G`, or `0` to disable) |
 | `MAX_SEQ_LEN` | `auto` | `auto` derives max context from GPU KV Pool, or explicit count (e.g., `65536`, `128k`) |
 | `MAX_BATCH_SIZE` | `4` | Concurrent continuous-batching slots (`1..4`) |
-| `MTP_K` | `3` | Default speculative draft horizon `K` (auto-capped to `K=2` at `B=2`, `K=1` at `B>=3`) |
-| `ENABLE_VISION` | `1` | Set `0` to disable 27L ViT (`--no-vision`, frees `~0.89 GiB` on GPU 0) |
+| `DRAFT_MODEL_DIR` | empty | Optional DFlash2 draft checkpoint path (or `auto` to locate `RadixArk/Qwen4-35B-A3B-Dflash2`) |
+| `MTP_K` | plugin default (`3`, or `7` with DFlash2) | Speculative draft horizon `K` (adaptive per batch: `B=2 -> K=2` builtin / `K=3` DFlash2, `B>=3 -> K=1`) |
+| `ENABLE_VISION` | `1` | Set `0` to disable 27L ViT (`--no-vision`, frees `~0.60 GiB/GPU`) |
 | `ENABLE_WARMUP` | `1` | Set `0` to skip `~251 ms` startup prefill/graph/ViT warmup (`--no-warmup`) |
 | `PREFAULT_HOST_TABLES` | `1` | Set `0` to skip 20.5 GiB Host PLE prefault (`--qwen4-no-prefault`, faster dev restart) |
 
@@ -83,6 +84,9 @@ Trailing arguments are forwarded directly to `edgeng serve`, and `--dry-run` pri
 ```bash
 # Preview exact command
 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/serve.sh --dry-run
+
+# Launch with DFlash2 block-diffusion speculative decoding (auto-selects K=7, ~984K unified KV context)
+DRAFT_MODEL_DIR=auto ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/serve.sh
 
 # Text-only mode with explicit 8 GiB Host KV Pool on port 8080
 ENABLE_VISION=0 HOST_KV_CACHE_SIZE=8G PORT=8080 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/serve.sh

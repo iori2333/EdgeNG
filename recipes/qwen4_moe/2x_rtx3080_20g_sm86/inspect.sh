@@ -32,7 +32,16 @@ MAX_VRAM="${MAX_VRAM:-18G}"
 HOST_KV_CACHE_SIZE="${HOST_KV_CACHE_SIZE:-auto}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-auto}"
 MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-4}"
-MTP_K="${MTP_K:-3}"
+DRAFT_MODEL_DIR="${DRAFT_MODEL_DIR:-}"
+if [[ "${DRAFT_MODEL_DIR}" == "auto" ]]; then
+  DFLASH_SNAP_ROOT="${HF_HUB_CACHE}/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots"
+  if [[ -d "${DFLASH_SNAP_ROOT}" ]]; then
+    DRAFT_MODEL_DIR="$(find "${DFLASH_SNAP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+  else
+    DRAFT_MODEL_DIR=""
+  fi
+fi
+MTP_K="${MTP_K:-}"
 ENABLE_MTP="${ENABLE_MTP:-1}"
 ENABLE_VISION="${ENABLE_VISION:-1}"
 ENABLE_PREFIX_CACHE="${ENABLE_PREFIX_CACHE:-1}"
@@ -47,9 +56,10 @@ CMD=(
   --host-kv-cache-size "${HOST_KV_CACHE_SIZE}"
   --max-seq-len "${MAX_SEQ_LEN}"
   --max-batch-size "${MAX_BATCH_SIZE}"
-  --mtp-k "${MTP_K}"
 )
 
+[[ -n "${DRAFT_MODEL_DIR}" ]] && CMD+=(--draft-model-dir "${DRAFT_MODEL_DIR}")
+[[ -n "${MTP_K}" ]] && CMD+=(--mtp-k "${MTP_K}")
 [[ "${ENABLE_MTP}" == "0" ]] && CMD+=(--no-mtp)
 [[ "${ENABLE_VISION}" == "0" ]] && CMD+=(--no-vision)
 [[ "${ENABLE_PREFIX_CACHE}" == "0" ]] && CMD+=(--no-prefix-cache)

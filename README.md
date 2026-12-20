@@ -176,3 +176,9 @@ cmake --build build/p0-sm86 --target format
   - [`docs/qwen4_moe/architecture.md`](docs/qwen4_moe/architecture.md) — Qwen4-35B-A3B-NVFP4 model layout, memory plan, and prefix cache
   - [`docs/qwen4_moe/codec.md`](docs/qwen4_moe/codec.md) — Tokenizer, chat templates, tool parser, and multimodal preprocessing
   - [`docs/qwen4_moe/sm86.md`](docs/qwen4_moe/sm86.md) — `sm_86` kernels, `pcie_dual` communicator, `ncu`/`nsys` Roofline analysis, and E2E benchmarks
+
+---
+
+## License
+
+EdgeNG is licensed under the [Apache License 2.0](LICENSE).

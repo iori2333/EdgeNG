@@ -44,6 +44,10 @@ public:
   // <10ms).
   void cancel(uint64_t req_id);
 
+  // Lock-free, signal-safe cancellation of all currently queued, prefilling,
+  // and active requests (used during graceful SIGINT/SIGTERM shutdown).
+  void cancel_all() noexcept;
+
   // Drains all queued TokenEvents and clears the eventfd counter.
   std::vector<TokenEvent> drain_events();
 
@@ -69,6 +73,7 @@ private:
   std::thread worker_;
   std::atomic<bool> stopping_{false};
   std::atomic<uint64_t> next_req_id_{1};
+  std::atomic<uint64_t> cancel_all_watermark_{0};
 
   std::mutex req_mu_;
   std::condition_variable req_cv_;

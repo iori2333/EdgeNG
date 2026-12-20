@@ -127,6 +127,7 @@ Status AsyncServingEngine::start(const ServingEngineConfig &cfg,
     total_decode_ms_ = 0.0;
   }
 
+  cancel_all_watermark_.store(0, std::memory_order_release);
   stopping_.store(false, std::memory_order_release);
   worker_ = std::thread(&AsyncServingEngine::worker_main, this);
   return Status::ok();
@@ -168,7 +169,19 @@ void AsyncServingEngine::cancel(uint64_t req_id) {
   cancelled_ids_.insert(req_id);
 }
 
+void AsyncServingEngine::cancel_all() noexcept {
+  const uint64_t wm = next_req_id_.load(std::memory_order_acquire);
+  uint64_t cur = cancel_all_watermark_.load(std::memory_order_relaxed);
+  while (cur < wm &&
+         !cancel_all_watermark_.compare_exchange_weak(
+             cur, wm, std::memory_order_release, std::memory_order_relaxed)) {
+  }
+}
+
 bool AsyncServingEngine::is_cancelled(uint64_t req_id) {
+  if (req_id < cancel_all_watermark_.load(std::memory_order_acquire)) {
+    return true;
+  }
   std::lock_guard<std::mutex> lock(req_mu_);
   return cancelled_ids_.count(req_id) > 0;
 }
@@ -401,7 +414,13 @@ void AsyncServingEngine::worker_main() {
         const int32_t front_len =
             static_cast<int32_t>(req_queue_.front().prompt_ids.size());
         const int32_t est_pages = (front_len + 15) / 16 + 16;
-        if (!active.empty() && backend_->available_kv_pages() < est_pages) {
+        const bool front_cancelled =
+            stopping_.load(std::memory_order_acquire) ||
+            req_queue_.front().req_id <
+                cancel_all_watermark_.load(std::memory_order_acquire) ||
+            cancelled_ids_.count(req_queue_.front().req_id) > 0;
+        if (!front_cancelled && !active.empty() &&
+            backend_->available_kv_pages() < est_pages) {
           break;
         }
         req = std::move(req_queue_.front());

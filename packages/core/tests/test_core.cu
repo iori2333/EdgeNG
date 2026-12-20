@@ -790,6 +790,26 @@ void test_async_serving_engine() {
   }
   check(r3_done && r4_aborted,
         "Expected mid-prefill cancellation to abort r4 cleanly");
+
+  // Test lock-free cancel_all() aborts both active and queued requests cleanly.
+  const uint64_t r5 = chunk_engine.submit({1, 2, 3, 4}, {}, csp);
+  const uint64_t r6 = chunk_engine.submit(std::vector<int32_t>(40, 5), {}, csp);
+  chunk_engine.cancel_all();
+  bool r5_done = false, r6_done = false;
+  for (int iter = 0; iter < 200 && !(r5_done && r6_done); ++iter) {
+    struct pollfd pfd{};
+    pfd.fd = chunk_engine.event_fd();
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, 500);
+    check(pr > 0, "cancel_all poll timeout");
+    for (const auto &ev : chunk_engine.drain_events()) {
+      if (ev.req_id == r5 && ev.finish_reason == edgeng::FinishReason::Aborted)
+        r5_done = true;
+      if (ev.req_id == r6 && ev.finish_reason == edgeng::FinishReason::Aborted)
+        r6_done = true;
+    }
+  }
+  check(r5_done && r6_done, "Expected cancel_all() to abort r5 and r6");
   chunk_engine.stop();
 
   std::printf("[PASS] AsyncServingEngine (eventfd + thinking_budget + B=4 "

@@ -1,0 +1,46 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "p0-sm86",
+      "displayName": "P0 Release (sm_86, Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/p0-sm86",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "EDGENG_CUDA_ARCHS": "86",
+        "EDGENG_COMM_BACKENDS": "pcie_dual",
+        "EDGENG_BUILD_TESTS": "ON",
+        "EDGENG_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "debug-sm86",
+      "displayName": "Debug (sm_86, Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug-sm86",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "EDGENG_CUDA_ARCHS": "86",
+        "EDGENG_COMM_BACKENDS": "pcie_dual",
+        "EDGENG_BUILD_TESTS": "ON",
+        "EDGENG_BUILD_BENCHMARKS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "p0-sm86",
+      "configurePreset": "p0-sm86"
+    },
+    {
+      "name": "debug-sm86",
+      "configurePreset": "debug-sm86"
+    }
+  ]
+}

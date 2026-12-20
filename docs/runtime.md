@@ -14,7 +14,7 @@
   - 当 `enable_warmup == true`（默认）时，`AsyncServingEngine::start()` 在 `init()` 成功后、暴露 `/health` 前调用 `backend_->warmup()`，且预热完成后须清空槽位与临时页、不向 prefix cache 或 `ServingMetrics` 写入记录。
   - 支持编译期注册和运行期 `dlopen("libedgeng_model_<type>.so")` 动态加载。
 - **`IModelRunner` & `ModelFactoryRegistry`**（`spi/model_runner.h`）：定义显存估算、权重绑定与单步前向接口。
-- **`ICommunicator` & `CommFactoryRegistry`**（`spi/comm.h`）：抽象多卡通信后端（如 `pcie_dual`），要求集合通信使用固定地址的设备端序列号以兼容 CUDA Graph replay。
+- **`ICommunicator` & `CommFactoryRegistry`**（`spi/comm.h`）：抽象多卡通信后端（如 `pcie_dual`），要求集合通信使用固定地址的设备端序列号以兼容 CUDA Graph replay。面向多组件异构并行（`DeviceMesh` / `CommGroup` / `ParallelPlan`）的 SPI 演进设计见 [docs/parallelism.md](file:///home/iori/workspace/edgeng/docs/parallelism.md)。
 
 ---
 

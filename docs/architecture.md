@@ -88,6 +88,7 @@ edgeng/
 ├── AGENTS.md                                # 语言、包边界、profiling 与提交规范
 ├── docs/                                    # 通用文档（根目录）+ 模型专项文档（子目录）
 │   ├── architecture.md                      # 总体架构、多包边界与文档索引
+│   ├── parallelism.md                       # 组件级并行规划、DeviceMesh 与边界转换设计
 │   ├── runtime.md                           # 通用 C++20 Runtime、KV Pool 预分配与 CUDA Graph
 │   ├── serving.md                           # 通用 nanobind 绑定、API 协议与分组 CLI
 │   └── <model>/                             # 模型专项目录（如 qwen4_moe/）
@@ -131,6 +132,7 @@ edgeng/
 ### 通用文档（`docs/`）
 1. [runtime.md](file:///home/iori/workspace/edgeng/docs/runtime.md) — C++20 Runtime Core、`IServingBackend` / `ICommunicator` SPI、连续批处理与自适应 MTP 调度、双阶段 GPU/Host KV Pool 预分配与自动 `max_seq_len` 推导、分层 offloading 与 `CudaGraphPool`。
 2. [serving.md](file:///home/iori/workspace/edgeng/docs/serving.md) — `nanobind` + `eventfd` 异步桥接、Anthropic Messages / OpenAI Chat / OpenAI Responses 协议适配、`BaseModelCodec` 插件 SPI、分组子命令 CLI（`edgeng serve | inspect | bench`）及 agent harness 协议行为。
+3. [parallelism.md](file:///home/iori/workspace/edgeng/docs/parallelism.md) — 组件级并行规划（`ParallelPlan`）、`DeviceMesh` / `CommGroup`、Init 期静态解析为 `RankShardDesc` 以及零热路径开销的边界转换演进设计。
 
 ### 模型专项文档（`docs/<model>/`）
 - `docs/qwen4_moe/`

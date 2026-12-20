@@ -1,0 +1,30 @@
+add_library(edgeng_core SHARED
+  src/common/cuda_utils.cu
+  src/memory/arena.cu
+  src/spi/registry.cpp
+  src/runtime/worker_group.cpp
+)
+add_library(edgeng::core ALIAS edgeng_core)
+
+target_include_directories(edgeng_core
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(edgeng_core
+  PUBLIC
+    CUDA::cudart
+    Threads::Threads
+)
+
+target_compile_options(edgeng_core PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
+)
+
+if(EDGENG_BUILD_TESTS)
+  add_executable(test_core tests/test_core.cu)
+  target_link_libraries(test_core PRIVATE edgeng::core)
+  add_test(NAME test_core COMMAND test_core)
+endif()

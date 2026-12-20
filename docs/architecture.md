@@ -87,9 +87,9 @@ edgeng/
 ├── CMakePresets.json                        # CMake 预设（如 p0-sm86）
 ├── AGENTS.md                                # 语言、包边界、profiling 与提交规范
 ├── docs/                                    # 通用文档（根目录）+ 模型专项文档（子目录）
-│   ├── ARCHITECTURE.md                      # 总体架构、多包边界与文档索引
-│   ├── RUNTIME_AND_MEMORY.md                # 通用 C++20 Runtime、KV Pool 预分配与 CUDA Graph
-│   ├── SERVING_AND_BINDING.md               # 通用 nanobind 绑定、API 协议与分组 CLI
+│   ├── architecture.md                      # 总体架构、多包边界与文档索引
+│   ├── runtime.md                           # 通用 C++20 Runtime、KV Pool 预分配与 CUDA Graph
+│   ├── serving.md                           # 通用 nanobind 绑定、API 协议与分组 CLI
 │   └── <model>/                             # 模型专项目录（如 qwen4_moe/）
 │       ├── architecture.md                  # 模型结构、并行方案、状态管理与内存模型（架构无关）
 │       ├── codec.md                         # 模板编码、流式解析与多模态预处理（架构无关）
@@ -129,8 +129,8 @@ edgeng/
 ## 4. 文档索引
 
 ### 通用文档（`docs/`）
-1. [RUNTIME_AND_MEMORY.md](file:///home/iori/workspace/edgeng/docs/RUNTIME_AND_MEMORY.md) — C++20 Runtime Core、`IServingBackend` / `ICommunicator` SPI、连续批处理与自适应 MTP 调度、双阶段 GPU/Host KV Pool 预分配与自动 `max_seq_len` 推导、分层 offloading 与 `CudaGraphPool`。
-2. [SERVING_AND_BINDING.md](file:///home/iori/workspace/edgeng/docs/SERVING_AND_BINDING.md) — `nanobind` + `eventfd` 异步桥接、Anthropic Messages / OpenAI Chat / OpenAI Responses 协议适配、`BaseModelCodec` 插件 SPI、分组子命令 CLI（`edgeng serve | inspect | bench`）及 agent harness 协议行为。
+1. [runtime.md](file:///home/iori/workspace/edgeng/docs/runtime.md) — C++20 Runtime Core、`IServingBackend` / `ICommunicator` SPI、连续批处理与自适应 MTP 调度、双阶段 GPU/Host KV Pool 预分配与自动 `max_seq_len` 推导、分层 offloading 与 `CudaGraphPool`。
+2. [serving.md](file:///home/iori/workspace/edgeng/docs/serving.md) — `nanobind` + `eventfd` 异步桥接、Anthropic Messages / OpenAI Chat / OpenAI Responses 协议适配、`BaseModelCodec` 插件 SPI、分组子命令 CLI（`edgeng serve | inspect | bench`）及 agent harness 协议行为。
 
 ### 模型专项文档（`docs/<model>/`）
 - `docs/qwen4_moe/`

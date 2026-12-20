@@ -184,3 +184,21 @@ T=6 时统一展开因子曾导致约 0.12 µs 回退，恢复 Split-K 路径的
 | **Prefill 2048（暖页）** | **`360.9 ms`** | **`5,675.0 tok/s`** | Chunk-32 WY GDN + INT8 TC FA2 Prefill |
 | **长上下文 Sparse Decode（`P=4096` / `8192`，Top-512 激活）** | `verify=7.16 ms` (`4K`) / `7.39 ms` (`8K`) | **`350.2`** (`4K`) / **`230.0`** (`8K`) | 跨越 2048 稀疏阈值后单步 Verify 延迟几乎恒定（仅 `+0.25 ms`），并修复了非 4 倍数块数下 `indexer_score_kernel` 的 warp-shuffle 死锁与非 16B 对齐 `float4` 访存 Bug |
 
+---
+
+## 8. Phase 3 多模态 27L ViT、nanobind + eventfd 引擎与多协议实机服务验证
+
+在完整接入 27 层纯 CUDA/cuBLAS `Qwen4VisionEncoder`（3D MRoPE + 48×48 双线性 `pos_embed` + 2D Axial RoPE + Tiled Bidirectional FlashAttention + 2×2 PatchMerger + 64-bit hash LRU）、`packages/core` 模型无关 `AsyncServingEngine`（Linux `eventfd`）、`packages/serve` `nanobind` 扩展（`_edgeng_ext`，仅链接 `libedgeng_core.so`，动态 `dlopen` 加载 `libedgeng_model_qwen4_moe.so`）以及 FastAPI 三协议服务端后，在双卡 RTX 3080 20GB 实机验证结果如下：
+
+- **显存占用**：GPU 0 `11.98 GB`（`11.09 GB` LLM + `0.89 GB` 27L ViT BF16 权重），GPU 1 `11.09 GB`（每卡剩余约 `7.6–8.5 GB` 显存）；启动后通过 `advise_dontneed_except({"ple_embedding", "embed_tokens"})` 仅释放 GPU 权重分片缓存并保留 21.5 GB Host PLE 分片常驻内存。
+- **单测与内存检测**：
+  - `Qwen4VisionEncoder` 对 FP32 参考实现 `cos = 0.999986`，`compute-sanitizer --tool memcheck` 0 errors；
+  - CTest 7/7 全部通过（含 `AsyncServingEngine` `eventfd` + `thinking_budget` 单测）；
+  - Pytest 4/4 全部通过（anti-injection `EncodeSegment`、字节级 UTF-8 多字节流式防乱码、实时 XML `<tool_call>` -> JSON 增量状态机、三协议 HTTP 适配器）。
+- **双卡实机 HTTP 端到端验证（`MTP K=3`）**：
+  - **全流程平均 Decode 吞吐**：**`308.02 tok/s`**（7 个真实请求合计生成 420 tokens，MTP 实测接收率 **`60.7%`** `272 / 448`）。
+  - **Anthropic `/v1/messages`（Claude Code 协议）**：流式 SSE 在 `0.21 s` 内完成 `message_start -> ping -> tool_use (Read CMakeLists.txt) -> input_json_delta -> message_delta(stop_reason="tool_use") -> message_stop`，多轮 `tool_result` 正确闭环回答 `edgeng` 项目信息；`thinking_budget=24` 硬截断由 C++ 引擎强制注入 `</think>` 后无缝继续输出正文。
+  - **真实多模态视觉端到端**：输入 `384×256` Base64 PNG 测试图（红圆、蓝方、`EDGENG 3080` 文字），经 27 层 ViT + 3D MRoPE + 双卡 NVFP4 推理总耗时仅 **`0.49 s`**（141 prompt tokens + 102 output tokens），精准识别红圆、蓝方与 `EDGENG 3080` OCR 文字。
+  - **OpenAI `/v1/chat/completions` 与 `/v1/responses`**：流式 SSE、`reasoning_content`、`tool_calls` 及 `previous_response_id` 多轮记忆链全部实机通过。
+
+

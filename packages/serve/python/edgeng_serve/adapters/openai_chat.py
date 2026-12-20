@@ -8,7 +8,7 @@ import uuid
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from edgeng_serve.async_engine import AsyncEngineProtocol
 from edgeng_serve.codec_base import BaseModelCodec
@@ -25,7 +25,11 @@ from edgeng_serve.ir import (
     ToolArgsDelta,
     ToolCallStart,
 )
-from edgeng_serve.runner import run_canonical_stream
+from edgeng_serve.runner import (
+    ClosingStreamingResponse,
+    aclose_shielded,
+    run_canonical_stream,
+)
 
 
 def _openai_error(status_code: int, message: str, err_type: str = "invalid_request_error") -> JSONResponse:
@@ -181,22 +185,26 @@ def create_openai_chat_router(
             tool_calls: dict[int, dict[str, Any]] = {}
             fin = FinishDelta(reason="stop")
 
-            async for delta in run_canonical_stream(engine, codec, creq):
-                if isinstance(delta, ThinkingDelta):
-                    thinking_buf.append(delta.text)
-                elif isinstance(delta, TextDelta):
-                    text_buf.append(delta.text)
-                elif isinstance(delta, ToolCallStart):
-                    tool_calls[delta.index] = {
-                        "id": delta.call_id,
-                        "name": delta.name,
-                        "args": [],
-                    }
-                elif isinstance(delta, ToolArgsDelta):
-                    if delta.index in tool_calls:
-                        tool_calls[delta.index]["args"].append(delta.json_delta)
-                elif isinstance(delta, FinishDelta):
-                    fin = delta
+            canon_stream = run_canonical_stream(engine, codec, creq, request=request)
+            try:
+                async for delta in canon_stream:
+                    if isinstance(delta, ThinkingDelta):
+                        thinking_buf.append(delta.text)
+                    elif isinstance(delta, TextDelta):
+                        text_buf.append(delta.text)
+                    elif isinstance(delta, ToolCallStart):
+                        tool_calls[delta.index] = {
+                            "id": delta.call_id,
+                            "name": delta.name,
+                            "args": [],
+                        }
+                    elif isinstance(delta, ToolArgsDelta):
+                        if delta.index in tool_calls:
+                            tool_calls[delta.index]["args"].append(delta.json_delta)
+                    elif isinstance(delta, FinishDelta):
+                        fin = delta
+            finally:
+                await aclose_shielded(canon_stream)
 
             if fin.reason == "error":
                 return _openai_error(500, fin.error_message, "server_error")
@@ -262,37 +270,44 @@ def create_openai_chat_router(
             yield chunk({"role": "assistant", "content": ""})
             fin = FinishDelta(reason="stop")
 
-            async for delta in run_canonical_stream(engine, codec, creq):
-                if isinstance(delta, ThinkingDelta):
-                    yield chunk({"reasoning_content": delta.text})
-                elif isinstance(delta, TextDelta):
-                    yield chunk({"content": delta.text})
-                elif isinstance(delta, ToolCallStart):
-                    yield chunk(
-                        {
-                            "tool_calls": [
-                                {
-                                    "index": delta.index,
-                                    "id": delta.call_id,
-                                    "type": "function",
-                                    "function": {"name": delta.name, "arguments": ""},
-                                }
-                            ]
-                        }
-                    )
-                elif isinstance(delta, ToolArgsDelta):
-                    yield chunk(
-                        {
-                            "tool_calls": [
-                                {
-                                    "index": delta.index,
-                                    "function": {"arguments": delta.json_delta},
-                                }
-                            ]
-                        }
-                    )
-                elif isinstance(delta, FinishDelta):
-                    fin = delta
+            canon_stream = run_canonical_stream(engine, codec, creq, request=request)
+            try:
+                async for delta in canon_stream:
+                    if isinstance(delta, ThinkingDelta):
+                        yield chunk({"reasoning_content": delta.text})
+                    elif isinstance(delta, TextDelta):
+                        yield chunk({"content": delta.text})
+                    elif isinstance(delta, ToolCallStart):
+                        yield chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": delta.index,
+                                        "id": delta.call_id,
+                                        "type": "function",
+                                        "function": {"name": delta.name, "arguments": ""},
+                                    }
+                                ]
+                            }
+                        )
+                    elif isinstance(delta, ToolArgsDelta):
+                        yield chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": delta.index,
+                                        "function": {"arguments": delta.json_delta},
+                                    }
+                                ]
+                            }
+                        )
+                    elif isinstance(delta, FinishDelta):
+                        fin = delta
+            finally:
+                await aclose_shielded(canon_stream)
+
+            if fin.reason == "aborted":
+                return
 
             yield chunk({}, finish_reason=_map_finish_reason(fin.reason))
             if include_usage:
@@ -308,7 +323,7 @@ def create_openai_chat_router(
                 )
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             sse_gen(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},

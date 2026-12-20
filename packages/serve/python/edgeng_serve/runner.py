@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from typing import AsyncIterator
+import asyncio
+import contextlib
+from typing import Any, AsyncIterator, Awaitable, Callable
+
+import anyio
+from fastapi.responses import StreamingResponse
 
 from edgeng_serve.async_engine import AsyncEngineProtocol, EngineSamplingConfig
 from edgeng_serve.codec_base import BaseModelCodec
@@ -16,14 +21,42 @@ from edgeng_serve.ir import (
 )
 
 
+class ClosingStreamingResponse(StreamingResponse):
+    """StreamingResponse that deterministically closes its async body iterator
+    on client disconnect or cancellation so upstream C++ GPU requests abort
+    immediately without waiting for Python GC."""
+
+    async def stream_response(self, send: Any) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                with anyio.CancelScope(shield=True):
+                    with contextlib.suppress(BaseException):
+                        await aclose()
+
+
+async def aclose_shielded(gen: Any) -> None:
+    """Deterministically close an async generator even inside a cancelled scope."""
+    aclose = getattr(gen, "aclose", None)
+    if aclose is not None:
+        with anyio.CancelScope(shield=True):
+            with contextlib.suppress(BaseException):
+                await aclose()
+
+
 async def run_canonical_stream(
     engine: AsyncEngineProtocol,
     codec: BaseModelCodec,
     req: CanonicalRequest,
     *,
     pre_encoded: EncodedPrompt | None = None,
+    request: Any = None,
+    disconnect_poll_interval: float = 0.05,
 ) -> AsyncIterator[CanonicalDelta]:
-    """Encode request, drive async C++ engine, parse tokens, handle stop_sequences."""
+    """Encode request, drive async C++ engine, parse tokens, handle stop_sequences
+    and prompt client-disconnect cancellation for both streaming and non-streaming."""
     encoded = pre_encoded if pre_encoded is not None else codec.encode_request(req)
     parser = codec.create_stream_parser(
         req.tools, initial_in_thinking=encoded.initial_in_thinking
@@ -39,6 +72,10 @@ async def run_canonical_stream(
         stop_token_ids=encoded.stop_token_ids,
     )
 
+    disconnect_check: Callable[[], Awaitable[bool]] | None = (
+        getattr(request, "is_disconnected", None) if request is not None else None
+    )
+
     stop_seqs = [s for s in req.stop_sequences if s]
     max_stop_len = max((len(s) for s in stop_seqs), default=0)
     text_hold = ""
@@ -48,6 +85,7 @@ async def run_canonical_stream(
     completion_tokens = 0
     raw_finish = "stop"
     error_message = ""
+    client_disconnected = False
 
     def _filter_text(chunk: str) -> tuple[str, str | None]:
         nonlocal text_hold
@@ -74,8 +112,41 @@ async def run_canonical_stream(
 
     stream = engine.stream_generate(encoded, sampling)
     sent_prefill_usage = False
+    next_task: asyncio.Task[Any] | None = None
     try:
-        async for ev in stream:
+        while True:
+            if disconnect_check is not None and await disconnect_check():
+                client_disconnected = True
+                raw_finish = "aborted"
+                break
+
+            if disconnect_check is not None:
+                next_task = asyncio.create_task(stream.__anext__())
+                while True:
+                    done, _ = await asyncio.wait(
+                        {next_task}, timeout=disconnect_poll_interval
+                    )
+                    if next_task in done:
+                        break
+                    if await disconnect_check():
+                        client_disconnected = True
+                        raw_finish = "aborted"
+                        break
+                if client_disconnected:
+                    break
+                try:
+                    ev = next_task.result()
+                except StopAsyncIteration:
+                    next_task = None
+                    break
+                finally:
+                    next_task = None
+            else:
+                try:
+                    ev = await stream.__anext__()
+                except StopAsyncIteration:
+                    break
+
             if ev.prompt_tokens > 0:
                 prompt_tokens = ev.prompt_tokens
             if ev.cached_tokens > 0:
@@ -111,9 +182,21 @@ async def run_canonical_stream(
                 error_message = ev.error_message
                 break
     finally:
-        aclose = getattr(stream, "aclose", None)
-        if aclose is not None:
-            await aclose()
+        if next_task is not None and not next_task.done():
+            next_task.cancel()
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(BaseException):
+                    await next_task
+        await aclose_shielded(stream)
+
+    if client_disconnected:
+        yield FinishDelta(
+            reason="aborted",
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
+        )
+        return
 
     if matched_stop is None:
         for delta in parser.finish():

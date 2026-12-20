@@ -631,3 +631,193 @@ def test_cli_serve_warmup_flag():
 
     args_skip = parser.parse_args(["--model-dir", MODEL_DIR, "--no-warmup"])
     assert args_skip.no_warmup is True
+
+
+@pytest.mark.anyio
+async def test_client_disconnect_cancellation_and_sigint_exit(qwen4_codec):
+    import asyncio
+    import socket
+    import time
+    import uvicorn
+    from edgeng_serve.app import create_app
+    from edgeng_serve.async_engine import EngineEvent, EngineSamplingConfig
+    from edgeng_serve.ir import EncodedPrompt
+
+    class SlowTrackingEngine:
+        def __init__(self) -> None:
+            self.active: set[int] = set()
+            self.queues: dict[int, asyncio.Queue[EngineEvent]] = {}
+            self.next_id = 1
+            self.stopped = False
+
+        def is_ready(self) -> bool:
+            return True
+
+        def get_metrics(self) -> dict[str, Any]:
+            return {"ready": True}
+
+        def stop(self) -> None:
+            self.stopped = True
+
+        def cancel_all(self) -> None:
+            for rid, q in list(self.queues.items()):
+                q.put_nowait(
+                    EngineEvent(req_id=rid, token_ids=[], finish_reason="aborted")
+                )
+
+        async def stream_generate(
+            self, encoded: EncodedPrompt, sampling: EngineSamplingConfig
+        ):
+            rid = self.next_id
+            self.next_id += 1
+            q: asyncio.Queue[EngineEvent] = asyncio.Queue()
+            self.active.add(rid)
+            self.queues[rid] = q
+
+            async def producer() -> None:
+                await asyncio.sleep(0.35)
+                for i in range(1, 200):
+                    q.put_nowait(
+                        EngineEvent(
+                            req_id=rid,
+                            token_ids=[100],
+                            finish_reason="none",
+                            prompt_tokens=10,
+                            completion_tokens=i,
+                        )
+                    )
+                    await asyncio.sleep(0.02)
+                q.put_nowait(
+                    EngineEvent(
+                        req_id=rid,
+                        token_ids=[],
+                        finish_reason="stop",
+                        prompt_tokens=10,
+                        completion_tokens=200,
+                    )
+                )
+
+            pt = asyncio.create_task(producer())
+            try:
+                while True:
+                    ev = await q.get()
+                    yield ev
+                    if ev.finish_reason != "none":
+                        break
+            finally:
+                pt.cancel()
+                self.queues.pop(rid, None)
+                self.active.discard(rid)
+
+    eng = SlowTrackingEngine()
+    app = create_app(eng, qwen4_codec, "qwen4-test")
+
+    class _TestServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            super().handle_exit(sig, frame)
+            eng.cancel_all()
+
+    # Pick an ephemeral localhost port.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    cfg = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="error", timeout_graceful_shutdown=3
+    )
+    srv = _TestServer(cfg)
+    srv_task = asyncio.create_task(srv.serve())
+    while not srv.started:
+        await asyncio.sleep(0.02)
+
+    def fire(path: str, payload: dict[str, Any]) -> socket.socket:
+        body = json.dumps(payload).encode("utf-8")
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(
+            (
+                f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+            ).encode("ascii")
+            + body
+        )
+        return s
+
+    # 1. Non-streaming disconnect cancels engine promptly.
+    s1 = fire(
+        "/v1/messages",
+        {
+            "model": "qwen4-test",
+            "max_tokens": 200,
+            "stream": False,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    await asyncio.sleep(0.08)
+    assert len(eng.active) == 1
+    s1.close()
+    await asyncio.sleep(0.20)
+    assert not eng.active
+
+    # 2. Streaming mid-prefill disconnect cancels engine promptly.
+    s2 = fire(
+        "/v1/messages",
+        {
+            "model": "qwen4-test",
+            "max_tokens": 200,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    await asyncio.sleep(0.08)
+    assert len(eng.active) == 1
+    s2.close()
+    await asyncio.sleep(0.20)
+    assert not eng.active
+
+    # 3. Streaming mid-decode disconnect (OpenAI Chat) cancels engine promptly.
+    s3 = fire(
+        "/v1/chat/completions",
+        {
+            "model": "qwen4-test",
+            "max_tokens": 200,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    await asyncio.sleep(0.45)
+    assert len(eng.active) == 1
+    s3.close()
+    await asyncio.sleep(0.20)
+    assert not eng.active
+
+    # 4. Graceful exit with active streaming + non-streaming requests completes <1s.
+    s4 = fire(
+        "/v1/messages",
+        {
+            "model": "qwen4-test",
+            "max_tokens": 200,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    s5 = fire(
+        "/v1/responses",
+        {
+            "model": "qwen4-test",
+            "max_output_tokens": 200,
+            "stream": False,
+            "input": "hi",
+        },
+    )
+    await asyncio.sleep(0.10)
+    assert len(eng.active) == 2
+    t0 = time.perf_counter()
+    # Trigger exit via should_exit + cancel_all (same path as handle_exit without re-raising SIGINT into pytest).
+    srv.should_exit = True
+    eng.cancel_all()
+    await asyncio.wait_for(srv_task, timeout=2.0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    s4.close()
+    s5.close()
+    assert elapsed_ms < 1000.0
+    assert not eng.active and eng.stopped

@@ -160,6 +160,7 @@ NB_MODULE(_edgeng_ext, m) {
           nb::call_guard<nb::gil_scoped_release>())
       .def("cancel", &edgeng::AsyncServingEngine::cancel, nb::arg("req_id"),
            nb::call_guard<nb::gil_scoped_release>())
+      .def("cancel_all", &edgeng::AsyncServingEngine::cancel_all)
       .def("drain_events",
            [](edgeng::AsyncServingEngine &self) {
              std::vector<edgeng::TokenEvent> evs;

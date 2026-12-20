@@ -17,7 +17,7 @@ import uuid
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from edgeng_serve.async_engine import AsyncEngineProtocol
 from edgeng_serve.codec_base import BaseModelCodec
@@ -36,7 +36,11 @@ from edgeng_serve.ir import (
     ToolCallEnd,
     ToolCallStart,
 )
-from edgeng_serve.runner import run_canonical_stream
+from edgeng_serve.runner import (
+    ClosingStreamingResponse,
+    aclose_shielded,
+    run_canonical_stream,
+)
 
 
 def _opt_float(body: dict[str, Any], key: str, default: float) -> float:
@@ -338,24 +342,28 @@ def create_anthropic_router(
             tool_calls: dict[int, dict[str, Any]] = {}
             finish: FinishDelta | None = None
 
-            async for delta in run_canonical_stream(
-                engine, codec, creq, pre_encoded=encoded_prompt
-            ):
-                if isinstance(delta, ThinkingDelta):
-                    thinking_buf.append(delta.text)
-                elif isinstance(delta, TextDelta):
-                    text_buf.append(delta.text)
-                elif isinstance(delta, ToolCallStart):
-                    tool_calls[delta.index] = {
-                        "id": delta.call_id,
-                        "name": delta.name,
-                        "args": [],
-                    }
-                elif isinstance(delta, ToolArgsDelta):
-                    if delta.index in tool_calls:
-                        tool_calls[delta.index]["args"].append(delta.json_delta)
-                elif isinstance(delta, FinishDelta):
-                    finish = delta
+            canon_stream = run_canonical_stream(
+                engine, codec, creq, pre_encoded=encoded_prompt, request=request
+            )
+            try:
+                async for delta in canon_stream:
+                    if isinstance(delta, ThinkingDelta):
+                        thinking_buf.append(delta.text)
+                    elif isinstance(delta, TextDelta):
+                        text_buf.append(delta.text)
+                    elif isinstance(delta, ToolCallStart):
+                        tool_calls[delta.index] = {
+                            "id": delta.call_id,
+                            "name": delta.name,
+                            "args": [],
+                        }
+                    elif isinstance(delta, ToolArgsDelta):
+                        if delta.index in tool_calls:
+                            tool_calls[delta.index]["args"].append(delta.json_delta)
+                    elif isinstance(delta, FinishDelta):
+                        finish = delta
+            finally:
+                await aclose_shielded(canon_stream)
 
             if finish and finish.reason == "error":
                 return _anthropic_error(500, "api_error", finish.error_message)
@@ -479,102 +487,109 @@ def create_anthropic_router(
                 open_block_kind = None
                 return out
 
-            async for delta in run_canonical_stream(
-                engine, codec, creq, pre_encoded=encoded_prompt
-            ):
-                if isinstance(delta, PrefillUsageDelta):
-                    for chunk in emit_message_start(
-                        delta.prompt_tokens, delta.cached_tokens
-                    ):
-                        yield chunk
-                    continue
-
-                if not started:
-                    for chunk in emit_message_start(est_prompt, 0):
-                        yield chunk
-
-                if isinstance(delta, ThinkingDelta):
-                    if open_block_kind != "thinking":
-                        for chunk in close_open_block():
+            canon_stream = run_canonical_stream(
+                engine, codec, creq, pre_encoded=encoded_prompt, request=request
+            )
+            try:
+                async for delta in canon_stream:
+                    if isinstance(delta, PrefillUsageDelta):
+                        for chunk in emit_message_start(
+                            delta.prompt_tokens, delta.cached_tokens
+                        ):
                             yield chunk
-                        block_index += 1
-                        open_block_kind = "thinking"
-                        thinking_hasher = hashlib.sha256()
-                        yield _sse(
-                            "content_block_start",
-                            {
-                                "type": "content_block_start",
-                                "index": block_index,
-                                "content_block": {"type": "thinking", "thinking": ""},
-                            },
-                        )
-                    thinking_hasher.update(delta.text.encode("utf-8"))
-                    yield _sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": block_index,
-                            "delta": {"type": "thinking_delta", "thinking": delta.text},
-                        },
-                    )
-                elif isinstance(delta, TextDelta):
-                    if open_block_kind != "text":
-                        for chunk in close_open_block():
+                        continue
+
+                    if not started:
+                        for chunk in emit_message_start(est_prompt, 0):
                             yield chunk
-                        block_index += 1
-                        open_block_kind = "text"
-                        yield _sse(
-                            "content_block_start",
-                            {
-                                "type": "content_block_start",
-                                "index": block_index,
-                                "content_block": {"type": "text", "text": ""},
-                            },
-                        )
-                    yield _sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": block_index,
-                            "delta": {"type": "text_delta", "text": delta.text},
-                        },
-                    )
-                elif isinstance(delta, ToolCallStart):
-                    for chunk in close_open_block():
-                        yield chunk
-                    block_index += 1
-                    open_block_kind = "tool_use"
-                    yield _sse(
-                        "content_block_start",
-                        {
-                            "type": "content_block_start",
-                            "index": block_index,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": delta.call_id,
-                                "name": delta.name,
-                                "input": {},
-                            },
-                        },
-                    )
-                elif isinstance(delta, ToolArgsDelta):
-                    if open_block_kind == "tool_use":
+
+                    if isinstance(delta, ThinkingDelta):
+                        if open_block_kind != "thinking":
+                            for chunk in close_open_block():
+                                yield chunk
+                            block_index += 1
+                            open_block_kind = "thinking"
+                            thinking_hasher = hashlib.sha256()
+                            yield _sse(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": {"type": "thinking", "thinking": ""},
+                                },
+                            )
+                        thinking_hasher.update(delta.text.encode("utf-8"))
                         yield _sse(
                             "content_block_delta",
                             {
                                 "type": "content_block_delta",
                                 "index": block_index,
-                                "delta": {
-                                    "type": "input_json_delta",
-                                    "partial_json": delta.json_delta,
+                                "delta": {"type": "thinking_delta", "thinking": delta.text},
+                            },
+                        )
+                    elif isinstance(delta, TextDelta):
+                        if open_block_kind != "text":
+                            for chunk in close_open_block():
+                                yield chunk
+                            block_index += 1
+                            open_block_kind = "text"
+                            yield _sse(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": {"type": "text", "text": ""},
+                                },
+                            )
+                        yield _sse(
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": {"type": "text_delta", "text": delta.text},
+                            },
+                        )
+                    elif isinstance(delta, ToolCallStart):
+                        for chunk in close_open_block():
+                            yield chunk
+                        block_index += 1
+                        open_block_kind = "tool_use"
+                        yield _sse(
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": block_index,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": delta.call_id,
+                                    "name": delta.name,
+                                    "input": {},
                                 },
                             },
                         )
-                elif isinstance(delta, ToolCallEnd):
-                    for chunk in close_open_block():
-                        yield chunk
-                elif isinstance(delta, FinishDelta):
-                    fin = delta
+                    elif isinstance(delta, ToolArgsDelta):
+                        if open_block_kind == "tool_use":
+                            yield _sse(
+                                "content_block_delta",
+                                {
+                                    "type": "content_block_delta",
+                                    "index": block_index,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": delta.json_delta,
+                                    },
+                                },
+                            )
+                    elif isinstance(delta, ToolCallEnd):
+                        for chunk in close_open_block():
+                            yield chunk
+                    elif isinstance(delta, FinishDelta):
+                        fin = delta
+            finally:
+                await aclose_shielded(canon_stream)
+
+            if fin.reason == "aborted":
+                return
 
             for chunk in close_open_block():
                 yield chunk
@@ -620,7 +635,7 @@ def create_anthropic_router(
             )
             yield _sse("message_stop", {"type": "message_stop"})
 
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             event_gen(),
             media_type="text/event-stream",
             headers={

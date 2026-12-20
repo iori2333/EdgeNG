@@ -9,7 +9,7 @@ from collections import OrderedDict
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from edgeng_serve.async_engine import AsyncEngineProtocol
 from edgeng_serve.codec_base import BaseModelCodec
@@ -27,7 +27,11 @@ from edgeng_serve.ir import (
     ToolCallEnd,
     ToolCallStart,
 )
-from edgeng_serve.runner import run_canonical_stream
+from edgeng_serve.runner import (
+    ClosingStreamingResponse,
+    aclose_shielded,
+    run_canonical_stream,
+)
 
 
 def _responses_error(status_code: int, message: str, err_type: str = "invalid_request_error") -> JSONResponse:
@@ -279,22 +283,26 @@ def create_openai_responses_router(
             tool_calls: dict[int, dict[str, Any]] = {}
             fin = FinishDelta(reason="stop")
 
-            async for delta in run_canonical_stream(engine, codec, creq):
-                if isinstance(delta, ThinkingDelta):
-                    thinking_buf.append(delta.text)
-                elif isinstance(delta, TextDelta):
-                    text_buf.append(delta.text)
-                elif isinstance(delta, ToolCallStart):
-                    tool_calls[delta.index] = {
-                        "id": delta.call_id,
-                        "name": delta.name,
-                        "args": [],
-                    }
-                elif isinstance(delta, ToolArgsDelta):
-                    if delta.index in tool_calls:
-                        tool_calls[delta.index]["args"].append(delta.json_delta)
-                elif isinstance(delta, FinishDelta):
-                    fin = delta
+            canon_stream = run_canonical_stream(engine, codec, creq, request=request)
+            try:
+                async for delta in canon_stream:
+                    if isinstance(delta, ThinkingDelta):
+                        thinking_buf.append(delta.text)
+                    elif isinstance(delta, TextDelta):
+                        text_buf.append(delta.text)
+                    elif isinstance(delta, ToolCallStart):
+                        tool_calls[delta.index] = {
+                            "id": delta.call_id,
+                            "name": delta.name,
+                            "args": [],
+                        }
+                    elif isinstance(delta, ToolArgsDelta):
+                        if delta.index in tool_calls:
+                            tool_calls[delta.index]["args"].append(delta.json_delta)
+                    elif isinstance(delta, FinishDelta):
+                        fin = delta
+            finally:
+                await aclose_shielded(canon_stream)
 
             if fin.reason == "error":
                 return _responses_error(500, fin.error_message, "server_error")
@@ -359,118 +367,125 @@ def create_openai_responses_router(
             active_fc: dict[int, tuple[str, int]] = {}
             fin = FinishDelta(reason="stop")
 
-            async for delta in run_canonical_stream(engine, codec, creq):
-                if isinstance(delta, ThinkingDelta):
-                    if rs_item_id is None:
-                        rs_item_id = f"rs_{uuid.uuid4().hex[:20]}"
-                        rs_output_idx = len(output_items)
-                        item = {"id": rs_item_id, "type": "reasoning", "summary": []}
-                        output_items.append(item)
+            canon_stream = run_canonical_stream(engine, codec, creq, request=request)
+            try:
+                async for delta in canon_stream:
+                    if isinstance(delta, ThinkingDelta):
+                        if rs_item_id is None:
+                            rs_item_id = f"rs_{uuid.uuid4().hex[:20]}"
+                            rs_output_idx = len(output_items)
+                            item = {"id": rs_item_id, "type": "reasoning", "summary": []}
+                            output_items.append(item)
+                            yield _sse(
+                                "response.output_item.added",
+                                {
+                                    "type": "response.output_item.added",
+                                    "output_index": rs_output_idx,
+                                    "item": item,
+                                },
+                            )
+                        thinking_buf.append(delta.text)
                         yield _sse(
-                            "response.output_item.added",
+                            "response.reasoning_summary_text.delta",
                             {
-                                "type": "response.output_item.added",
+                                "type": "response.reasoning_summary_text.delta",
+                                "item_id": rs_item_id,
                                 "output_index": rs_output_idx,
-                                "item": item,
+                                "summary_index": 0,
+                                "delta": delta.text,
                             },
                         )
-                    thinking_buf.append(delta.text)
-                    yield _sse(
-                        "response.reasoning_summary_text.delta",
-                        {
-                            "type": "response.reasoning_summary_text.delta",
-                            "item_id": rs_item_id,
-                            "output_index": rs_output_idx,
-                            "summary_index": 0,
-                            "delta": delta.text,
-                        },
-                    )
-                elif isinstance(delta, TextDelta):
-                    if msg_item_id is None:
-                        msg_item_id = f"msg_{uuid.uuid4().hex[:20]}"
-                        msg_output_idx = len(output_items)
+                    elif isinstance(delta, TextDelta):
+                        if msg_item_id is None:
+                            msg_item_id = f"msg_{uuid.uuid4().hex[:20]}"
+                            msg_output_idx = len(output_items)
+                            item = {
+                                "id": msg_item_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "status": "in_progress",
+                                "content": [],
+                            }
+                            output_items.append(item)
+                            yield _sse(
+                                "response.output_item.added",
+                                {
+                                    "type": "response.output_item.added",
+                                    "output_index": msg_output_idx,
+                                    "item": item,
+                                },
+                            )
+                        text_buf.append(delta.text)
+                        yield _sse(
+                            "response.output_text.delta",
+                            {
+                                "type": "response.output_text.delta",
+                                "item_id": msg_item_id,
+                                "output_index": msg_output_idx,
+                                "content_index": 0,
+                                "delta": delta.text,
+                            },
+                        )
+                    elif isinstance(delta, ToolCallStart):
+                        fc_id = f"fc_{uuid.uuid4().hex[:20]}"
+                        out_idx = len(output_items)
+                        active_fc[delta.index] = (fc_id, out_idx)
+                        tool_calls[delta.index] = {
+                            "id": delta.call_id,
+                            "name": delta.name,
+                            "args": [],
+                        }
                         item = {
-                            "id": msg_item_id,
-                            "type": "message",
-                            "role": "assistant",
+                            "id": fc_id,
+                            "type": "function_call",
+                            "call_id": delta.call_id,
+                            "name": delta.name,
+                            "arguments": "",
                             "status": "in_progress",
-                            "content": [],
                         }
                         output_items.append(item)
                         yield _sse(
                             "response.output_item.added",
                             {
                                 "type": "response.output_item.added",
-                                "output_index": msg_output_idx,
+                                "output_index": out_idx,
                                 "item": item,
                             },
                         )
-                    text_buf.append(delta.text)
-                    yield _sse(
-                        "response.output_text.delta",
-                        {
-                            "type": "response.output_text.delta",
-                            "item_id": msg_item_id,
-                            "output_index": msg_output_idx,
-                            "content_index": 0,
-                            "delta": delta.text,
-                        },
-                    )
-                elif isinstance(delta, ToolCallStart):
-                    fc_id = f"fc_{uuid.uuid4().hex[:20]}"
-                    out_idx = len(output_items)
-                    active_fc[delta.index] = (fc_id, out_idx)
-                    tool_calls[delta.index] = {
-                        "id": delta.call_id,
-                        "name": delta.name,
-                        "args": [],
-                    }
-                    item = {
-                        "id": fc_id,
-                        "type": "function_call",
-                        "call_id": delta.call_id,
-                        "name": delta.name,
-                        "arguments": "",
-                        "status": "in_progress",
-                    }
-                    output_items.append(item)
-                    yield _sse(
-                        "response.output_item.added",
-                        {
-                            "type": "response.output_item.added",
-                            "output_index": out_idx,
-                            "item": item,
-                        },
-                    )
-                elif isinstance(delta, ToolArgsDelta):
-                    if delta.index in active_fc:
-                        fc_id, out_idx = active_fc[delta.index]
-                        tool_calls[delta.index]["args"].append(delta.json_delta)
-                        yield _sse(
-                            "response.function_call_arguments.delta",
-                            {
-                                "type": "response.function_call_arguments.delta",
-                                "item_id": fc_id,
-                                "output_index": out_idx,
-                                "delta": delta.json_delta,
-                            },
-                        )
-                elif isinstance(delta, ToolCallEnd):
-                    if delta.index in active_fc:
-                        fc_id, out_idx = active_fc[delta.index]
-                        full_args = "".join(tool_calls[delta.index]["args"]) or "{}"
-                        output_items[out_idx]["arguments"] = full_args
-                        output_items[out_idx]["status"] = "completed"
-                        yield _sse(
-                            "response.output_item.done",
-                            {
-                                "type": "response.output_item.done",
-                                "output_index": out_idx,
-                                "item": output_items[out_idx],
-                            },
-                        )
-                elif isinstance(delta, FinishDelta):
-                    fin = delta
+                    elif isinstance(delta, ToolArgsDelta):
+                        if delta.index in active_fc:
+                            fc_id, out_idx = active_fc[delta.index]
+                            tool_calls[delta.index]["args"].append(delta.json_delta)
+                            yield _sse(
+                                "response.function_call_arguments.delta",
+                                {
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": fc_id,
+                                    "output_index": out_idx,
+                                    "delta": delta.json_delta,
+                                },
+                            )
+                    elif isinstance(delta, ToolCallEnd):
+                        if delta.index in active_fc:
+                            fc_id, out_idx = active_fc[delta.index]
+                            full_args = "".join(tool_calls[delta.index]["args"]) or "{}"
+                            output_items[out_idx]["arguments"] = full_args
+                            output_items[out_idx]["status"] = "completed"
+                            yield _sse(
+                                "response.output_item.done",
+                                {
+                                    "type": "response.output_item.done",
+                                    "output_index": out_idx,
+                                    "item": output_items[out_idx],
+                                },
+                            )
+                    elif isinstance(delta, FinishDelta):
+                        fin = delta
+            finally:
+                await aclose_shielded(canon_stream)
+
+            if fin.reason == "aborted":
+                return
 
             thinking_txt = "".join(thinking_buf)
             text_txt = "".join(text_buf)
@@ -510,7 +525,7 @@ def create_openai_responses_router(
                 },
             )
 
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             sse_gen(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},

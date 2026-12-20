@@ -165,6 +165,7 @@ class NativeAsyncEngine:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queues: dict[int, asyncio.Queue[EngineEvent]] = {}
         self._started = False
+        self._shutting_down = False
 
     def start_sync(self) -> None:
         """Start the C++ GPU engine synchronously (before binding event loop)."""
@@ -185,7 +186,31 @@ class NativeAsyncEngine:
         self._loop = target_loop
         self._loop.add_reader(self._engine.event_fd(), self._on_eventfd_ready)
 
+    def _abort_pending_queues(self) -> None:
+        for rid, q in list(self._queues.items()):
+            q.put_nowait(
+                EngineEvent(req_id=rid, token_ids=[], finish_reason="aborted")
+            )
+
+    def cancel_all(self) -> None:
+        """Abort all in-flight C++ GPU requests and wake awaiting HTTP handlers.
+
+        Safe to invoke from a POSIX SIGINT/SIGTERM signal handler: C++
+        `cancel_all()` is lock-free and Python queue wakeups are scheduled via
+        `loop.call_soon_threadsafe`.
+        """
+        self._shutting_down = True
+        if self._started:
+            self._engine.cancel_all()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._abort_pending_queues)
+            except RuntimeError:
+                pass
+
     def stop(self) -> None:
+        self.cancel_all()
         if self._loop is not None and self._started:
             try:
                 self._loop.remove_reader(self._engine.event_fd())
@@ -219,6 +244,9 @@ class NativeAsyncEngine:
     async def stream_generate(
         self, encoded: EncodedPrompt, sampling: EngineSamplingConfig
     ) -> AsyncIterator[EngineEvent]:
+        if self._shutting_down:
+            yield EngineEvent(req_id=0, token_ids=[], finish_reason="aborted")
+            return
         self.attach_loop(asyncio.get_running_loop())
 
         sp = self._ext.SamplingParams()

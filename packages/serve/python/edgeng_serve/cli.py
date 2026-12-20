@@ -468,7 +468,26 @@ def _run_serve(argv: list[str]) -> int:
     )
 
     app = create_app(engine, codec, model_name=model_name)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+    class _EdgeNGUvicornServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            super().handle_exit(sig, frame)
+            # Abort in-flight GPU requests immediately on first SIGINT/SIGTERM
+            # so active HTTP/SSE handlers exit promptly and lifespan shuts down.
+            engine.cancel_all()
+
+    config = uvicorn.Config(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        timeout_graceful_shutdown=3,
+    )
+    server = _EdgeNGUvicornServer(config)
+    try:
+        server.run()
+    finally:
+        engine.stop()
     return 0
 
 

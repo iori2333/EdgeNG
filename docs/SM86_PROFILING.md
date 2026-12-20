@@ -201,4 +201,64 @@ T=6 时统一展开因子曾导致约 0.12 µs 回退，恢复 Split-K 路径的
   - **真实多模态视觉端到端**：输入 `384×256` Base64 PNG 测试图（红圆、蓝方、`EDGENG 3080` 文字），经 27 层 ViT + 3D MRoPE + 双卡 NVFP4 推理总耗时仅 **`0.49 s`**（141 prompt tokens + 102 output tokens），精准识别红圆、蓝方与 `EDGENG 3080` OCR 文字。
   - **OpenAI `/v1/chat/completions` 与 `/v1/responses`**：流式 SSE、`reasoning_content`、`tool_calls` 及 `previous_response_id` 多轮记忆链全部实机通过。
 
+---
+
+## 9. Phase 4 双层前缀缓存（Prefix Cache）与低并发（`C = 1..4`）端到端实测及瓶颈分析
+
+围绕单用户 / Claude Code 等真实低并发场景（`C = 1, 2, 4`），优先落地了面向 Qwen4 混合状态（10L Main + 1L MTP INT8 KV、Sparse Indexer `k_comp/k_raw_ring/k_pos_ring`、30L GDN 递推与卷积状态、Layer 1 PLE 卷积与 host `ple_ctx`、`last_hc`、3D MRoPE 偏移及多模态图像哈希隔离）的双层前缀缓存，并基于 `bench_e2e_low_concurrency.py` 与 `nsys` 完整剖析和优化了 `C = 1..4` 端到端瓶颈。
+
+### 9.1 GPU + Pinned Host RAM 双层 Prefix Cache
+
+- **显存与架构**：
+  - **Tier-1 GPU 16-token 分页去重 KV 池**：每卡 4,096 页（`65,536` 去重前缀 tokens，`~380 MiB / GPU`），基于引用计数与含多模态图像签名的 64-bit 链式前缀哈希跨请求去重。
+  - **Tier-1 GPU 循环状态快照池 + Tier-2 Pinned Host RAM LRU 降级池**：16 槽 GPU 快照（`~31.1 MiB / 槽 = ~498 MiB / GPU`，含 30L GDN 状态/卷积 + PLE 卷积 + `last_hc` + `<=2` 边界 KV 尾页 + `<=3` 环表尾行），容量满后自动 LRU 降级至 64 槽 Pinned Host RAM，命中时自动异步晋升回 GPU；配合单次启动的向量化打包/恢复核（`<0.1 ms`），且在恢复时自动清零 `>= (L/4)` 的尾部 `k_comp_i8 / k_comp_scale` 避免稀疏索引残留污染。
+  - **正确性与内存检测**：`test_qwen4_ops` 新增 `Test 7: Qwen4PrefixCache`（覆盖分块去重、Tier-2 降级/晋升、图像哈希隔离及比特级状态还原），通过 `compute-sanitizer --tool memcheck` 0 errors 检验；同时在 Python 编码层新增 `EncodeSegment` 分段分词 LRU 缓存（256 项，`>=256` 字符系统提示免重复 BPE，10.8K 提示省去 `~18 ms` CPU 分词耗时）。
+- **前缀缓存独立实测（双卡 RTX 3080 20GB，HTTP SSE 端到端）**：
+  - **5,935 tokens 共享系统/代码库提示**：Cold TTFT **`994.1–1,008 ms`** -> Cached（`5,899 / 5,935 = 99.4%` 命中）**`30.4–30.7 ms`**（**`32.4–33.0×` TTFT 加速**）。
+  - **10,791–10,799 tokens 长上下文（Sparse Indexer `>2048` 激活）**：全冷 TTFT **`1,786 ms`**（跨前缀复用 4,096 tok 时 `1,131 ms`）-> Cached（`10,759 / 10,791 = 99.7%` 命中）**`32.1–32.3 ms`**（**`35.0–55.3×` TTFT 加速**）。
+  - **三轮 Claude Code Agent 连续对话（`6,266 -> 6,402 -> 6,521` tokens）**：缓存命中率递增 **`98.1% -> 99.1% -> 99.4%`**，TTFT 稳定在 **`56.7 -> 51.9 -> 48.1 ms`**，单流 Decode **`259.7 -> 297.4 -> 298.8 tok/s`**。
+
+### 9.2 低并发（`C = 1, 2, 4`）端到端瓶颈诊断与演进
+
+使用 `packages/serve/benchmarks/bench_e2e_low_concurrency.py`（Anthropic `/v1/messages` 流式 SSE，`~6.2K` 共享系统前缀 + 不同用户问题，`max_tokens = 128`，双卡 RTX 3080 20GB）系统对比四阶段端到端演进：
+
+| 并发与场景（`~6.2K` 输入，`128` 输出） | 阶段 1：串行冷启动（无缓存，`B=1`） | 阶段 2：串行 + Prefix Cache（`B=1`） | 阶段 3：连续批处理初版（`B=1..4` 分段图） | **阶段 4：Batched GDN + 整步单 CUDA Graph + `K(B)` 调优** | 相对串行冷启动收益 |
+| --- | --- | --- | --- | --- | --- |
+| **`WarmPrefix C=1`** | TTFT `1,022 ms`，总耗时 `1,505 ms`，`85.0 tok/s` | TTFT `61.0 ms`，TPOT `3.97 ms`（`252 tok/s`），`226.5 tok/s` | TTFT `60.4 ms`，TPOT `4.52 ms`，`201.9 tok/s` | **TTFT `57.8 ms`，TPOT `3.79 ms`（`263.5 tok/s`），总耗时 `539.7 ms`，`237.1 tok/s`** | **TTFT `17.7×`，E2E `2.79×`** |
+| **`WarmPrefix C=2`** | max TTFT `2,579 ms`，总耗时 `3,072 ms`，`83.3 tok/s` | max TTFT `638.0 ms`，总耗时 `1,151 ms`，`222.5 tok/s` | max TTFT `125.2 ms`，TPOT `5.98 ms`（`167 tok/s/req`），`289.9 tok/s` | **TTFT `90.6/123.0 ms`，TPOT `5.15 ms`（`194.2 tok/s/req`），总耗时 `756.9 ms`，`338.2 tok/s`** | **max TTFT `21.0×`，E2E `4.06×`**（超暖串行 `+52%`） |
+| **`WarmPrefix C=4`** | max TTFT `5,581 ms`，总耗时 `6,054 ms`，`84.6 tok/s` | max TTFT `1,630.4 ms`，总耗时 `2,170 ms`，`236.0 tok/s` | max TTFT `239.9 ms`，TPOT `8.33 ms`（`120 tok/s/req`），`411.7 tok/s` | **TTFT `147.3/230.9 ms`，TPOT `7.30 ms`（`137.0 tok/s/req`），总耗时 `1,115.4 ms`，`459.0 tok/s`** | **max TTFT `24.2×`，E2E `5.43×`**（超暖串行 `+94.5%`） |
+| **`ColdPrefix C=4`（无共享前缀）** | max TTFT `5,581 ms`，总耗时 `6,054 ms`，`84.6 tok/s` | — | max TTFT `4,166 ms`，总耗时 `5,149 ms`，`99.4 tok/s` | **max TTFT `4,166 ms`，总耗时 `5,081 ms`，`100.8 tok/s`** | 4× 6K 冷 Prefill 占 80% 耗时，受限于双卡 Prefill 算力/PCIe 带宽 |
+
+### 9.3 `nsys` 剖析与针对性算子/图优化明细（`ctx = 6,866` 稀疏激活）
+
+对阶段 3 的 `B=4, K=1 (T=8)` 稳态 Decode 执行 `nsys profile --cuda-graph-trace=node` 剖析（单步 `12.80–13.00 ms`，2,234 kernels/step），精确定位三大非 Roofline 瓶颈并逐一消除：
+
+1. **GDN 4 槽串行低占用启动（`1.500 ms/step`，600 launches/step）**：
+   - 原实现按槽位循环启动 `copy_strided_qkv_rows`（120×）+ `gdn_conv_l2norm_gates`（120×）+ `gdn_recurrence`（240×）+ `gdn_commit_conv_state`（120×）。
+   - 在 `packages/kernels/sm86/src/gdn.cu` 新增 `grid.y/z = B` 多槽批处理核并把 `qkv_raw` 保存直接融合进卷积核（`test_gdn` 新增 `B=4, W=2` 比特级一致性单测），将 **600 次启动压降至 120 次**（单步 GDN 节省 `~0.7 ms`）。
+2. **`index_qk_proj` 未合批（47 次/步）+ 10L FullAttn 打断 CUDA Graph（514 次 Eager 启动，`0.54 ms` gap）**：
+   - 将 `index_qk_proj` 提到槽位循环外按 `T = B*W` 单次合批计算（47 -> 12 次/步，减少 4× 权重读）；
+   - 为 `qwen4_indexer_prep`、`launch_indexer_topk_blocks` 和 `launch_int8_kv_flash_decode` 增加设备端 `d_kv_len_before` 与粗粒度桶化网格（`test_sparse_attn` 校验与宿主标量路径一致），将 **全部 40 层 Main + Verify Tail + 30L 批处理 Fast Commit 合并为 1 个整步单 CUDA Graph**，MTP Draft 合并为 **1 个整步单 CUDA Graph**（`B=1` 与 `B=2..4` 同步受益）。
+   - `nsys` 复测验证（`B=4, K=1`）：每步 Graph 启动次数从 **`23` 降至 `2`**（Verify 整步图 `9.94 ms` + Draft 整步图 `0.73 ms`），Eager kernel 启动数从 **`514` 降至 `57`**（仅剩变长 MTP Catch-Up `0.29 ms`），GPU Active 利用率从 `91.1%` 提升至 **`93.4%`**。
+3. **自适应批大小 MTP 深度 `K(B)` 调优**：
+   - 实测 `bench_qwen4_e2e --batch-sweep`（`ctx = 6,866`）表明 `B=2` 下 `K=2 (T=6)` 单步 `10.20 ms`（`448.3 tok/s`，`224.1 tok/s/req`）显著优于 `K=3 (T=8)` 的 `11.39 ms`（`356.7 tok/s`），将 `AsyncServingEngine` 调度策略调整为 `B=1 -> K<=3/7, B=2 -> K=2, B=3..4 -> K=1`。
+
+**纯 GPU 稳态批处理 Decode 实测汇总（`bench_qwen4_e2e --batch-sweep`, `ctx = 6,866`）**：
+
+| 批大小与配置 | 优化前（分段图） | **优化后（Batched GDN + 整步单图）** | 单用户吞吐 / TPOT | 聚合 Decode 吞吐 |
+| --- | --- | --- | --- | --- |
+| `B=1, K=0 (T=1)` | `5.88 ms/step` (`170.1 tok/s`) | **`5.74 ms/step`** | `174.1 tok/s` / `5.74 ms` | **`174.1 tok/s`** |
+| `B=1, K=3 (T=4)` | `9.15 ms/step` (`245–308 tok/s`) | **`9.00 ms/step`** | **`338.7 tok/s`** / **`2.95 ms`** | **`338.7 tok/s`** |
+| `B=2, K=2 (T=6)` | `10.58 ms/step` (`426.9 tok/s`) | **`10.20 ms/step`** | **`224.1 tok/s`** / **`4.46 ms`** | **`448.3 tok/s`** |
+| `B=3, K=1 (T=6)` | `10.83 ms/step` (`476.4 tok/s`) | **`10.07 ms/step`** | **`171.5 tok/s`** / **`5.83 ms`** | **`514.6 tok/s`** |
+| `B=4, K=0 (T=4)` | `9.03 ms/step` (`442.8 tok/s`) | **`8.24 ms/step`** | `121.3 tok/s` / `8.24 ms` | **`485.2 tok/s`** |
+| `B=4, K=1 (T=8)` | `12.64 ms/step` (`525.5 tok/s`) | **`11.44 ms/step`** | **`154.1 tok/s`** / **`6.49 ms`** | **`616.5 tok/s`** |
+
+### 9.4 当前残余端到端瓶颈结论（Roofline 边界）
+
+在 `B = 1..4` 整步单图与双层前缀缓存落地后，剩余耗时已逼近当前硬件平台（`2 × RTX 3080 20GB` + PCIe `host_mapped_shm`）的物理下界：
+1. **稳态 Decode 阶段（`B=4, K=1`, `11.44 ms/step`）**：93.4% GPU 活跃时间中，40L NVFP4 MoE（`2.37 ms`，98% DRAM 带宽）、W8A8 Linear + LMHead（`~2.2 ms`，85–98% DRAM 带宽）、84 次双卡 PCIe AllReduce（`1.56 ms`，PCIe 延迟下界）与 86 次 mHC 混合（`1.62 ms`）合计占去 `>75%` 耗时；剩余 `0.77 ms` 为三段 CPU-GPU 同步切换（Verify->CatchUp->Draft->Verify）。
+2. **冷前缀高负载场景（`ColdPrefix-C4`）**：4 路无共享前缀 6K 提示需合计 `~4.0 s` Prefill 计算（`~5,900 tok/s` 受双卡 Prefill 算力及 80 次大张量 PCIe AllReduce 限制），占总耗时 80%；在真实单人 Agent 场景中该瓶颈已被 Prefix Cache 消除（TTFT `1,000 ms -> 30–58 ms`），后续如需进一步改善多路冷长输入并存时的首字延迟与流式平滑度，可在 `IServingBackend` 演进为分块交错 Chunked Prefill。
+
+
 

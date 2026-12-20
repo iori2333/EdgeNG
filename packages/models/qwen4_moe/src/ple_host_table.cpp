@@ -208,21 +208,34 @@ void Qwen4HostTables::compute_ngram_ids(const int32_t *token_ids,
                                         const std::array<int32_t, 2> &prev_ctx,
                                         int64_t *out_ids) const {
   // Exact match to Qwen4MoeTextNGramEmbedding::_shift_right_ignore_eos +
-  // forward() in modeling_qwen4_moe.py.
+  // forward() in modeling_qwen4_moe.py. Uses stack storage on the decode hot
+  // path (num_tokens <= 16) to eliminate per-step heap allocations.
+  constexpr int32_t kStackMax = 18;
   const int32_t total = num_tokens + 2;
-  std::vector<int64_t> hist(static_cast<size_t>(total));
+  int64_t hist_stack[kStackMax];
+  int32_t seg_stack[kStackMax];
+  std::vector<int64_t> hist_heap;
+  std::vector<int32_t> seg_heap;
+  int64_t *hist = hist_stack;
+  int32_t *seg_start = seg_stack;
+  if (total > kStackMax) {
+    hist_heap.resize(static_cast<size_t>(total));
+    seg_heap.resize(static_cast<size_t>(total), 0);
+    hist = hist_heap.data();
+    seg_start = seg_heap.data();
+  }
+
   hist[0] = prev_ctx[0];
   hist[1] = prev_ctx[1];
   for (int32_t t = 0; t < num_tokens; ++t) {
-    hist[static_cast<size_t>(t + 2)] = token_ids[t];
+    hist[t + 2] = token_ids[t];
   }
 
   // Compute segment_start = previous_eos + 1 (strictly preceding EOS).
-  std::vector<int32_t> seg_start(static_cast<size_t>(total), 0);
   int32_t last_eos = -1;
   for (int32_t p = 0; p < total; ++p) {
-    seg_start[static_cast<size_t>(p)] = last_eos + 1;
-    if (hist[static_cast<size_t>(p)] == eos_token_id_) {
+    seg_start[p] = last_eos + 1;
+    if (hist[p] == eos_token_id_) {
       last_eos = p;
     }
   }
@@ -233,12 +246,10 @@ void Qwen4HostTables::compute_ngram_ids(const int32_t *token_ids,
 
   for (int32_t t = 0; t < num_tokens; ++t) {
     const int32_t p = t + 2;
-    const int32_t pos_in_seg = p - seg_start[static_cast<size_t>(p)];
-    const int64_t s0 = hist[static_cast<size_t>(p)];
-    const int64_t s1 =
-        (pos_in_seg >= 1) ? hist[static_cast<size_t>(p - 1)] : eos_token_id_;
-    const int64_t s2 =
-        (pos_in_seg >= 2) ? hist[static_cast<size_t>(p - 2)] : eos_token_id_;
+    const int32_t pos_in_seg = p - seg_start[p];
+    const int64_t s0 = hist[p];
+    const int64_t s1 = (pos_in_seg >= 1) ? hist[p - 1] : eos_token_id_;
+    const int64_t s2 = (pos_in_seg >= 2) ? hist[p - 2] : eos_token_id_;
 
     // Wrap-safe int64 multiply + bitwise XOR (matching torch.long arithmetic).
     const int64_t mix2 = static_cast<int64_t>(
@@ -267,9 +278,16 @@ void Qwen4HostTables::lookup_ple_ngram(const int32_t *token_ids,
                                        uint16_t *out_bf16) const {
   if (!has_ple_ || num_tokens <= 0)
     return;
-  std::vector<int64_t> row_ids(static_cast<size_t>(num_tokens) *
-                               static_cast<size_t>(num_ngram_heads_));
-  compute_ngram_ids(token_ids, num_tokens, prev_ctx, row_ids.data());
+  constexpr int32_t kStackTok = 16;
+  int64_t row_ids_stack[kStackTok * kMaxNgramHeads];
+  std::vector<int64_t> row_ids_heap;
+  int64_t *row_ids = row_ids_stack;
+  if (num_tokens > kStackTok) {
+    row_ids_heap.resize(static_cast<size_t>(num_tokens) *
+                        static_cast<size_t>(num_ngram_heads_));
+    row_ids = row_ids_heap.data();
+  }
+  compute_ngram_ids(token_ids, num_tokens, prev_ctx, row_ids);
 
   const uint16_t *lut = fp8_to_bf16_lut_.data();
   for (int32_t t = 0; t < num_tokens; ++t) {

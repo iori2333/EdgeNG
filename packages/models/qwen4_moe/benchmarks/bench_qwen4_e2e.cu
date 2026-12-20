@@ -53,7 +53,9 @@ void print_usage(const char *prog) {
       "  --offload-prefix <N>    Prefix tokens for --offload-bench (default: "
       "8192)\n"
       "  --offload-suffix <N>    Suffix tokens for --offload-bench (default: "
-      "256)\n",
+      "256)\n"
+      "  --decode-profile <cfg>  nsys steady-state decode profile "
+      "(b1k0|b1k3|b1k5|b2k2|b4k1)\n",
       prog);
 }
 
@@ -82,6 +84,7 @@ int main(int argc, char **argv) {
   bool offload_bench = false;
   int32_t offload_prefix_len = 8192;
   int32_t offload_suffix_len = 256;
+  std::string decode_profile;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -123,6 +126,8 @@ int main(int argc, char **argv) {
       offload_prefix_len = std::stoi(argv[++i]);
     } else if (arg == "--offload-suffix" && i + 1 < argc) {
       offload_suffix_len = std::stoi(argv[++i]);
+    } else if (arg == "--decode-profile" && i + 1 < argc) {
+      decode_profile = argv[++i];
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
@@ -137,7 +142,12 @@ int main(int argc, char **argv) {
   }
 
   cfg.max_batch_slots = batch_sweep ? 4 : std::clamp(batch_size, 1, 4);
-  if (offload_bench) {
+  if (!decode_profile.empty()) {
+    cfg.enable_vision = false;
+    cfg.use_cuda_graph = true;
+    cfg.max_batch_slots = 4;
+    cfg.max_seq_len = 16384;
+  } else if (offload_bench) {
     cfg.enable_vision = false;
     cfg.enable_prefix_cache = true;
     cfg.max_batch_slots = 1;
@@ -372,7 +382,88 @@ int main(int argc, char **argv) {
                 acc_pct);
   };
 
-  if (offload_bench) {
+  if (!decode_profile.empty()) {
+    int32_t prof_B = 1, prof_K = 3;
+    if (decode_profile == "b1k0") {
+      prof_B = 1;
+      prof_K = 0;
+    } else if (decode_profile == "b1k3") {
+      prof_B = 1;
+      prof_K = 3;
+    } else if (decode_profile == "b1k5") {
+      prof_B = 1;
+      prof_K = 5;
+    } else if (decode_profile == "b2k2") {
+      prof_B = 2;
+      prof_K = 2;
+    } else if (decode_profile == "b4k1") {
+      prof_B = 4;
+      prof_K = 1;
+    }
+    engine.set_use_cuda_graph(true);
+    engine.set_rng_seed(12345);
+    std::vector<BatchedStepItem> items;
+    for (int32_t b = 0; b < prof_B; ++b) {
+      engine.reset_sequence(b);
+      std::vector<int32_t> p = prompt_ids;
+      for (int32_t j = 0; j < 8 && j + 32 < static_cast<int32_t>(p.size()); ++j)
+        p[p.size() - 32 - static_cast<size_t>(j)] =
+            1000 +
+            ((p[p.size() - 32 - static_cast<size_t>(j)] + b * 17 + j) % 50000);
+      int32_t ft = -1;
+      Qwen4StepStats ps;
+      auto r = engine.prefill_multimodal(
+          p.data(), static_cast<int32_t>(p.size()), {}, 0.0f, ft, &ps, b);
+      if (!r.is_ok()) {
+        std::fprintf(stderr, "prefill failed: %s\n", r.message.c_str());
+        return 1;
+      }
+      items.push_back(BatchedStepItem{b, 0.0f, prof_K});
+    }
+    // Warm up 4 steps so ALL Whole-Step CUDA Graphs are captured!
+    std::vector<BackendStepOutput> outs;
+    for (int w = 0; w < 4; ++w) {
+      auto r = engine.step_batch(items, outs);
+      if (!r.is_ok()) {
+        std::fprintf(stderr, "warmup step_batch failed: %s\n",
+                     r.message.c_str());
+        return 1;
+      }
+    }
+
+    constexpr int32_t kSteps = 20;
+    int32_t tot_toks = 0, tot_prop = 0, tot_acc = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaProfilerStart();
+    for (int s = 0; s < kSteps; ++s) {
+      auto r = engine.step_batch(items, outs);
+      if (!r.is_ok()) {
+        std::fprintf(stderr, "step_batch failed: %s\n", r.message.c_str());
+        return 1;
+      }
+      for (int32_t b = 0; b < prof_B; ++b) {
+        tot_toks +=
+            static_cast<int32_t>(outs[static_cast<size_t>(b)].token_ids.size());
+        tot_prop += outs[static_cast<size_t>(b)].draft_proposed;
+        tot_acc += outs[static_cast<size_t>(b)].draft_accepted;
+      }
+    }
+    cudaProfilerStop();
+    const double wall_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+    const double ms_step = wall_ms / kSteps;
+    const double agg_tps = tot_toks * 1000.0 / wall_ms;
+    std::printf(
+        "[DecodeProfile %s] ctx=%zu B=%d K=%d (T=%d) | %d steps in %.2f ms "
+        "(%.2f ms/step) | agg=%.1f tok/s | per_req=%.1f tok/s (TPOT=%.2f ms) | "
+        "tok/step=%.2f (acc=%.1f%%)\n",
+        decode_profile.c_str(), prompt_ids.size(), prof_B, prof_K,
+        prof_B * (prof_K + 1), kSteps, wall_ms, ms_step, agg_tps,
+        agg_tps / prof_B, 1000.0 / (agg_tps / prof_B),
+        static_cast<double>(tot_toks) / kSteps,
+        tot_prop ? (100.0 * tot_acc / tot_prop) : 0.0);
+  } else if (offload_bench) {
     // Deterministic real-token-range prompts A, B, C (each `offload_prefix_len`
     // tokens ending with `<|im_end|>\n` so a breakpoint saves right at
     // `offload_prefix_len`), plus `offload_suffix_len` suffix tokens on A!

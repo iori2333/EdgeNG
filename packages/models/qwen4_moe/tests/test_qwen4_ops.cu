@@ -1357,6 +1357,100 @@ bool test_prefix_cache(std::mt19937 &rng) {
   return ok_gdn && ok_hc && ok_kv && ok_ring && ok_tail_sc && ok_clear;
 }
 
+bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
+  constexpr int32_t N = 2048, K = 2048, M = 4;
+  auto h_x = rand_bf16(M * K, 1.0f, rng);
+  auto h_w = rand_bf16(N * K, 0.1f, rng);
+  auto *d_x = gpu_alloc_copy(h_x);
+  auto *d_w = gpu_alloc_copy(h_w);
+  auto *d_xi8 = gpu_alloc<int8_t>(M * K);
+  auto *d_xsc = gpu_alloc<float>(M);
+  auto *d_wq4 = gpu_alloc<uint4>(static_cast<size_t>(N) * 64);
+  auto *d_wsc = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(N) * 32);
+  auto *d_out_b = gpu_alloc<__nv_bfloat16>(M * N);
+  auto *d_out_1 = gpu_alloc<__nv_bfloat16>(M * N);
+
+  launch_quantize_bf16_rows_int8(d_x, d_xi8, d_xsc, M, K, nullptr);
+  quantize_bf16_weights_int4_g64(d_w, d_wq4, d_wsc, N, K, nullptr);
+  Qwen4Int4G64Weights w{N, K, d_wq4, d_wsc};
+  auto st = launch_qwen4_int4_g64_gemv(d_xi8, d_xsc, d_out_b, w, nullptr, M);
+  for (int m = 0; m < M; ++m) {
+    launch_qwen4_int4_g64_gemv(d_xi8 + m * K, d_xsc + m, d_out_1 + m * N, w,
+                               nullptr, 1);
+  }
+  cudaDeviceSynchronize();
+  std::vector<__nv_bfloat16> ob(M * N), o1(M * N);
+  cudaMemcpy(ob.data(), d_out_b, ob.size() * 2, cudaMemcpyDeviceToHost);
+  cudaMemcpy(o1.data(), d_out_1, o1.size() * 2, cudaMemcpyDeviceToHost);
+  const bool ok_i4 =
+      st.is_ok() && (std::memcmp(ob.data(), o1.data(), ob.size() * 2) == 0);
+
+  // Test UVA draft prep + MTP catch-up packer
+  constexpr int32_t B = 2, K_d = 2, W_d = 3, H = 2048, V = 64;
+  uint16_t *h_uva = nullptr, *d_uva = nullptr;
+  cudaHostAlloc(&h_uva, V * H * 2, cudaHostAllocMapped | cudaHostAllocPortable);
+  cudaHostGetDevicePointer(&d_uva, h_uva, 0);
+  for (int i = 0; i < V * H; ++i)
+    h_uva[i] = static_cast<uint16_t>(0x3F80 + (i & 0x3F));
+
+  std::vector<int32_t> pt0 = {10, 20, 30, 40}, pt1 = {50, 60, 70, 80};
+  auto *d_pt0 = gpu_alloc_copy(pt0);
+  auto *d_pt1 = gpu_alloc_copy(pt1);
+  std::vector<int32_t> h_samp = {17, 42}, h_kvl = {15, 31},
+                       h_pos = {15, 15, 15, 31, 31, 31}, h_sm = {0, 0};
+  auto *d_samp = gpu_alloc_copy(h_samp);
+  auto *d_dtok = gpu_alloc<int32_t>(B * K_d);
+  auto *d_demb = gpu_alloc<__nv_bfloat16>(B * H);
+  auto *d_vemb = gpu_alloc<__nv_bfloat16>(B * W_d * H);
+  auto *d_kvl = gpu_alloc_copy(h_kvl);
+  auto *d_pos = gpu_alloc_copy(h_pos);
+  auto *d_sm = gpu_alloc_copy(h_sm);
+
+  Qwen4DraftUvaSlots us{};
+  us.batch_size = B;
+  us.page_tables[0] = d_pt0;
+  us.page_tables[1] = d_pt1;
+  st = launch_qwen4_uva_draft_prep(d_uva, V, H, d_samp, d_dtok, d_demb, d_vemb,
+                                   d_kvl, d_pos, d_sm, us, 0, K_d, W_d, true,
+                                   nullptr);
+  cudaDeviceSynchronize();
+  std::vector<uint16_t> got_de(B * H);
+  std::vector<int32_t> got_kvl(B), got_sm(B), got_dt(B * K_d);
+  cudaMemcpy(got_de.data(), d_demb, B * H * 2, cudaMemcpyDeviceToHost);
+  cudaMemcpy(got_kvl.data(), d_kvl, B * 4, cudaMemcpyDeviceToHost);
+  cudaMemcpy(got_sm.data(), d_sm, B * 4, cudaMemcpyDeviceToHost);
+  cudaMemcpy(got_dt.data(), d_dtok, B * K_d * 4, cudaMemcpyDeviceToHost);
+  const bool ok_uva =
+      st.is_ok() && std::memcmp(got_de.data(), h_uva + 17 * H, H * 2) == 0 &&
+      std::memcmp(got_de.data() + H, h_uva + 42 * H, H * 2) == 0 &&
+      got_kvl[0] == 16 && got_kvl[1] == 32 && got_sm[0] == 20 * 16 + 0 &&
+      got_sm[1] == 70 * 16 + 0 && got_dt[0] == 17 && got_dt[2] == 42;
+
+  std::printf("[Test 8] Batched INT4-G64 (M=4 bit-exact=%d) & UVA DraftPrep "
+              "(exact=%d)\n",
+              ok_i4, ok_uva);
+
+  cudaFreeHost(h_uva);
+  cudaFree(d_x);
+  cudaFree(d_w);
+  cudaFree(d_xi8);
+  cudaFree(d_xsc);
+  cudaFree(d_wq4);
+  cudaFree(d_wsc);
+  cudaFree(d_out_b);
+  cudaFree(d_out_1);
+  cudaFree(d_pt0);
+  cudaFree(d_pt1);
+  cudaFree(d_samp);
+  cudaFree(d_dtok);
+  cudaFree(d_demb);
+  cudaFree(d_vemb);
+  cudaFree(d_kvl);
+  cudaFree(d_pos);
+  cudaFree(d_sm);
+  return ok_i4 && ok_uva;
+}
+
 } // namespace
 
 int main() {
@@ -1369,6 +1463,7 @@ int main() {
   all_ok &= test_int4_g64_lm_head(rng);
   all_ok &= test_vision_encoder(rng);
   all_ok &= test_prefix_cache(rng);
+  all_ok &= test_batched_int4_g64_and_uva_prep(rng);
   if (!all_ok) {
     std::printf("FAIL: test_qwen4_ops\n");
     return 1;

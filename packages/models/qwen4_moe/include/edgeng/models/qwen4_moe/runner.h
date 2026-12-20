@@ -137,6 +137,15 @@ public:
                             Qwen4StepStats *stats_out = nullptr,
                             int32_t slot_id = 0);
 
+  // Incremental chunked-prefill API for interleaving long cold prompts with
+  // active decode slots without multi-second Head-of-Line stalls.
+  Status begin_prefill_multimodal(const int32_t *token_ids, int32_t num_tokens,
+                                  const std::vector<OwnedImageInput> &images,
+                                  float temperature, int32_t slot_id = 0);
+  Status step_prefill_chunk(int32_t slot_id, int32_t max_chunks, bool &done_out,
+                            int32_t &first_token_out,
+                            Qwen4StepStats *stats_out = nullptr);
+
   // Low-level chunked prefill on `slot_id` accepting optional pre-computed BF16
   // embeddings `[num_tokens, hidden_size]`, optional 3D MRoPE `[3,
   // num_tokens]`, and optional relative prefix-cache checkpoint lengths.
@@ -212,6 +221,32 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
+  struct PendingPrefillState {
+    bool active = false;
+    std::vector<int32_t> suffix_tokens;
+    std::vector<uint16_t> suffix_embeds; // empty for text-only prompts
+    std::vector<int32_t> pos_3xT;        // empty for text-only prompts
+    std::vector<int32_t> rel_checkpoints;
+    int32_t cursor = 0;
+    size_t cp_idx = 0;
+    float temperature = 0.0f;
+    int32_t cached_tokens = 0;
+    double restore_ms = 0.0;
+
+    void clear() {
+      active = false;
+      suffix_tokens.clear();
+      suffix_embeds.clear();
+      pos_3xT.clear();
+      rel_checkpoints.clear();
+      cursor = 0;
+      cp_idx = 0;
+      temperature = 0.0f;
+      cached_tokens = 0;
+      restore_ms = 0.0;
+    }
+  };
+
   struct HostSeqSlot {
     bool in_use = false;
     bool lazy_reset_pending = false;
@@ -224,7 +259,18 @@ private:
     std::vector<int32_t> active_tokens;
     std::vector<PrefixImageSig> active_img_sigs;
     std::vector<int32_t> page_table; // logical page -> unified physical page
+    PendingPrefillState pending_prefill;
   };
+
+  Status prefill_chunks_impl(const int32_t *token_ids,
+                             const uint16_t *override_embeds_bf16,
+                             const int32_t *pos_ids_3xT, int32_t num_tokens,
+                             float temperature, int32_t &first_token_out,
+                             Qwen4StepStats *stats_out,
+                             const std::vector<int32_t> *checkpoint_ends,
+                             int32_t slot_id, int32_t &cursor_inout,
+                             size_t &cp_idx_inout, int32_t max_chunks,
+                             bool &done_out);
 
   Status ensure_slot_pages(int32_t slot_id, int32_t needed_pages);
   Status upload_slot_page_table_range(int32_t slot_id, int32_t start_lp,

@@ -130,7 +130,9 @@ Status launch_qwen4_indexer_prep(
     int8_t *k_comp_i8, float *k_comp_scale,
     const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream,
     const int32_t *d_kv_len_before = nullptr,
-    const int32_t *page_table = nullptr);
+    const int32_t *page_table = nullptr, bool kv_only = false,
+    const int32_t *d_valid_accept = nullptr, int32_t pos_stride = 0,
+    int32_t pos_offset = 0);
 
 // Same as above, but consumes pre-projected `qk_proj_bf16 [num_tokens, 640]`
 // from a batched `index_qk_proj` linear call across B slots.
@@ -142,7 +144,9 @@ Status launch_qwen4_indexer_prep_from_proj(
     float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
     int8_t *k_comp_i8, float *k_comp_scale, cudaStream_t stream,
     const int32_t *d_kv_len_before = nullptr,
-    const int32_t *page_table = nullptr);
+    const int32_t *page_table = nullptr, bool kv_only = false,
+    const int32_t *d_valid_accept = nullptr, int32_t pos_stride = 0,
+    int32_t pos_offset = 0);
 
 // Exact Qwen4 MTP input fusion (_fuse_residual_linear_shared):
 //   e_proj = fc_embedding(RMSNorm(emb, pre_fc_norm_embedding, 1+w))
@@ -209,10 +213,41 @@ Status quantize_bf16_weights_int4_g64(const __nv_bfloat16 *w_bf16,
                                       __nv_bfloat16 *w_scales_out, int32_t N,
                                       int32_t K, cudaStream_t stream);
 
-// Single-token (M=1) Roofline-bound INT4-G64 GEMV for MTP Draft lm_head.
+// Small-batch (M=1..4) Roofline-bound INT4-G64 GEMV for MTP Draft lm_head.
 Status launch_qwen4_int4_g64_gemv(const int8_t *x_int8, const float *x_scales,
                                   __nv_bfloat16 *out_bf16,
                                   const Qwen4Int4G64Weights &w,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, int32_t M = 1);
+
+// Per-slot page table pointers for graph-captured UVA draft rollout (B=1..4).
+struct Qwen4DraftUvaSlots {
+  const int32_t *page_tables[4] = {nullptr, nullptr, nullptr, nullptr};
+  int32_t batch_size = 1;
+};
+
+// Zero-host-sync GPU-side UVA embed lookup + draft state advance for fusing
+// all K MTP draft steps into one Whole-Draft CUDA Graph.
+//   - Reads `tok = d_sampled_tokens[b]` for b = 0..B-1
+//   - Stores `d_draft_tokens[b * K + draft_step] = tok`
+//   - Streams `d_embed_uva[tok]` over PCIe UVA into `verify_embed_dev[(b*W +
+//     draft_step + 1)*H]` (and optionally `draft_embed_dev[b*H]` if non-null)
+//   - When `advance_state` is true, increments `d_kv_lens[b]`, `d_pos_ids`, and
+//     updates `d_slot_mapping[b]` from `slots.page_tables[b]`.
+Status launch_qwen4_uva_draft_prep(
+    const uint16_t *d_embed_uva, int32_t vocab_size, int32_t hidden_size,
+    const int32_t *d_sampled_tokens, int32_t *d_draft_tokens,
+    __nv_bfloat16 *draft_embed_dev, __nv_bfloat16 *verify_embed_dev,
+    int32_t *d_kv_lens, int32_t *d_pos_ids, int32_t *d_slot_mapping,
+    const Qwen4DraftUvaSlots &slots, int32_t draft_step, int32_t K, int32_t W,
+    bool advance_state, cudaStream_t stream);
+
+// Packs B*K (embed, hc_verify) rows from strided [B, W, ...] verify buffers
+// into contiguous [B*K, ...] buffers for fused Phase-2 KV-only MTP catch-up.
+Status launch_qwen4_pack_mtp_catchup(const __nv_bfloat16 *embed_verify,
+                                     const __nv_bfloat16 *hc_verify,
+                                     __nv_bfloat16 *embed_packed,
+                                     __nv_bfloat16 *hc_packed, int32_t B,
+                                     int32_t K, int32_t W, int32_t H,
+                                     int32_t hc_dim, cudaStream_t stream);
 
 } // namespace edgeng::models::qwen4_moe

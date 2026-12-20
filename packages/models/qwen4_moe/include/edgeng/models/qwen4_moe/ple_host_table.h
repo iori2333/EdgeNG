@@ -60,6 +60,11 @@ public:
   int32_t vocab_size() const { return vocab_size_; }
   int32_t eos_token_id() const { return eos_token_id_; }
   float ple_weight_scale() const { return ple_weight_scale_; }
+  const uint16_t *embed_bf16_data() const { return embed_bf16_; }
+  void set_embed_bf16_override(const uint16_t *ptr) {
+    if (ptr != nullptr)
+      embed_bf16_ = ptr;
+  }
 
 private:
   int32_t hidden_size_ = 2048;

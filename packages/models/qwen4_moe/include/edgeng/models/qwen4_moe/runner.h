@@ -30,24 +30,44 @@
 
 namespace edgeng::models::qwen4_moe {
 
+struct Qwen4MemoryPlan {
+  int32_t effective_max_seq_len = 0;
+  bool max_seq_len_auto = false;
+  size_t gpu_total_bytes_min = 0;
+  size_t gpu_target_bytes_min = 0;
+  size_t gpu_fixed_used_max = 0;
+  size_t gpu_kv_pool_bytes_per_rank = 0; // Active KV + recurrent + Prefix GPU
+  int32_t gpu_active_kv_pages_total = 0; // num_slots * pages_per_slot
+  int32_t gpu_prefix_kv_pages = 0;
+  int32_t gpu_prefix_snapshots = 0;
+  size_t host_kv_pool_bytes_total = 0;
+  int32_t host_prefix_snapshots = 0;
+  int32_t host_prefix_kv_pages = 0;
+};
+
 struct Qwen4EngineConfig {
   std::string model_dir;
   std::vector<int> device_ids = {0, 1};
-  int32_t max_seq_len = 65536;
+  int32_t max_seq_len = 0; // 0 = auto-derive from GPU KV Pool budget
   int32_t max_batch_slots = 1;
   int32_t max_chunk_tokens = 512;
   int32_t max_mtp_k = 7;
-  size_t weight_arena_bytes = 12ULL * 1024 * 1024 * 1024; // 12 GiB / GPU
-  size_t scratch_arena_bytes = 2ULL * 1024 * 1024 * 1024; //  2 GiB / GPU
+  size_t weight_arena_bytes = 0; // 0 = auto-size for TP2 (~10.75 GiB) or 1GPU
+  size_t max_vram_bytes = 0;     // 0 = derive from gpu_memory_utilization
+  std::vector<size_t> max_vram_bytes_per_gpu;
+  float gpu_memory_utilization = 0.90f;
+  int64_t host_kv_cache_bytes = -1; // -1 = auto, 0 = disabled, >0 = explicit
+  float prefix_cache_gpu_kv_ratio = 0.35f; // Prefix share when max_seq_len==0
   bool force_host_shm = false;
   bool force_fp32_gdn_verify = false;
   bool use_cuda_graph = false;
   bool enable_mtp = true;
   bool enable_vision = true;
   bool enable_prefix_cache = true;
-  int32_t prefix_cache_gpu_entries = 16;
-  int32_t prefix_cache_host_entries = 64;
-  int32_t prefix_cache_kv_pages = 4096;
+  int32_t prefix_cache_gpu_entries = 0; // 0 = auto-size from budget
+  int32_t prefix_cache_host_entries = 0;
+  int32_t prefix_cache_kv_pages = 0;
+  int32_t prefix_cache_host_kv_pages = 0;
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
 };
@@ -177,6 +197,10 @@ public:
   bool has_mtp() const { return has_mtp_; }
   bool has_vision() const { return has_vision_; }
   bool has_prefix_cache() const { return has_prefix_cache_; }
+  const Qwen4MemoryPlan &memory_plan() const { return mem_plan_; }
+  int32_t effective_max_seq_len() const {
+    return mem_plan_.effective_max_seq_len;
+  }
   Qwen4PrefixCacheStats prefix_cache_stats() const;
   CommBackendKind comm_backend() const {
     return comm_ ? comm_->active_kind() : CommBackendKind::Unknown;
@@ -203,6 +227,7 @@ private:
   };
 
   Qwen4EngineConfig eng_cfg_;
+  Qwen4MemoryPlan mem_plan_;
   Qwen4Config model_cfg_;
   Qwen4VisionConfig vision_cfg_;
   std::vector<HostSeqSlot> slots_;

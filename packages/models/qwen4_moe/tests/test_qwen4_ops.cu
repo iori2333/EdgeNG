@@ -1004,9 +1004,10 @@ bool test_prefix_cache(std::mt19937 &rng) {
 
   Qwen4PrefixCacheConfig cfg;
   cfg.enabled = true;
-  cfg.max_gpu_entries = 2; // Force Tier-2 Pinned Host demotion on 3rd save!
+  cfg.max_gpu_entries = 2; // Force Tier-2 Pinned Host snapshot demotion!
   cfg.max_host_entries = 4;
-  cfg.max_gpu_kv_pages = 32;
+  cfg.max_gpu_kv_pages = 8;   // Tight GPU KV page pool to force D2H spill!
+  cfg.max_host_kv_pages = 16; // Tier-2 Pinned Host KV page pool!
   cfg.min_prefix_tokens = 32;
 
   Qwen4PrefixCache cache;
@@ -1084,6 +1085,9 @@ bool test_prefix_cache(std::mt19937 &rng) {
     return false;
   }
 
+  // Save C (len=64, 4 pages) + D (len=64, 4 pages): with max_gpu_kv_pages=8,
+  // saving C+D forces BOTH A and B to spill their recurrent snapshots AND
+  // deduplicated KV pages D2H into the Tier-2 Pinned Host KV Pool!
   std::vector<int32_t> tok_c(64);
   for (int i = 0; i < 64; ++i)
     tok_c[i] = 9000 + i;
@@ -1092,6 +1096,28 @@ bool test_prefix_cache(std::mt19937 &rng) {
     return false;
   cudaDeviceSynchronize();
   cache.commit_save(eid_c);
+
+  std::vector<int32_t> tok_d(64);
+  for (int i = 0; i < 64; ++i)
+    tok_d[i] = 12000 + i;
+  int32_t eid_d = cache.begin_save(tok_d.data(), 64, {}, 64, 0, {12062, 12063});
+  if (eid_d < 0 || !cache.save_rank(0, eid_d, nullptr).is_ok())
+    return false;
+  cudaDeviceSynchronize();
+  cache.commit_save(eid_d);
+
+  // Verify A & B spilled 7 deduplicated KV pages to Tier-2 Host KV Pool while
+  // C (3 full pages) & D (3 full pages) occupy 6 GPU KV pages!
+  auto st_spill = cache.stats();
+  if (st_spill.used_kv_pages != 6 || st_spill.used_host_kv_pages != 7 ||
+      st_spill.active_entries != 4) {
+    std::fprintf(stderr,
+                 "PrefixCache Tier-2 Host KV spill mismatch: gpu_pg=%d "
+                 "host_pg=%d active_entries=%d\n",
+                 st_spill.used_kv_pages, st_spill.used_host_kv_pages,
+                 st_spill.active_entries);
+    return false;
+  }
 
   // Image hash isolation: same tokens as A + suffix, DIFFERENT image_hash ->
   // MISS!
@@ -1129,6 +1155,16 @@ bool test_prefix_cache(std::mt19937 &rng) {
                  hit_a.hit, hit_a.from_host_tier, hit_a.matched_tokens);
     return false;
   }
+  // Promoting A (4 pages) while C(3)+D(3)=6 GPU pages are used exceeds cap=8,
+  // so C's 3 pages spill D2H to Host (7 + 3 = 10 host pages) while A+D = 7 GPU!
+  auto st_prom = cache.stats();
+  if (st_prom.used_kv_pages != 7 || st_prom.used_host_kv_pages != 10) {
+    std::fprintf(stderr,
+                 "PrefixCache Tier-2 promote spill mismatch: gpu_pg=%d "
+                 "host_pg=%d\n",
+                 st_prom.used_kv_pages, st_prom.used_host_kv_pages);
+    return false;
+  }
   st = cache.restore_rank(0, hit_a.entry_id, false, nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok()) {
@@ -1160,9 +1196,10 @@ bool test_prefix_cache(std::mt19937 &rng) {
   const bool ok_ring = (std::memcmp(got_ring.data() + 72 * 128,
                                     h_ring_a.data() + 72 * 128, 128 * 4) == 0);
 
-  std::printf("[Test 7] Qwen4PrefixCache (dedup=7pg, Tier2Host->GPU, "
-              "bit-exact gdn=%d hc=%d kv=%d ring=%d)\n",
-              ok_gdn, ok_hc, ok_kv, ok_ring);
+  std::printf(
+      "[Test 7] Qwen4PrefixCache (dedup=7pg, Tier2HostKV spill=7pg->GPU, "
+      "bit-exact gdn=%d hc=%d kv=%d ring=%d)\n",
+      ok_gdn, ok_hc, ok_kv, ok_ring);
 
   for (int i = 0; i < kNumGdn; ++i) {
     cudaFree(rp.gdn_states[i]);

@@ -320,6 +320,9 @@ struct PrefixEntry {
   int32_t tail_page_base = 0;
   int32_t num_tail_pages = 0;
   std::vector<int32_t> pool_page_ids;
+  // Tier-2 Pinned Host KV page IDs when KV pages have been demoted to Host RAM.
+  std::vector<int32_t> host_page_ids;
+  bool kv_on_host = false;
   // Subset of `pool_page_ids` that need writing during save (-1 = already in
   // pool).
   std::vector<int32_t> save_page_map;
@@ -341,20 +344,26 @@ struct RankCacheStorage {
   uint8_t *rec_pool_base = nullptr;
   int32_t *d_page_map = nullptr;
   int32_t *h_page_map_pin = nullptr;
+  size_t full_kv_page_bytes = 0;
   size_t rec_slot_bytes = 0;
   size_t total_gpu_bytes = 0;
+  size_t total_host_bytes = 0;
 
-  // Tier-2 pinned host recurrent slots (allocated lazily on eviction).
-  std::vector<uint8_t *> host_rec_slots;
+  // Pre-allocated Tier-2 pinned Host slabs (zero runtime cudaHostAlloc!).
+  uint8_t *host_rec_pool_base = nullptr;
+  uint8_t *host_kv_pool_base = nullptr;
 
   ~RankCacheStorage() { release(); }
 
   void release() {
-    for (uint8_t *p : host_rec_slots) {
-      if (p)
-        cudaFreeHost(p);
+    if (host_rec_pool_base) {
+      cudaFreeHost(host_rec_pool_base);
+      host_rec_pool_base = nullptr;
     }
-    host_rec_slots.clear();
+    if (host_kv_pool_base) {
+      cudaFreeHost(host_kv_pool_base);
+      host_kv_pool_base = nullptr;
+    }
     if (h_page_map_pin) {
       cudaFreeHost(h_page_map_pin);
       h_page_map_pin = nullptr;
@@ -380,10 +389,15 @@ struct Qwen4PrefixCache::Impl {
   bool has_mtp = false;
   std::vector<std::unique_ptr<RankCacheStorage>> ranks;
 
-  // KV page pool allocator (refcounted + hash-deduplicated).
+  // Tier-1 GPU KV page pool allocator (refcounted + hash-deduplicated).
   std::vector<KvPageRecord> kv_pages;
   std::vector<int32_t> free_kv_pages;
   std::unordered_map<uint64_t, int32_t> page_hash_to_id;
+
+  // Tier-2 Pinned Host KV page pool allocator (refcounted + hash-deduplicated).
+  std::vector<KvPageRecord> host_kv_pages;
+  std::vector<int32_t> free_host_kv_pages;
+  std::unordered_map<uint64_t, int32_t> host_page_hash_to_id;
 
   // Recurrent GPU / Host slot free lists.
   std::vector<int32_t> free_gpu_rec_slots;
@@ -406,7 +420,7 @@ struct Qwen4PrefixCache::Impl {
     e.in_lru = true;
   }
 
-  void release_entry_kv_pages(PrefixEntry &e) {
+  void release_entry_gpu_kv_pages(PrefixEntry &e) {
     for (int32_t pid : e.pool_page_ids) {
       if (pid < 0 || pid >= static_cast<int32_t>(kv_pages.size()))
         continue;
@@ -424,6 +438,30 @@ struct Qwen4PrefixCache::Impl {
     e.pool_page_ids.clear();
   }
 
+  void release_entry_host_kv_pages(PrefixEntry &e) {
+    for (int32_t hpid : e.host_page_ids) {
+      if (hpid < 0 || hpid >= static_cast<int32_t>(host_kv_pages.size()))
+        continue;
+      auto &rec = host_kv_pages[static_cast<size_t>(hpid)];
+      if (rec.ref_count > 0) {
+        --rec.ref_count;
+      }
+      if (rec.ref_count == 0 && rec.valid) {
+        host_page_hash_to_id.erase(rec.page_hash);
+        rec.valid = false;
+        rec.page_hash = 0;
+        free_host_kv_pages.push_back(hpid);
+      }
+    }
+    e.host_page_ids.clear();
+    e.kv_on_host = false;
+  }
+
+  void release_entry_kv_pages(PrefixEntry &e) {
+    release_entry_gpu_kv_pages(e);
+    release_entry_host_kv_pages(e);
+  }
+
   void rebuild_active_lengths() {
     active_lengths.clear();
     for (const auto &kv : key_to_entry) {
@@ -433,35 +471,243 @@ struct Qwen4PrefixCache::Impl {
     }
   }
 
-  // Completely evicts the LRU entry (freeing its KV pages & recurrent slot).
-  bool evict_one_entry() {
-    if (lru_order.empty())
-      return false;
-    const int32_t victim_id = lru_order.back();
-    lru_order.pop_back();
-    auto &v = *entries[static_cast<size_t>(victim_id)];
-    v.in_lru = false;
-    key_to_entry.erase(v.key_hash);
-    release_entry_kv_pages(v);
-    if (v.gpu_rec_slot >= 0) {
-      free_gpu_rec_slots.push_back(v.gpu_rec_slot);
-      v.gpu_rec_slot = -1;
+  // Completely evicts the LRU entry (skipping `protected_id` if >= 0).
+  bool evict_one_entry(int32_t protected_id = -1) {
+    for (auto it = lru_order.rbegin(); it != lru_order.rend(); ++it) {
+      if (*it == protected_id)
+        continue;
+      const int32_t victim_id = *it;
+      auto &v = *entries[static_cast<size_t>(victim_id)];
+      lru_order.erase(v.lru_it);
+      v.in_lru = false;
+      key_to_entry.erase(v.key_hash);
+      release_entry_kv_pages(v);
+      if (v.gpu_rec_slot >= 0) {
+        free_gpu_rec_slots.push_back(v.gpu_rec_slot);
+        v.gpu_rec_slot = -1;
+      }
+      if (v.host_rec_slot >= 0) {
+        free_host_rec_slots.push_back(v.host_rec_slot);
+        v.host_rec_slot = -1;
+      }
+      v.committed = false;
+      v.tokens.clear();
+      v.img_sigs.clear();
+      stats.evictions += 1;
+      rebuild_active_lengths();
+      return true;
     }
-    if (v.host_rec_slot >= 0) {
+    return false;
+  }
+
+  // Evicts the LRU entry that currently holds Host KV pages (skipping both
+  // `protected_a` and `protected_b` so an entry being demoted or promoted is
+  // never evicted).
+  bool evict_one_host_kv_entry(int32_t protected_a, int32_t protected_b = -1) {
+    for (auto it = lru_order.rbegin(); it != lru_order.rend(); ++it) {
+      if (*it == protected_a || *it == protected_b)
+        continue;
+      auto &v = *entries[static_cast<size_t>(*it)];
+      if (!v.kv_on_host || v.host_page_ids.empty())
+        continue;
+      lru_order.erase(v.lru_it);
+      v.in_lru = false;
+      key_to_entry.erase(v.key_hash);
+      release_entry_kv_pages(v);
+      if (v.gpu_rec_slot >= 0) {
+        free_gpu_rec_slots.push_back(v.gpu_rec_slot);
+        v.gpu_rec_slot = -1;
+      }
+      if (v.host_rec_slot >= 0) {
+        free_host_rec_slots.push_back(v.host_rec_slot);
+        v.host_rec_slot = -1;
+      }
+      v.committed = false;
+      v.tokens.clear();
+      v.img_sigs.clear();
+      stats.evictions += 1;
+      rebuild_active_lengths();
+      return true;
+    }
+    return false;
+  }
+
+  // Evicts the LRU entry that currently owns a Tier-2 Host recurrent slot.
+  bool evict_one_host_rec_entry(int32_t protected_a, int32_t protected_b = -1) {
+    for (auto it = lru_order.rbegin(); it != lru_order.rend(); ++it) {
+      if (*it == protected_a || *it == protected_b)
+        continue;
+      auto &v = *entries[static_cast<size_t>(*it)];
+      if (v.host_rec_slot < 0)
+        continue;
+      lru_order.erase(v.lru_it);
+      v.in_lru = false;
+      key_to_entry.erase(v.key_hash);
+      release_entry_kv_pages(v);
+      if (v.gpu_rec_slot >= 0) {
+        free_gpu_rec_slots.push_back(v.gpu_rec_slot);
+        v.gpu_rec_slot = -1;
+      }
       free_host_rec_slots.push_back(v.host_rec_slot);
       v.host_rec_slot = -1;
+      v.committed = false;
+      v.tokens.clear();
+      v.img_sigs.clear();
+      stats.evictions += 1;
+      rebuild_active_lengths();
+      return true;
     }
-    v.committed = false;
-    v.tokens.clear();
-    v.img_sigs.clear();
-    stats.evictions += 1;
-    rebuild_active_lengths();
+    return false;
+  }
+
+  // Demotes the LRU GPU-KV-resident entry's KV pages into Tier-2 Pinned Host
+  // RAM (returning true if at least one GPU KV entry was demoted or evicted).
+  bool reclaim_gpu_kv_pages(int32_t protected_id = -1) {
+    if (cfg.max_host_kv_pages > 0) {
+      for (auto it = lru_order.rbegin(); it != lru_order.rend(); ++it) {
+        if (*it == protected_id)
+          continue;
+        auto &v = *entries[static_cast<size_t>(*it)];
+        if (v.kv_on_host || v.pool_page_ids.empty())
+          continue;
+        if (static_cast<int32_t>(v.pool_page_ids.size()) >
+            cfg.max_host_kv_pages) {
+          break;
+        }
+        auto needed_host = [&]() -> int32_t {
+          int32_t n = 0;
+          for (int32_t pid : v.pool_page_ids) {
+            const uint64_t ph = kv_pages[static_cast<size_t>(pid)].page_hash;
+            if (host_page_hash_to_id.find(ph) == host_page_hash_to_id.end())
+              ++n;
+          }
+          return n;
+        };
+        while (static_cast<int32_t>(free_host_kv_pages.size()) <
+               needed_host()) {
+          if (!evict_one_host_kv_entry(v.id, protected_id))
+            break;
+        }
+        if (static_cast<int32_t>(free_host_kv_pages.size()) >= needed_host()) {
+          std::vector<int32_t> new_hpids;
+          new_hpids.reserve(v.pool_page_ids.size());
+          bool ok = true;
+          for (int32_t pid : v.pool_page_ids) {
+            const uint64_t ph = kv_pages[static_cast<size_t>(pid)].page_hash;
+            auto hit = host_page_hash_to_id.find(ph);
+            if (hit != host_page_hash_to_id.end()) {
+              host_kv_pages[static_cast<size_t>(hit->second)].ref_count += 1;
+              new_hpids.push_back(hit->second);
+            } else {
+              const int32_t hpid = free_host_kv_pages.back();
+              free_host_kv_pages.pop_back();
+              for (int r = 0; r < world_size; ++r) {
+                auto &rs = *ranks[static_cast<size_t>(r)];
+                CudaDeviceGuard guard(rs.device_id);
+                const uint8_t *src =
+                    rs.kv_pool_base +
+                    static_cast<size_t>(pid) * rs.full_kv_page_bytes;
+                uint8_t *dst =
+                    rs.host_kv_pool_base +
+                    static_cast<size_t>(hpid) * rs.full_kv_page_bytes;
+                if (cudaMemcpy(dst, src, rs.full_kv_page_bytes,
+                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (!ok) {
+                free_host_kv_pages.push_back(hpid);
+                break;
+              }
+              auto &hrec = host_kv_pages[static_cast<size_t>(hpid)];
+              hrec.page_hash = ph;
+              hrec.ref_count = 1;
+              hrec.valid = true;
+              host_page_hash_to_id[ph] = hpid;
+              new_hpids.push_back(hpid);
+            }
+          }
+          if (ok) {
+            v.host_page_ids = std::move(new_hpids);
+            v.kv_on_host = true;
+            release_entry_gpu_kv_pages(v);
+            return true;
+          }
+          // Roll back partially allocated host pages on copy error.
+          v.host_page_ids = std::move(new_hpids);
+          release_entry_host_kv_pages(v);
+        }
+        break;
+      }
+    }
+    return evict_one_entry(protected_id);
+  }
+
+  // Promotes an entry's Tier-2 Host KV pages back into Tier-1 GPU KV Pool.
+  bool promote_entry_kv_to_gpu(PrefixEntry &e) {
+    if (!e.kv_on_host)
+      return true;
+    if (static_cast<int32_t>(e.host_page_ids.size()) > cfg.max_gpu_kv_pages)
+      return false;
+
+    auto needed_gpu = [&]() -> int32_t {
+      int32_t n = 0;
+      for (int32_t hpid : e.host_page_ids) {
+        const uint64_t ph = host_kv_pages[static_cast<size_t>(hpid)].page_hash;
+        if (page_hash_to_id.find(ph) == page_hash_to_id.end())
+          ++n;
+      }
+      return n;
+    };
+    while (static_cast<int32_t>(free_kv_pages.size()) < needed_gpu()) {
+      if (!reclaim_gpu_kv_pages(e.id))
+        return false;
+    }
+
+    std::vector<int32_t> new_gpids;
+    new_gpids.reserve(e.host_page_ids.size());
+    for (int32_t hpid : e.host_page_ids) {
+      const uint64_t ph = host_kv_pages[static_cast<size_t>(hpid)].page_hash;
+      auto pit = page_hash_to_id.find(ph);
+      if (pit != page_hash_to_id.end()) {
+        kv_pages[static_cast<size_t>(pit->second)].ref_count += 1;
+        new_gpids.push_back(pit->second);
+      } else {
+        const int32_t pid = free_kv_pages.back();
+        free_kv_pages.pop_back();
+        for (int r = 0; r < world_size; ++r) {
+          auto &rs = *ranks[static_cast<size_t>(r)];
+          CudaDeviceGuard guard(rs.device_id);
+          const uint8_t *src =
+              rs.host_kv_pool_base +
+              static_cast<size_t>(hpid) * rs.full_kv_page_bytes;
+          uint8_t *dst = rs.kv_pool_base +
+                         static_cast<size_t>(pid) * rs.full_kv_page_bytes;
+          if (cudaMemcpy(dst, src, rs.full_kv_page_bytes,
+                         cudaMemcpyHostToDevice) != cudaSuccess) {
+            free_kv_pages.push_back(pid);
+            e.pool_page_ids = std::move(new_gpids);
+            release_entry_gpu_kv_pages(e);
+            return false;
+          }
+        }
+        auto &grec = kv_pages[static_cast<size_t>(pid)];
+        grec.page_hash = ph;
+        grec.ref_count = 1;
+        grec.valid = true;
+        page_hash_to_id[ph] = pid;
+        new_gpids.push_back(pid);
+      }
+    }
+    e.pool_page_ids = std::move(new_gpids);
+    release_entry_host_kv_pages(e);
     return true;
   }
 
   // Demotes the LRU GPU-resident recurrent slot to Tier-2 Pinned Host RAM
   // (or evicts it entirely if Host tier is disabled/full).
-  int32_t acquire_gpu_rec_slot() {
+  int32_t acquire_gpu_rec_slot(int32_t protected_id = -1) {
     if (!free_gpu_rec_slots.empty()) {
       int32_t s = free_gpu_rec_slots.back();
       free_gpu_rec_slots.pop_back();
@@ -469,14 +715,15 @@ struct Qwen4PrefixCache::Impl {
     }
     // Find least-recently-used entry that currently owns a GPU recurrent slot.
     for (auto it = lru_order.rbegin(); it != lru_order.rend(); ++it) {
+      if (*it == protected_id)
+        continue;
       auto &victim = *entries[static_cast<size_t>(*it)];
       if (victim.gpu_rec_slot < 0)
         continue;
       const int32_t gpu_slot = victim.gpu_rec_slot;
       if (cfg.max_host_entries > 0) {
         if (free_host_rec_slots.empty()) {
-          // Evict oldest host-tier entry to make room.
-          evict_one_entry();
+          evict_one_host_rec_entry(victim.id, protected_id);
         }
         if (!free_host_rec_slots.empty()) {
           const int32_t hslot = free_host_rec_slots.back();
@@ -484,20 +731,13 @@ struct Qwen4PrefixCache::Impl {
           bool host_ok = true;
           for (int r = 0; r < world_size; ++r) {
             auto &rs = *ranks[static_cast<size_t>(r)];
-            if (rs.host_rec_slots[static_cast<size_t>(hslot)] == nullptr) {
-              if (cudaHostAlloc(&rs.host_rec_slots[static_cast<size_t>(hslot)],
-                                rs.rec_slot_bytes,
-                                cudaHostAllocDefault) != cudaSuccess) {
-                host_ok = false;
-                break;
-              }
-            }
             CudaDeviceGuard guard(rs.device_id);
             const uint8_t *src =
                 rs.rec_pool_base +
                 static_cast<size_t>(gpu_slot) * rs.rec_slot_bytes;
-            if (cudaMemcpy(rs.host_rec_slots[static_cast<size_t>(hslot)], src,
-                           rs.rec_slot_bytes,
+            uint8_t *dst = rs.host_rec_pool_base +
+                           static_cast<size_t>(hslot) * rs.rec_slot_bytes;
+            if (cudaMemcpy(dst, src, rs.rec_slot_bytes,
                            cudaMemcpyDeviceToHost) != cudaSuccess) {
               host_ok = false;
               break;
@@ -613,16 +853,22 @@ Status Qwen4PrefixCache::init_multi_slot(
     }
     const auto &tbl = stg->slot_tbls[0];
 
-    const size_t kv_pool_bytes = static_cast<size_t>(cfg_.max_gpu_kv_pages) *
-                                 tbl.num_attn_layers * tbl.layer_page_size;
-    auto st =
-        stg->kv_pool_arena.init(rp.device_id, kv_pool_bytes + 1024 * 1024);
-    if (!st.is_ok())
-      return st;
-    stg->kv_pool_base =
-        static_cast<uint8_t *>(stg->kv_pool_arena.allocate(kv_pool_bytes));
-    if (!stg->kv_pool_base)
-      return Status::error(-1, "PrefixCache GPU KV pool OOM");
+    const size_t full_kv_page_bytes =
+        static_cast<size_t>(tbl.num_attn_layers) * tbl.layer_page_size;
+    stg->full_kv_page_bytes = full_kv_page_bytes;
+    const size_t kv_pool_bytes =
+        static_cast<size_t>(std::max(0, cfg_.max_gpu_kv_pages)) *
+        full_kv_page_bytes;
+    if (kv_pool_bytes > 0) {
+      auto st =
+          stg->kv_pool_arena.init(rp.device_id, kv_pool_bytes + 1024 * 1024);
+      if (!st.is_ok())
+        return st;
+      stg->kv_pool_base =
+          static_cast<uint8_t *>(stg->kv_pool_arena.allocate(kv_pool_bytes));
+      if (!stg->kv_pool_base)
+        return Status::error(-1, "PrefixCache GPU KV pool OOM");
+    }
 
     // Per-slot recurrent bytes: 30L GDN + 30L conv + PLE conv + last_hc +
     // indexer ring tails + 2 boundary tail pages across all attention layers.
@@ -636,8 +882,10 @@ Status Qwen4PrefixCache::init_multi_slot(
     stg->rec_slot_bytes = (raw_rec_slot + 255ULL) & ~255ULL;
 
     const size_t rec_pool_bytes =
-        static_cast<size_t>(cfg_.max_gpu_entries) * stg->rec_slot_bytes;
-    st = stg->rec_pool_arena.init(rp.device_id, rec_pool_bytes + 1024 * 1024);
+        static_cast<size_t>(std::max(1, cfg_.max_gpu_entries)) *
+        stg->rec_slot_bytes;
+    auto st =
+        stg->rec_pool_arena.init(rp.device_id, rec_pool_bytes + 1024 * 1024);
     if (!st.is_ok())
       return st;
     stg->rec_pool_base =
@@ -653,16 +901,41 @@ Status Qwen4PrefixCache::init_multi_slot(
                       static_cast<size_t>(rp.max_seq_pages) * sizeof(int32_t),
                       cudaHostAllocDefault));
 
-    stg->host_rec_slots.assign(
-        static_cast<size_t>(std::max(0, cfg_.max_host_entries)), nullptr);
+    // Eagerly pre-allocate Tier-2 Pinned Host RAM slabs (snapshots + KV pages).
+    size_t host_bytes = 0;
+    if (cfg_.max_host_entries > 0) {
+      const size_t hrec_bytes =
+          static_cast<size_t>(cfg_.max_host_entries) * stg->rec_slot_bytes;
+      EDGENG_CUDA_CHECK(cudaHostAlloc(&stg->host_rec_pool_base, hrec_bytes,
+                                      cudaHostAllocDefault));
+      host_bytes += hrec_bytes;
+    }
+    if (cfg_.max_host_kv_pages > 0) {
+      const size_t hkv_bytes =
+          static_cast<size_t>(cfg_.max_host_kv_pages) * full_kv_page_bytes;
+      EDGENG_CUDA_CHECK(cudaHostAlloc(&stg->host_kv_pool_base, hkv_bytes,
+                                      cudaHostAllocDefault));
+      host_bytes += hkv_bytes;
+    }
+
     stg->total_gpu_bytes = kv_pool_bytes + rec_pool_bytes;
+    stg->total_host_bytes = host_bytes;
     impl_->ranks[static_cast<size_t>(r)] = std::move(stg);
   }
 
-  impl_->kv_pages.resize(static_cast<size_t>(cfg_.max_gpu_kv_pages));
-  impl_->free_kv_pages.reserve(static_cast<size_t>(cfg_.max_gpu_kv_pages));
+  impl_->kv_pages.resize(
+      static_cast<size_t>(std::max(0, cfg_.max_gpu_kv_pages)));
+  impl_->free_kv_pages.reserve(
+      static_cast<size_t>(std::max(0, cfg_.max_gpu_kv_pages)));
   for (int32_t p = cfg_.max_gpu_kv_pages - 1; p >= 0; --p) {
     impl_->free_kv_pages.push_back(p);
+  }
+  impl_->host_kv_pages.resize(
+      static_cast<size_t>(std::max(0, cfg_.max_host_kv_pages)));
+  impl_->free_host_kv_pages.reserve(
+      static_cast<size_t>(std::max(0, cfg_.max_host_kv_pages)));
+  for (int32_t p = cfg_.max_host_kv_pages - 1; p >= 0; --p) {
+    impl_->free_host_kv_pages.push_back(p);
   }
   for (int32_t s = cfg_.max_gpu_entries - 1; s >= 0; --s) {
     impl_->free_gpu_rec_slots.push_back(s);
@@ -672,6 +945,13 @@ Status Qwen4PrefixCache::init_multi_slot(
   }
 
   impl_->stats.gpu_bytes_per_rank = impl_->ranks[0]->total_gpu_bytes;
+  size_t sum_host = 0;
+  for (const auto &rs : impl_->ranks)
+    sum_host += rs->total_host_bytes;
+  impl_->stats.host_bytes_total = sum_host;
+  impl_->stats.max_gpu_kv_pages = cfg_.max_gpu_kv_pages;
+  impl_->stats.max_host_kv_pages = cfg_.max_host_kv_pages;
+  impl_->stats.max_host_entries = cfg_.max_host_entries;
   initialized_ = true;
   return Status::ok();
 }
@@ -731,9 +1011,12 @@ Qwen4PrefixCache::lookup(const int32_t *tokens, int32_t num_tokens,
     }
 
     impl_->touch_lru(entry);
-    res.from_host_tier = (entry.gpu_rec_slot < 0 && entry.host_rec_slot >= 0);
-    if (res.from_host_tier) {
-      const int32_t gpu_slot = impl_->acquire_gpu_rec_slot();
+    const bool rec_on_host =
+        (entry.gpu_rec_slot < 0 && entry.host_rec_slot >= 0);
+    const bool kv_on_host = entry.kv_on_host;
+    res.from_host_tier = (rec_on_host || kv_on_host);
+    if (rec_on_host) {
+      const int32_t gpu_slot = impl_->acquire_gpu_rec_slot(entry.id);
       if (gpu_slot < 0)
         return PrefixMatchResult{};
       const int32_t hslot = entry.host_rec_slot;
@@ -743,9 +1026,10 @@ Qwen4PrefixCache::lookup(const int32_t *tokens, int32_t num_tokens,
         CudaDeviceGuard guard(rs.device_id);
         uint8_t *dst = rs.rec_pool_base +
                        static_cast<size_t>(gpu_slot) * rs.rec_slot_bytes;
-        if (cudaMemcpy(dst, rs.host_rec_slots[static_cast<size_t>(hslot)],
-                       rs.rec_slot_bytes,
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
+        const uint8_t *src = rs.host_rec_pool_base +
+                             static_cast<size_t>(hslot) * rs.rec_slot_bytes;
+        if (cudaMemcpy(dst, src, rs.rec_slot_bytes, cudaMemcpyHostToDevice) !=
+            cudaSuccess) {
           promote_ok = false;
           break;
         }
@@ -757,6 +1041,10 @@ Qwen4PrefixCache::lookup(const int32_t *tokens, int32_t num_tokens,
       entry.gpu_rec_slot = gpu_slot;
       entry.host_rec_slot = -1;
       impl_->free_host_rec_slots.push_back(hslot);
+    }
+    if (kv_on_host) {
+      if (!impl_->promote_entry_kv_to_gpu(entry))
+        return PrefixMatchResult{};
     }
 
     res.hit = true;
@@ -897,7 +1185,7 @@ Qwen4PrefixCache::begin_save(const int32_t *tokens, int32_t num_tokens,
   }
   while (static_cast<int32_t>(impl_->free_kv_pages.size()) <
          count_needed_pages()) {
-    if (!impl_->evict_one_entry())
+    if (!impl_->reclaim_gpu_kv_pages())
       return -1;
   }
 
@@ -1038,6 +1326,9 @@ Qwen4PrefixCacheStats Qwen4PrefixCache::stats() const {
   out.active_entries = static_cast<int32_t>(impl_->key_to_entry.size());
   out.used_kv_pages =
       cfg_.max_gpu_kv_pages - static_cast<int32_t>(impl_->free_kv_pages.size());
+  out.used_host_kv_pages =
+      cfg_.max_host_kv_pages -
+      static_cast<int32_t>(impl_->free_host_kv_pages.size());
   return out;
 }
 

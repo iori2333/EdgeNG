@@ -17,8 +17,9 @@ namespace edgeng::models::qwen4_moe {
 struct Qwen4PrefixCacheConfig {
   bool enabled = true;
   int32_t max_gpu_entries = 16;    // ~31 MiB/entry/GPU (~498 MiB/GPU)
-  int32_t max_host_entries = 64;   // Pinned Host RAM overflow for evicted slots
-  int32_t max_gpu_kv_pages = 4096; // 4096 x 16 = 65,536 unique cached tokens
+  int32_t max_host_entries = 64;   // Pinned Host RAM recurrent snapshot slots
+  int32_t max_gpu_kv_pages = 4096; // 4096 x 16 = 65,536 unique GPU KV tokens
+  int32_t max_host_kv_pages = 0;   // Pinned Host RAM Tier-2 KV page pool
   int32_t min_prefix_tokens = 32;
 };
 
@@ -32,7 +33,12 @@ struct Qwen4PrefixCacheStats {
   uint64_t total_matched_tokens = 0;
   int32_t active_entries = 0;
   int32_t used_kv_pages = 0;
+  int32_t used_host_kv_pages = 0;
+  int32_t max_gpu_kv_pages = 0;
+  int32_t max_host_kv_pages = 0;
+  int32_t max_host_entries = 0;
   size_t gpu_bytes_per_rank = 0;
+  size_t host_bytes_total = 0;
 };
 
 // Lightweight per-rank device pointer view bound once during engine init.

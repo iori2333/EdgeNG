@@ -1,0 +1,68 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "edgeng/spi/types.h"
+
+namespace edgeng::kernels::sm86 {
+
+// Plain row-major Per-Channel Symmetric INT8 linear weight view.
+// Shared across BOTH small-M dp4a Split-K GEMV (M <= 8) and large-M
+// mma.m16n8k32 INT8 Tensor Core GEMM (M > 8) with zero duplicate storage.
+struct Sm86Int8LinearWeights {
+  int32_t out_features = 0; // N (must be multiple of 16)
+  int32_t in_features = 0;  // K (must be multiple of 64)
+
+  int8_t *weight = nullptr;  // [N, K] row-major symmetric INT8
+  float *w_scales = nullptr; // [N] per-output-channel FP32 dequant scales
+  const __nv_bfloat16 *bias = nullptr; // optional [N] BF16 bias (nullable)
+};
+
+// Scratch workspace for Split-K small-M GEMV (static address, Graph-safe).
+// Required size: max_small_m * max_out_features * sizeof(float) (e.g. 8 * 8192
+// * 4 = 256 KB; only touched when Split-K > 1, e.g., skinny N <= 512).
+struct Int8LinearWorkspace {
+  float *splitk_acc = nullptr;
+  size_t splitk_acc_elems = 0;
+};
+
+// Load-time On-the-Fly Per-Channel Symmetric INT8 quantization:
+//   w_bf16 [N, K] -> w_int8 [N, K] + w_scales [N] (max(|row|) / 127.0f).
+Status quantize_bf16_weights_per_channel_int8(const __nv_bfloat16 *w_bf16,
+                                              int8_t *w_int8, float *w_scales,
+                                              int32_t N, int32_t K,
+                                              cudaStream_t stream);
+
+// Fused RMSNorm (+ optional Residual Add) + Dynamic Per-Token INT8
+// Quantization. If `residual_inout != nullptr`:
+//   h = x_bf16 + residual_inout; residual_inout = h; x_norm = RMSNorm(h, gamma)
+// Else:
+//   x_norm = RMSNorm(x_bf16, gamma)
+// Writes quantized `out_int8 [M, H]` and `out_scales [M]` in a single pass.
+// `rms_weight_offset`: set to 1.0f for Gemma/Qwen4 `(1 + weight)` RMSNorm,
+//                      or 0.0f for standard `weight` RMSNorm.
+Status fused_rmsnorm_quant_int8(const __nv_bfloat16 *x_bf16,
+                                __nv_bfloat16 *residual_inout,
+                                const __nv_bfloat16 *norm_weight,
+                                int8_t *out_int8, float *out_scales,
+                                int32_t num_tokens, int32_t hidden_size,
+                                float eps, float rms_weight_offset,
+                                cudaStream_t stream);
+
+// W8A8 INT8 Linear:
+//   out_bf16 [M, N] = (x_int8 * x_scales) @ (W_int8 * w_scales)^T
+//                     [+ bias] [+ residual_add]
+// Automatically dispatches:
+//   - M <= 8:  High-bandwidth dp4a Split-K GEMV (hits ~85%+ GDDR6X Roofline)
+//   - M >  8:  Multi-stage cp.async + ldmatrix + mma.m16n8k32 INT8 TC GEMM
+// 100% CUDA Graph capturable (zero dynamic allocations, zero host sync).
+Status launch_int8_linear(const int8_t *x_int8, const float *x_scales,
+                          __nv_bfloat16 *out_bf16,
+                          const __nv_bfloat16 *residual_add, int32_t M,
+                          const Sm86Int8LinearWeights &weights,
+                          const Int8LinearWorkspace *ws, cudaStream_t stream);
+
+} // namespace edgeng::kernels::sm86

@@ -1,5 +1,6 @@
 add_library(edgeng_kernels_sm86 SHARED
   src/nvfp4_moe.cu
+  src/int8_linear.cu
 )
 add_library(edgeng::kernels_sm86 ALIAS edgeng_kernels_sm86)
 
@@ -27,12 +28,25 @@ if(EDGENG_BUILD_TESTS)
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
   add_test(NAME test_nvfp4_moe COMMAND test_nvfp4_moe)
+
+  add_executable(test_int8_linear tests/test_int8_linear.cu)
+  target_link_libraries(test_int8_linear PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(test_int8_linear PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+  add_test(NAME test_int8_linear COMMAND test_int8_linear)
 endif()
 
 if(EDGENG_BUILD_BENCHMARKS)
   add_executable(bench_nvfp4_moe benchmarks/bench_nvfp4_moe.cu)
   target_link_libraries(bench_nvfp4_moe PRIVATE edgeng::kernels_sm86 edgeng::core)
   target_compile_options(bench_nvfp4_moe PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+
+  add_executable(bench_int8_linear benchmarks/bench_int8_linear.cu)
+  target_link_libraries(bench_int8_linear PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(bench_int8_linear PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
 endif()

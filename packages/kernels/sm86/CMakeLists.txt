@@ -4,6 +4,7 @@ add_library(edgeng_kernels_sm86 SHARED
   src/gdn.cu
   src/sparse_attn.cu
   src/mhc_router_sample.cu
+  src/dflash2.cu
 )
 add_library(edgeng::kernels_sm86 ALIAS edgeng_kernels_sm86)
 
@@ -59,6 +60,13 @@ if(EDGENG_BUILD_TESTS)
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
   add_test(NAME test_mhc_router_sample COMMAND test_mhc_router_sample)
+
+  add_executable(test_dflash2 tests/test_dflash2.cu)
+  target_link_libraries(test_dflash2 PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(test_dflash2 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+  add_test(NAME test_dflash2 COMMAND test_dflash2)
 endif()
 
 if(EDGENG_BUILD_BENCHMARKS)
@@ -89,6 +97,12 @@ if(EDGENG_BUILD_BENCHMARKS)
   add_executable(bench_mhc_router_sample benchmarks/bench_mhc_router_sample.cu)
   target_link_libraries(bench_mhc_router_sample PRIVATE edgeng::kernels_sm86 edgeng::core)
   target_compile_options(bench_mhc_router_sample PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+
+  add_executable(bench_dflash2 benchmarks/bench_dflash2.cu)
+  target_link_libraries(bench_dflash2 PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(bench_dflash2 PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
 endif()

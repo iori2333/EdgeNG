@@ -104,6 +104,14 @@ Status AsyncServingEngine::start(const ServingEngineConfig &cfg,
     metrics_ = ServingMetrics{};
     metrics_.weight_bytes_gpu0 = backend_->weight_bytes(0);
     metrics_.weight_bytes_gpu1 = backend_->weight_bytes(1);
+    metrics_.effective_max_seq_len = backend_->effective_max_seq_len();
+    metrics_.max_batch_size = std::max(1, backend_->max_batch_size());
+    metrics_.kv_pool_gpu_bytes = backend_->kv_pool_gpu_bytes();
+    metrics_.kv_pool_gpu_pages = backend_->kv_pool_gpu_pages();
+    metrics_.kv_pool_gpu_tokens = backend_->kv_pool_gpu_tokens();
+    metrics_.kv_pool_host_bytes = backend_->kv_pool_host_bytes();
+    metrics_.kv_pool_host_entries = backend_->kv_pool_host_entries();
+    metrics_.kv_pool_host_pages = backend_->kv_pool_host_pages();
     metrics_.mtp_enabled = backend_->has_mtp();
     metrics_.vision_enabled = backend_->has_vision();
     metrics_.prefix_cache_enabled = backend_->has_prefix_cache();
@@ -349,11 +357,22 @@ void AsyncServingEngine::worker_main() {
       ActiveRequest ar;
       ar.req = std::move(req);
       ar.prompt_len = prompt_len;
+      const int32_t max_ctx = backend_->effective_max_seq_len();
+      if (max_ctx > 0 && prompt_len >= max_ctx) {
+        emit_error(ar.req.req_id, prompt_len, 0, 0,
+                   "Prompt length (" + std::to_string(prompt_len) +
+                       ") exceeds engine effective max_seq_len (" +
+                       std::to_string(max_ctx) + ")");
+        continue;
+      }
       ar.stops = ar.req.params.stop_token_ids;
       if (eos_id >= 0 && !contains_token(ar.stops, eos_id)) {
         ar.stops.push_back(eos_id);
       }
       ar.max_tokens = std::max(1, ar.req.params.max_tokens);
+      if (max_ctx > 0) {
+        ar.max_tokens = std::min(ar.max_tokens, max_ctx - prompt_len);
+      }
       ar.mtp_k = (ar.req.params.mtp_k >= 0) ? ar.req.params.mtp_k
                                             : backend_->default_mtp_k();
       for (int32_t tid : ar.req.prompt_ids) {

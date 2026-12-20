@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "edgeng/spi/types.h"
@@ -73,15 +74,18 @@ struct ServingEngineConfig {
   std::string model_type;
   std::string model_dir;
   std::vector<int> device_ids = {0, 1};
-  int32_t max_seq_len = 65536;
+  int32_t max_seq_len = 0; // 0 = auto-derive from GPU KV Pool budget
   int32_t max_batch_size = 4;
   int32_t max_mtp_k = 3;
+  size_t max_vram_bytes = 0; // 0 = derive from gpu_memory_utilization
+  std::vector<size_t> max_vram_bytes_per_gpu; // Optional per-GPU VRAM caps
+  float gpu_memory_utilization = 0.90f;
+  int64_t host_kv_cache_bytes = -1; // -1 = auto, 0 = disabled, >0 = explicit
   bool use_cuda_graph = true;
   bool enable_mtp = true;
   bool enable_vision = true;
   bool enable_prefix_cache = true;
-  bool prefault_host_tables = true;
-  bool force_fp32_gdn_verify = false;
+  std::unordered_map<std::string, std::string> model_options;
 };
 
 struct ServingMetrics {
@@ -96,6 +100,14 @@ struct ServingMetrics {
   double avg_decode_tps = 0.0;
   size_t weight_bytes_gpu0 = 0;
   size_t weight_bytes_gpu1 = 0;
+  int32_t effective_max_seq_len = 0;
+  int32_t max_batch_size = 1;
+  size_t kv_pool_gpu_bytes = 0;
+  int32_t kv_pool_gpu_pages = 0;
+  int32_t kv_pool_gpu_tokens = 0;
+  size_t kv_pool_host_bytes = 0;
+  int32_t kv_pool_host_entries = 0;
+  int32_t kv_pool_host_pages = 0;
   bool mtp_enabled = false;
   bool vision_enabled = false;
   bool prefix_cache_enabled = false;
@@ -176,6 +188,13 @@ public:
   virtual bool has_vision() const = 0;
   virtual bool has_prefix_cache() const { return false; }
   virtual size_t weight_bytes(int rank) const = 0;
+  virtual int32_t effective_max_seq_len() const { return 0; }
+  virtual size_t kv_pool_gpu_bytes() const { return 0; }
+  virtual int32_t kv_pool_gpu_pages() const { return 0; }
+  virtual int32_t kv_pool_gpu_tokens() const { return 0; }
+  virtual size_t kv_pool_host_bytes() const { return 0; }
+  virtual int32_t kv_pool_host_entries() const { return 0; }
+  virtual int32_t kv_pool_host_pages() const { return 0; }
 };
 
 using ServingBackendFactoryFn =

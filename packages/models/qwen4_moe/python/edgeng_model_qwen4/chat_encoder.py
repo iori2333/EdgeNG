@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -122,9 +123,26 @@ class Qwen4ChatEncoder:
         self,
         tokenizer: Qwen4Tokenizer,
         image_processor: Qwen4ImageProcessor | None = None,
+        seg_cache_entries: int = 256,
     ) -> None:
         self.tok = tokenizer
         self.img_proc = image_processor
+        self._seg_cache_max = seg_cache_entries
+        self._seg_cache: OrderedDict[tuple[str, bool], list[int]] = OrderedDict()
+
+    def _tokenize_cached(self, text: str, allow_special: bool) -> list[int]:
+        if len(text) < 256:
+            return self.tok.tokenize_segment(text, allow_special=allow_special)
+        key = (text, allow_special)
+        hit = self._seg_cache.get(key)
+        if hit is not None:
+            self._seg_cache.move_to_end(key)
+            return hit
+        ids = self.tok.tokenize_segment(text, allow_special=allow_special)
+        self._seg_cache[key] = ids
+        if len(self._seg_cache) > self._seg_cache_max:
+            self._seg_cache.popitem(last=False)
+        return ids
 
     def _sp(self, segs: list[EncodeSegment], text: str) -> None:
         if text:
@@ -333,9 +351,7 @@ class Qwen4ChatEncoder:
                     )
                 )
             else:
-                token_ids.extend(
-                    self.tok.tokenize_segment(seg.text, allow_special=seg.allow_special)
-                )
+                token_ids.extend(self._tokenize_cached(seg.text, seg.allow_special))
 
         return EncodedPrompt(
             token_ids=token_ids,

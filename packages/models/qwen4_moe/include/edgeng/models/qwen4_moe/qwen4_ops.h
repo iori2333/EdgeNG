@@ -128,7 +128,19 @@ Status launch_qwen4_indexer_prep(
     int32_t mrope_sec2, __nv_bfloat16 *qk_scratch, int8_t *q_idx_i8,
     float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
     int8_t *k_comp_i8, float *k_comp_scale,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream);
+    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream,
+    const int32_t *d_kv_len_before = nullptr);
+
+// Same as above, but consumes pre-projected `qk_proj_bf16 [num_tokens, 640]`
+// from a batched `index_qk_proj` linear call across B slots.
+Status launch_qwen4_indexer_prep_from_proj(
+    const __nv_bfloat16 *qk_proj_bf16, const __nv_bfloat16 *q_ln_w,
+    const __nv_bfloat16 *k_ln_w, const int32_t *pos_ids, int32_t kv_len_before,
+    int32_t num_tokens, float eps, float rope_theta, int32_t mrope_sec0,
+    int32_t mrope_sec1, int32_t mrope_sec2, int8_t *q_idx_i8,
+    float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
+    int8_t *k_comp_i8, float *k_comp_scale, cudaStream_t stream,
+    const int32_t *d_kv_len_before = nullptr);
 
 // Exact Qwen4 MTP input fusion (_fuse_residual_linear_shared):
 //   e_proj = fc_embedding(RMSNorm(emb, pre_fc_norm_embedding, 1+w))

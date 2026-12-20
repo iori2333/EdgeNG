@@ -18,6 +18,7 @@
 #include "edgeng/memory/arena.h"
 #include "edgeng/models/qwen4_moe/config.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
+#include "edgeng/models/qwen4_moe/prefix_cache.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
 #include "edgeng/models/qwen4_moe/vision_encoder.h"
 #include "edgeng/models/qwen4_moe/weights.h"
@@ -33,6 +34,7 @@ struct Qwen4EngineConfig {
   std::string model_dir;
   std::vector<int> device_ids = {0, 1};
   int32_t max_seq_len = 65536;
+  int32_t max_batch_slots = 1;
   int32_t max_chunk_tokens = 512;
   int32_t max_mtp_k = 7;
   size_t weight_arena_bytes = 12ULL * 1024 * 1024 * 1024; // 12 GiB / GPU
@@ -42,16 +44,22 @@ struct Qwen4EngineConfig {
   bool use_cuda_graph = false;
   bool enable_mtp = true;
   bool enable_vision = true;
+  bool enable_prefix_cache = true;
+  int32_t prefix_cache_gpu_entries = 16;
+  int32_t prefix_cache_host_entries = 64;
+  int32_t prefix_cache_kv_pages = 4096;
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
 };
 
 struct Qwen4StepStats {
   int32_t tokens_emitted = 0;
+  int32_t cached_tokens = 0;
   int32_t draft_tokens_proposed = 0;
   int32_t draft_tokens_accepted = 0;
   bool hit_eos = false;
   double elapsed_ms = 0.0;
+  double prefix_restore_ms = 0.0;
   double ple_host_ms = 0.0;
   double draft_ms = 0.0;
   double verify_ms = 0.0;
@@ -78,54 +86,68 @@ public:
   // runtime arenas.
   Status init(const Qwen4EngineConfig &cfg);
 
-  // Resets all per-sequence recurrent, conv, PLE, and KV caches for a new
-  // request.
-  Status reset_sequence();
+  // Resets all per-sequence recurrent, conv, PLE, and KV caches for slot_id.
+  Status reset_sequence(int32_t slot_id = 0);
 
-  // Prefills a text prompt `token_ids[0..num_tokens-1]` (automatically chunked
-  // by `max_chunk_tokens`), populates both Main 40L and 1L MTP caches, and
-  // samples the first generated token `first_token_out`.
+  // Multi-slot continuous batching slot management (`0 .. max_batch_slots-1`).
+  int32_t max_batch_slots() const { return eng_cfg_.max_batch_slots; }
+  Status acquire_slot(int32_t &slot_id_out);
+  Status release_slot(int32_t slot_id);
+
+  // Saves a prefix checkpoint of the just-completed sequence (if eligible) and
+  // defers GPU zeroing until the next prefill determines cache hit vs miss
+  // (enabling zero-copy active-KV hits).
+  Status prepare_next_request_lazy(int32_t slot_id = 0);
+
+  // Saves the current active sequence state of `slot_id` into the prefix cache.
+  Status save_prefix_checkpoint(int32_t slot_id = 0);
+
+  // Evicts all cached prefix entries (useful for cold vs warm benchmarking).
+  void clear_prefix_cache();
+
+  // Prefills a text prompt `token_ids[0..num_tokens-1]` on slot 0.
   Status prefill(const int32_t *token_ids, int32_t num_tokens,
                  float temperature, int32_t &first_token_out,
                  Qwen4StepStats *stats_out = nullptr);
 
-  // Multimodal prefill: encodes each image through the 27L Qwen4 ViT, splices
-  // visual embeddings into `<|image_pad|>` slots, computes exact 3D MRoPE
-  // positions, and executes chunked prefill.
+  // Multimodal prefill on `slot_id`: resolves prefix cache hit first, encodes
+  // only suffix images through 27L Qwen4 ViT, splices visual embeddings into
+  // `<|image_pad|>` slots, computes 3D MRoPE, and executes chunked prefill.
   Status prefill_multimodal(const int32_t *token_ids, int32_t num_tokens,
                             const std::vector<OwnedImageInput> &images,
                             float temperature, int32_t &first_token_out,
-                            Qwen4StepStats *stats_out = nullptr);
+                            Qwen4StepStats *stats_out = nullptr,
+                            int32_t slot_id = 0);
 
-  // Multimodal prefill accepting optional pre-computed BF16 embeddings
-  // `[num_tokens, hidden_size]` (nullable -> pure text lookup) and optional 3D
-  // MRoPE positions `[3, num_tokens]` (nullable -> 1D sequential positions).
-  Status prefill_with_embeds(const int32_t *token_ids,
-                             const uint16_t *override_embeds_bf16,
-                             const int32_t *pos_ids_3xT, int32_t num_tokens,
-                             float temperature, int32_t &first_token_out,
-                             Qwen4StepStats *stats_out = nullptr);
+  // Low-level chunked prefill on `slot_id` accepting optional pre-computed BF16
+  // embeddings `[num_tokens, hidden_size]`, optional 3D MRoPE `[3,
+  // num_tokens]`, and optional relative prefix-cache checkpoint lengths.
+  Status prefill_with_embeds(
+      const int32_t *token_ids, const uint16_t *override_embeds_bf16,
+      const int32_t *pos_ids_3xT, int32_t num_tokens, float temperature,
+      int32_t &first_token_out, Qwen4StepStats *stats_out = nullptr,
+      const std::vector<int32_t> *checkpoint_ends = nullptr,
+      int32_t slot_id = 0);
 
   // Forces explicit tokens (e.g., `</think>` for thinking_budget) into the
-  // running sequence and samples the next token after them.
+  // running sequence on `slot_id` and samples the next token after them.
   Status force_tokens(const std::vector<int32_t> &tokens, float temperature,
-                      int32_t &next_token_out);
+                      int32_t &next_token_out, int32_t slot_id = 0);
 
-  // Standard 1-token autoregressive decode step (K = 0). Consumes the engine's
-  // `pending_token` (or overrides if `override_input_token >= 0`), updates
-  // caches, and emits 1 new token.
+  // Standard 1-token autoregressive decode step (K = 0) on `slot_id`.
   Status decode_step(float temperature, int32_t &next_token_out,
-                     Qwen4StepStats *stats_out = nullptr);
+                     Qwen4StepStats *stats_out = nullptr, int32_t slot_id = 0);
 
-  // Speculative MTP step with `num_draft_k` (1..max_mtp_k):
-  //   1. Runs 1L MTP autoregressively for `num_draft_k` steps
-  //   2. Runs Main 40L Read-Only Verify on `W = K + 1` tokens in 1 batch
-  //   3. Runs device-side TP2 rejection sampling
-  //   4. Runs Fast Commit on PLE, 30L GDN, 10L FullAttn, and 1L MTP KV catch-up
-  // Appends 1..(K+1) accepted tokens to `accepted_out`.
+  // Speculative MTP step with `num_draft_k` (1..max_mtp_k) on `slot_id`.
   Status mtp_step(int32_t num_draft_k, float temperature,
                   std::vector<int32_t> &accepted_out,
-                  Qwen4StepStats *stats_out = nullptr);
+                  Qwen4StepStats *stats_out = nullptr, int32_t slot_id = 0);
+
+  // Batched continuous-batching step across 1..max_batch_slots active slots!
+  // Shares all dense linear, NVFP4 MoE, Shared MLP, PCIe AllReduce, and LMHead
+  // operations across the batch (`B * (K + 1) <= 8`).
+  Status step_batch(const std::vector<BatchedStepItem> &items,
+                    std::vector<BackendStepOutput> &outs);
 
   // Runtime toggles for A/B profiling and benchmarking.
   void set_force_fp32_gdn_verify(bool enable) {
@@ -140,11 +162,22 @@ public:
   const Qwen4Config &model_config() const { return model_cfg_; }
   const Qwen4VisionConfig &vision_config() const { return vision_cfg_; }
   const Qwen4EngineConfig &engine_config() const { return eng_cfg_; }
-  int32_t seq_len() const { return main_kv_len_; }
-  int32_t next_text_pos() const { return next_text_pos_; }
-  int32_t pending_token() const { return pending_tok_; }
+  int32_t seq_len(int32_t slot_id = 0) const {
+    return slots_.empty() ? 0
+                          : slots_[static_cast<size_t>(slot_id)].main_kv_len;
+  }
+  int32_t next_text_pos(int32_t slot_id = 0) const {
+    return slots_.empty() ? 0
+                          : slots_[static_cast<size_t>(slot_id)].next_text_pos;
+  }
+  int32_t pending_token(int32_t slot_id = 0) const {
+    return slots_.empty() ? -1
+                          : slots_[static_cast<size_t>(slot_id)].pending_tok;
+  }
   bool has_mtp() const { return has_mtp_; }
   bool has_vision() const { return has_vision_; }
+  bool has_prefix_cache() const { return has_prefix_cache_; }
+  Qwen4PrefixCacheStats prefix_cache_stats() const;
   CommBackendKind comm_backend() const {
     return comm_ ? comm_->active_kind() : CommBackendKind::Unknown;
   }
@@ -156,17 +189,26 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
+  struct HostSeqSlot {
+    bool in_use = false;
+    bool lazy_reset_pending = false;
+    int32_t main_kv_len = 0;
+    int32_t mtp_kv_len = 0;
+    int32_t next_text_pos = 0;
+    int32_t mrope_pos_delta = 0;
+    int32_t pending_tok = -1;
+    std::array<int32_t, 2> ple_ctx = {248044, 248044};
+    std::vector<int32_t> active_tokens;
+    std::vector<PrefixImageSig> active_img_sigs;
+  };
+
   Qwen4EngineConfig eng_cfg_;
   Qwen4Config model_cfg_;
   Qwen4VisionConfig vision_cfg_;
-  int32_t main_kv_len_ = 0;
-  int32_t mtp_kv_len_ = 0;
-  int32_t next_text_pos_ = 0;
-  int32_t mrope_pos_delta_ = 0;
-  int32_t pending_tok_ = -1;
+  std::vector<HostSeqSlot> slots_;
   bool has_mtp_ = false;
   bool has_vision_ = false;
-  std::array<int32_t, 2> ple_ctx_ = {248044, 248044};
+  bool has_prefix_cache_ = false;
   uint64_t rng_state_ = 0x517CC1B727220A95ULL;
   std::unique_ptr<ICommunicator> comm_;
 };

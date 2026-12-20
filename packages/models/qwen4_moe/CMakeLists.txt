@@ -1,6 +1,7 @@
 add_library(edgeng_model_qwen4_moe SHARED
   src/config.cpp
   src/ple_host_table.cpp
+  src/prefix_cache.cu
   src/qwen4_ops.cu
   src/vision_encoder.cu
   src/weight_loader.cu

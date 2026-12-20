@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -42,7 +43,9 @@ void print_usage(const char *prog) {
       "  --emit-ids              Print generated token IDs as CSV\n"
       "  --ab-verify             Run BF16 vs FP32 GDN Verify A/B comparison\n"
       "  --sweep                 Sweep K=0,3,4,5,7 (eager & CUDA graph) in 1 "
-      "load\n",
+      "load\n"
+      "  --batch-size <B>        Run batched decode (B=1..4) via step_batch\n"
+      "  --batch-sweep           Sweep B=1..4 x K=0..3 (eager vs CUDA graph)\n",
       prog);
 }
 
@@ -62,10 +65,12 @@ int main(int argc, char **argv) {
   int32_t synth_prefill_len = 64;
   int32_t max_new_tokens = 64;
   int32_t mtp_k = 5;
+  int32_t batch_size = 1;
   float temperature = 0.0f;
   bool emit_ids = false;
   bool ab_verify = false;
   bool sweep = false;
+  bool batch_sweep = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -97,6 +102,10 @@ int main(int argc, char **argv) {
       ab_verify = true;
     } else if (arg == "--sweep") {
       sweep = true;
+    } else if (arg == "--batch-size" && i + 1 < argc) {
+      batch_size = std::stoi(argv[++i]);
+    } else if (arg == "--batch-sweep") {
+      batch_sweep = true;
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
@@ -109,6 +118,8 @@ int main(int argc, char **argv) {
       prompt_ids[static_cast<size_t>(i)] = 1000 + (i % 5000);
     }
   }
+
+  cfg.max_batch_slots = batch_sweep ? 4 : std::clamp(batch_size, 1, 4);
 
   const auto t_load0 = std::chrono::steady_clock::now();
   Qwen4DualGpuEngine engine;
@@ -246,7 +257,107 @@ int main(int argc, char **argv) {
     return gen;
   };
 
-  if (sweep) {
+  auto run_batch = [&](const char *label, int32_t B, int32_t k_steps,
+                       bool use_graph) {
+    engine.set_use_cuda_graph(use_graph);
+    engine.set_rng_seed(12345);
+    std::vector<int32_t> sids(static_cast<size_t>(B), 0);
+    for (int32_t b = 0; b < B; ++b) {
+      auto rst = engine.reset_sequence(b);
+      if (!rst.is_ok()) {
+        std::fprintf(stderr, "reset_sequence(%d) failed: %s\n", b,
+                     rst.message.c_str());
+        std::exit(1);
+      }
+      // Slightly vary final 8 tokens per slot so sequences diverge naturally.
+      std::vector<int32_t> p = prompt_ids;
+      for (int32_t j = 0; j < 8 && j < static_cast<int32_t>(p.size()); ++j) {
+        p[p.size() - 1 - static_cast<size_t>(j)] += (b * 17 + j);
+      }
+      int32_t first_tok = -1;
+      Qwen4StepStats ps;
+      rst = engine.prefill_multimodal(p.data(), static_cast<int32_t>(p.size()),
+                                      {}, temperature, first_tok, &ps, b);
+      if (!rst.is_ok()) {
+        std::fprintf(stderr, "prefill slot %d failed: %s\n", b,
+                     rst.message.c_str());
+        std::exit(1);
+      }
+      sids[static_cast<size_t>(b)] = b;
+    }
+
+    // 2 warmup steps so CUDA Graph capture is excluded from steady-state
+    // timing.
+    std::vector<BatchedStepItem> items;
+    items.reserve(static_cast<size_t>(B));
+    for (int32_t b = 0; b < B; ++b) {
+      items.push_back(BatchedStepItem{b, temperature, k_steps});
+    }
+    std::vector<BackendStepOutput> outs;
+    for (int w = 0; w < 2; ++w) {
+      auto rst = engine.step_batch(items, outs);
+      if (!rst.is_ok()) {
+        std::fprintf(stderr, "step_batch warmup failed: %s\n",
+                     rst.message.c_str());
+        std::exit(1);
+      }
+    }
+
+    double decode_ms = 0.0;
+    int32_t steps = 0;
+    int32_t total_toks = 0;
+    int32_t total_prop = 0;
+    int32_t total_acc = 0;
+    int32_t per_slot_toks = 0;
+    while (per_slot_toks < max_new_tokens) {
+      auto rst = engine.step_batch(items, outs);
+      if (!rst.is_ok()) {
+        std::fprintf(stderr, "step_batch failed: %s\n", rst.message.c_str());
+        std::exit(1);
+      }
+      decode_ms += outs[0].elapsed_ms;
+      steps += 1;
+      for (int32_t b = 0; b < B; ++b) {
+        total_toks +=
+            static_cast<int32_t>(outs[static_cast<size_t>(b)].token_ids.size());
+        total_prop += outs[static_cast<size_t>(b)].draft_proposed;
+        total_acc += outs[static_cast<size_t>(b)].draft_accepted;
+      }
+      per_slot_toks = total_toks / B;
+    }
+
+    const double ms_step = steps ? (decode_ms / steps) : 0.0;
+    const double agg_tps =
+        (decode_ms > 0.0) ? (total_toks * 1000.0 / decode_ms) : 0.0;
+    const double per_req_tps = agg_tps / B;
+    const double acc_pct = total_prop ? (100.0 * total_acc / total_prop) : 0.0;
+    std::printf("[%s] B=%d K=%d T=%d graph=%d (ctx=%zu): %.2f ms/step | "
+                "agg=%.1f tok/s | per_req=%.1f tok/s (TPOT=%.2f ms) | "
+                "tok/step=%.2f (acc=%.1f%%)\n",
+                label, B, k_steps, B * (k_steps + 1), use_graph ? 1 : 0,
+                prompt_ids.size(), ms_step, agg_tps, per_req_tps,
+                per_req_tps > 0.0 ? (1000.0 / per_req_tps) : 0.0,
+                steps ? (static_cast<double>(total_toks) / steps) : 0.0,
+                acc_pct);
+  };
+
+  if (batch_sweep) {
+    run_batch("B1-K0-Graph", 1, 0, true);
+    run_batch("B1-K3-Graph", 1, 3, true);
+    run_batch("B2-K0-Graph", 2, 0, true);
+    run_batch("B2-K1-Graph", 2, 1, true);
+    run_batch("B2-K2-Graph", 2, 2, true);
+    run_batch("B2-K3-Eager", 2, 3, false);
+    run_batch("B2-K3-Graph", 2, 3, true);
+    run_batch("B3-K0-Graph", 3, 0, true);
+    run_batch("B3-K1-Graph", 3, 1, true);
+    run_batch("B4-K0-Eager", 4, 0, false);
+    run_batch("B4-K0-Graph", 4, 0, true);
+    run_batch("B4-K1-Eager", 4, 1, false);
+    run_batch("B4-K1-Graph", 4, 1, true);
+  } else if (batch_size > 1) {
+    run_batch("BatchRun", batch_size, mtp_k, cfg.use_cuda_graph);
+  } else if (sweep) {
     run_once("K=0 Eager", 0, false, false);
     run_once("K=0 Graph", 0, false, true);
     run_once("K=3 Eager", 3, false, false);

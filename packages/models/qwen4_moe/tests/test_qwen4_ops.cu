@@ -20,6 +20,7 @@
 #include "edgeng/kernels/sm86/mhc_router_sample.h"
 #include "edgeng/models/qwen4_moe/config.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
+#include "edgeng/models/qwen4_moe/prefix_cache.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
 #include "edgeng/models/qwen4_moe/vision_encoder.h"
 #include "edgeng/spi/model_runner.h"
@@ -952,6 +953,236 @@ bool test_vision_encoder(std::mt19937 &rng) {
   return cos_vit > 0.9995;
 }
 
+// ============================================================================
+// Test 7: Qwen4PrefixCache (Page Deduplication + Non-Aligned Bit-Exact
+//         Save/Restore + Tier-2 Host Demotion/Promotion + Image Hash Isolation)
+// ============================================================================
+bool test_prefix_cache(std::mt19937 &rng) {
+  constexpr int32_t kNumGdn = 4;
+  constexpr int32_t kNumAttn = 3; // 2 main + 1 MTP
+  constexpr int32_t kHv = 4;
+  constexpr int32_t kDqkv = 256;
+  constexpr int32_t kHkv = 1;
+  constexpr int32_t kHd = 256;
+  constexpr int32_t kMaxPages = 16; // 256 tokens
+  constexpr int32_t kMaxComp = kMaxPages * 4;
+
+  RankStatePointers rp;
+  rp.rank = 0;
+  rp.device_id = 0;
+  rp.num_gdn_layers = kNumGdn;
+  rp.gdn_hv_local = kHv;
+  rp.gdn_dqkv_local = kDqkv;
+  rp.num_attn_layers = kNumAttn;
+  rp.attn_hkv_local = kHkv;
+  rp.attn_head_dim = kHd;
+  rp.max_seq_pages = kMaxPages;
+  rp.has_mtp = true;
+
+  const size_t gdn_st_elems = static_cast<size_t>(kHv) * 128 * 128;
+  const size_t gdn_cv_elems = static_cast<size_t>(kDqkv) * 3;
+  const size_t kv_elems = static_cast<size_t>(kMaxPages) * kHkv * 16 * kHd;
+  const size_t sc_elems = static_cast<size_t>(kMaxPages) * kHkv * 16;
+
+  for (int i = 0; i < kNumGdn; ++i) {
+    rp.gdn_states.push_back(gpu_alloc<float>(gdn_st_elems));
+    rp.gdn_convs.push_back(gpu_alloc<__nv_bfloat16>(gdn_cv_elems));
+  }
+  rp.ple_conv_state = gpu_alloc<__nv_bfloat16>(8192 * 9);
+  rp.last_hc = gpu_alloc<__nv_bfloat16>(8192);
+  for (int i = 0; i < kNumAttn; ++i) {
+    rp.k_cache.push_back(gpu_alloc<int8_t>(kv_elems));
+    rp.v_cache.push_back(gpu_alloc<int8_t>(kv_elems));
+    rp.k_scales.push_back(gpu_alloc<float>(sc_elems));
+    rp.v_scales.push_back(gpu_alloc<float>(sc_elems));
+    rp.k_comp_i8.push_back(
+        gpu_alloc<int8_t>(static_cast<size_t>(kMaxComp) * 128));
+    rp.k_comp_scale.push_back(gpu_alloc<float>(kMaxComp));
+    rp.k_raw_ring.push_back(gpu_alloc<float>(1024 * 128));
+    rp.k_pos_ring.push_back(gpu_alloc<int32_t>(1024 * 3));
+  }
+
+  Qwen4PrefixCacheConfig cfg;
+  cfg.enabled = true;
+  cfg.max_gpu_entries = 2; // Force Tier-2 Pinned Host demotion on 3rd save!
+  cfg.max_host_entries = 4;
+  cfg.max_gpu_kv_pages = 32;
+  cfg.min_prefix_tokens = 32;
+
+  Qwen4PrefixCache cache;
+  auto st = cache.init(cfg, {rp});
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "PrefixCache init failed: %s\n", st.message.c_str());
+    return false;
+  }
+
+  // Fill deterministic patterns for snapshot A (len=73 -> non-multiple of 16 &
+  // 4!)
+  std::vector<float> h_gdn_a(gdn_st_elems);
+  for (size_t i = 0; i < h_gdn_a.size(); ++i)
+    h_gdn_a[i] = static_cast<float>((i * 17 + 3) % 97) * 0.01f;
+  std::vector<int8_t> h_k_a(kv_elems);
+  for (size_t i = 0; i < h_k_a.size(); ++i)
+    h_k_a[i] = static_cast<int8_t>((i * 31 + 7) % 127);
+  std::vector<float> h_ring_a(1024 * 128);
+  for (size_t i = 0; i < h_ring_a.size(); ++i)
+    h_ring_a[i] = static_cast<float>(i % 251) * 0.125f;
+  std::vector<int32_t> h_pos_a(1024 * 3);
+  for (size_t i = 0; i < h_pos_a.size(); ++i)
+    h_pos_a[i] = static_cast<int32_t>(i);
+  auto h_hc_a = rand_bf16(8192, 0.5f, rng);
+  auto h_ple_a = rand_bf16(8192 * 9, 0.5f, rng);
+
+  for (int i = 0; i < kNumGdn; ++i) {
+    cudaMemcpy(rp.gdn_states[i], h_gdn_a.data(), gdn_st_elems * 4,
+               cudaMemcpyHostToDevice);
+    cudaMemset(rp.gdn_convs[i], 0x22 + i, gdn_cv_elems * 2);
+  }
+  cudaMemcpy(rp.ple_conv_state, h_ple_a.data(), 8192 * 9 * 2,
+             cudaMemcpyHostToDevice);
+  cudaMemcpy(rp.last_hc, h_hc_a.data(), 8192 * 2, cudaMemcpyHostToDevice);
+  for (int i = 0; i < kNumAttn; ++i) {
+    cudaMemcpy(rp.k_cache[i], h_k_a.data(), kv_elems, cudaMemcpyHostToDevice);
+    cudaMemset(rp.v_cache[i], 0x33 + i, kv_elems);
+    cudaMemset(rp.k_scales[i], 0x3F, sc_elems * 4);
+    cudaMemset(rp.v_scales[i], 0x3E, sc_elems * 4);
+    cudaMemset(rp.k_comp_i8[i], 0x11 + i, static_cast<size_t>(kMaxComp) * 128);
+    cudaMemset(rp.k_comp_scale[i], 0x3D, static_cast<size_t>(kMaxComp) * 4);
+    cudaMemcpy(rp.k_raw_ring[i], h_ring_a.data(), 1024 * 128 * 4,
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(rp.k_pos_ring[i], h_pos_a.data(), 1024 * 3 * 4,
+               cudaMemcpyHostToDevice);
+  }
+
+  // Save A (len=73, with 1 image sig), B (len=115 extending A -> shares 4 full
+  // pages!), and C (len=64 disjoint -> triggers Tier-2 Host demotion of A!).
+  std::vector<int32_t> tok_b(115);
+  for (int i = 0; i < 115; ++i)
+    tok_b[i] = 1000 + i;
+  std::vector<PrefixImageSig> imgs_a = {PrefixImageSig{0xCAFEBABEULL, 10, 16}};
+
+  int32_t eid_a =
+      cache.begin_save(tok_b.data(), 73, imgs_a, 61, -12, {1071, 1072});
+  if (eid_a < 0 || !cache.save_rank(0, eid_a, nullptr).is_ok())
+    return false;
+  cudaDeviceSynchronize();
+  cache.commit_save(eid_a);
+
+  int32_t eid_b =
+      cache.begin_save(tok_b.data(), 115, imgs_a, 103, -12, {1113, 1114});
+  if (eid_b < 0 || !cache.save_rank(0, eid_b, nullptr).is_ok())
+    return false;
+  cudaDeviceSynchronize();
+  cache.commit_save(eid_b);
+
+  // Deduplication check: A used 4 full pages, B used 7 full pages sharing A's 4
+  // -> total used_kv_pages MUST be 7 (NOT 11)!
+  auto st_dedup = cache.stats();
+  if (st_dedup.used_kv_pages != 7) {
+    std::fprintf(stderr, "PrefixCache dedup failed: expected 7 pages, got %d\n",
+                 st_dedup.used_kv_pages);
+    return false;
+  }
+
+  std::vector<int32_t> tok_c(64);
+  for (int i = 0; i < 64; ++i)
+    tok_c[i] = 9000 + i;
+  int32_t eid_c = cache.begin_save(tok_c.data(), 64, {}, 64, 0, {9062, 9063});
+  if (eid_c < 0 || !cache.save_rank(0, eid_c, nullptr).is_ok())
+    return false;
+  cudaDeviceSynchronize();
+  cache.commit_save(eid_c);
+
+  // Image hash isolation: same tokens as A + suffix, DIFFERENT image_hash ->
+  // MISS!
+  std::vector<int32_t> q_a(tok_b.begin(), tok_b.begin() + 90);
+  auto miss_img =
+      cache.lookup(q_a.data(), 90, {PrefixImageSig{0xDEADBEEFULL, 10, 16}});
+  if (miss_img.hit) {
+    std::fprintf(stderr,
+                 "PrefixCache false hit across different image_hash!\n");
+    return false;
+  }
+
+  // Clobber all GPU active tensors before restoring A (now in Tier-2 Host
+  // RAM!).
+  for (int i = 0; i < kNumGdn; ++i) {
+    cudaMemset(rp.gdn_states[i], 0x5A, gdn_st_elems * 4);
+    cudaMemset(rp.gdn_convs[i], 0x5A, gdn_cv_elems * 2);
+  }
+  cudaMemset(rp.ple_conv_state, 0x5A, 8192 * 9 * 2);
+  cudaMemset(rp.last_hc, 0x5A, 8192 * 2);
+  for (int i = 0; i < kNumAttn; ++i) {
+    cudaMemset(rp.k_cache[i], 0x5A, kv_elems);
+    cudaMemset(rp.k_raw_ring[i], 0x5A, 1024 * 128 * 4);
+    cudaMemset(rp.k_pos_ring[i], 0x5A, 1024 * 3 * 4);
+  }
+  cudaDeviceSynchronize();
+
+  // Lookup A (len=73 < query len=90) -> MUST hit Tier-2 Host, auto-promote, and
+  // restore BIT-EXACTLY!
+  auto hit_a = cache.lookup(q_a.data(), 90, imgs_a);
+  if (!hit_a.hit || !hit_a.from_host_tier || hit_a.matched_tokens != 73 ||
+      hit_a.next_text_pos != 61 || hit_a.mrope_pos_delta != -12) {
+    std::fprintf(stderr,
+                 "PrefixCache Tier-2 lookup mismatch: hit=%d host=%d len=%d\n",
+                 hit_a.hit, hit_a.from_host_tier, hit_a.matched_tokens);
+    return false;
+  }
+  st = cache.restore_rank(0, hit_a.entry_id, false, nullptr);
+  cudaDeviceSynchronize();
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "PrefixCache restore_rank failed: %s\n",
+                 st.message.c_str());
+    return false;
+  }
+
+  // Verify bit-exact restoration of GDN, last_hc, KV pages [0..72], AND ring
+  // tail!
+  std::vector<float> got_gdn(gdn_st_elems);
+  cudaMemcpy(got_gdn.data(), rp.gdn_states[0], gdn_st_elems * 4,
+             cudaMemcpyDeviceToHost);
+  std::vector<__nv_bfloat16> got_hc(8192);
+  cudaMemcpy(got_hc.data(), rp.last_hc, 8192 * 2, cudaMemcpyDeviceToHost);
+  std::vector<int8_t> got_k(kv_elems);
+  cudaMemcpy(got_k.data(), rp.k_cache[0], kv_elems, cudaMemcpyDeviceToHost);
+  std::vector<float> got_ring(1024 * 128);
+  cudaMemcpy(got_ring.data(), rp.k_raw_ring[0], 1024 * 128 * 4,
+             cudaMemcpyDeviceToHost);
+
+  const bool ok_gdn =
+      (std::memcmp(got_gdn.data(), h_gdn_a.data(), gdn_st_elems * 4) == 0);
+  const bool ok_hc = (std::memcmp(got_hc.data(), h_hc_a.data(), 8192 * 2) == 0);
+  // 5 pages cover tokens 0..79 (including partial page 4 with tokens 64..72!).
+  const bool ok_kv =
+      (std::memcmp(got_k.data(), h_k_a.data(), 5ULL * 16 * kHd) == 0);
+  // Ring tail for len=73 (rem=1 -> slot 72) MUST match bit-for-bit!
+  const bool ok_ring = (std::memcmp(got_ring.data() + 72 * 128,
+                                    h_ring_a.data() + 72 * 128, 128 * 4) == 0);
+
+  std::printf("[Test 7] Qwen4PrefixCache (dedup=7pg, Tier2Host->GPU, "
+              "bit-exact gdn=%d hc=%d kv=%d ring=%d)\n",
+              ok_gdn, ok_hc, ok_kv, ok_ring);
+
+  for (int i = 0; i < kNumGdn; ++i) {
+    cudaFree(rp.gdn_states[i]);
+    cudaFree(rp.gdn_convs[i]);
+  }
+  cudaFree(rp.ple_conv_state);
+  cudaFree(rp.last_hc);
+  for (int i = 0; i < kNumAttn; ++i) {
+    cudaFree(rp.k_cache[i]);
+    cudaFree(rp.v_cache[i]);
+    cudaFree(rp.k_scales[i]);
+    cudaFree(rp.v_scales[i]);
+    cudaFree(rp.k_comp_i8[i]);
+    cudaFree(rp.k_comp_scale[i]);
+    cudaFree(rp.k_raw_ring[i]);
+    cudaFree(rp.k_pos_ring[i]);
+  }
+  return ok_gdn && ok_hc && ok_kv && ok_ring;
+}
+
 } // namespace
 
 int main() {
@@ -963,6 +1194,7 @@ int main() {
   all_ok &= test_real_config_and_ple();
   all_ok &= test_int4_g64_lm_head(rng);
   all_ok &= test_vision_encoder(rng);
+  all_ok &= test_prefix_cache(rng);
   if (!all_ok) {
     std::printf("FAIL: test_qwen4_ops\n");
     return 1;

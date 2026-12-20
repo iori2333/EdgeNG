@@ -1,9 +1,19 @@
+#include <cuda_runtime.h>
+
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/io/safetensors.h"
 #include "edgeng/memory/arena.h"
+#include "edgeng/memory/state_pool.h"
+#include "edgeng/runtime/graph_pool.h"
+#include "edgeng/runtime/scheduler.h"
 #include "edgeng/runtime/worker_group.h"
 
 namespace {
@@ -13,6 +23,346 @@ void check(bool cond, const char *msg) {
     std::fprintf(stderr, "FAILED: %s\n", msg);
     std::exit(1);
   }
+}
+
+__global__ void add_one_and_maybe_stop_kernel(int32_t *acc,
+                                              const int32_t *step_counter,
+                                              int32_t *stop_flag,
+                                              const int32_t *stop_at_step) {
+  const int32_t cur = *step_counter;
+  *acc += (cur + 1);
+  if (stop_at_step != nullptr && *stop_at_step > 0 &&
+      (cur + 1) >= *stop_at_step) {
+    *stop_flag = 1;
+  }
+}
+
+void test_safetensors_mmap() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "edgeng_test_st";
+  fs::create_directories(tmp_dir);
+  const fs::path st_path = tmp_dir / "model.safetensors";
+
+  const std::string header =
+      R"({"__metadata__":{"format":"pt"},"w":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]}})";
+  const uint64_t hlen = static_cast<uint64_t>(header.size());
+  float payload[8] = {1.0f, -2.5f, 3.25f, 4.0f, 5.5f, -6.0f, 7.0f, 8.75f};
+
+  {
+    std::ofstream ofs(st_path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+    ofs.write(header.data(), static_cast<std::streamsize>(header.size()));
+    ofs.write(reinterpret_cast<const char *>(payload), sizeof(payload));
+  }
+
+  edgeng::SafetensorsArchive archive;
+  auto st = archive.open_dir(tmp_dir.string());
+  check(st.is_ok(), st.message.c_str());
+  check(archive.num_shards() == 1, "Expected 1 shard");
+  check(archive.num_tensors() == 1, "Expected 1 tensor");
+
+  const edgeng::SafetensorInfo *info = archive.find("w");
+  check(info != nullptr, "Missing tensor w");
+  check(info->dtype == edgeng::DType::FP32, "Wrong dtype");
+  check(info->shape.size() == 2 && info->shape[0] == 2 && info->shape[1] == 4,
+        "Wrong shape");
+  check(info->nbytes == 32, "Wrong nbytes");
+  float got[8] = {};
+  std::memcpy(got, info->data, sizeof(got));
+  for (int i = 0; i < 8; ++i) {
+    check(got[i] == payload[i], "Safetensors payload mismatch");
+  }
+
+  archive.close();
+  fs::remove_all(tmp_dir);
+  std::printf("[PASS] Safetensors mmap + JSON parser\n");
+}
+
+void test_unified_state_pool(int device_id) {
+  // 1. Multimodal BlockKey collision resistance.
+  int32_t img_pad_toks[16];
+  uint64_t img_a[16], img_b[16];
+  int32_t patch_off[16];
+  for (int i = 0; i < 16; ++i) {
+    img_pad_toks[i] = 248056;
+    img_a[i] = 0x1111222233334444ULL;
+    img_b[i] = 0xAAAABBBBCCCCDDDDULL;
+    patch_off[i] = i;
+  }
+  const auto ka1 =
+      edgeng::compute_block_key(0, img_pad_toks, 16, img_a, patch_off);
+  const auto ka2 =
+      edgeng::compute_block_key(0, img_pad_toks, 16, img_a, patch_off);
+  const auto kb =
+      edgeng::compute_block_key(0, img_pad_toks, 16, img_b, patch_off);
+  const auto ktxt = edgeng::compute_block_key(0, img_pad_toks, 16);
+  check(ka1 == ka2, "Identical multimodal page keys must match");
+  check(!(ka1 == kb), "Distinct images must not collide on <|image_pad|>");
+  check(!(ka1 == ktxt), "Image page must not collide with text-only page");
+
+  // 2. Tier-0 GPU <-> Tier-1 Pinned Host KV Offload & Recurrent Snapshot.
+  edgeng::StatePoolConfig cfg{};
+  cfg.device_id = device_id;
+  cfg.page_size = 16;
+  cfg.num_kv_layers = 2;
+  cfg.page_bytes_per_layer = 256;
+  cfg.num_gpu_pages = 2; // Tight GPU pool to force eviction -> HostPinned!
+  cfg.num_host_pages = 4;
+  cfg.recurrent_bytes_per_seq = 1024;
+  cfg.max_recurrent_slots = 2;
+  cfg.max_host_snapshots = 2;
+
+  edgeng::StaticArena arena;
+  check(arena.init(device_id, 64 * 1024).is_ok(), "arena init");
+
+  edgeng::UnifiedStatePool pool;
+  check(pool.init(cfg, &arena).is_ok(), "state pool init");
+
+  edgeng::CudaStream stream;
+  check(stream.create(device_id).is_ok(), "stream create");
+
+  int32_t p0 = -1, p1 = -1;
+  check(pool.alloc_gpu_page(p0, stream.get()).is_ok(), "alloc p0");
+  check(pool.alloc_gpu_page(p1, stream.get()).is_ok(), "alloc p1");
+
+  // Fill p0 layer 0 & layer 1 with known bytes.
+  std::vector<uint8_t> h_l0(256, 0x3A), h_l1(256, 0xC5);
+  EDGENG_CUDA_ABORT(cudaMemcpyAsync(pool.gpu_kv_page_ptr(0, p0), h_l0.data(),
+                                    256, cudaMemcpyHostToDevice, stream.get()));
+  EDGENG_CUDA_ABORT(cudaMemcpyAsync(pool.gpu_kv_page_ptr(1, p0), h_l1.data(),
+                                    256, cudaMemcpyHostToDevice, stream.get()));
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+
+  int32_t canon = -1;
+  check(pool.insert_prefix_page(ka1, p0, canon).is_ok() && canon == p0,
+        "insert ka1");
+  check(pool.insert_prefix_page(kb, p1, canon).is_ok() && canon == p1,
+        "insert kb");
+
+  // Release p0 so it becomes LRU-evictable while p1 stays pinned.
+  pool.release_gpu_page(p0);
+  check(pool.num_evictable_gpu_pages() == 1, "Expected 1 evictable GPU page");
+
+  // Allocating a 3rd page must evict p0 (ka1) -> Tier-1 HostPinned!
+  int32_t p2 = -1;
+  check(pool.alloc_gpu_page(p2, stream.get()).is_ok(), "alloc p2 with evict");
+  check(p2 == p0, "Expected recycled victim page p0");
+  EDGENG_CUDA_ABORT(
+      cudaMemsetAsync(pool.gpu_kv_page_ptr(0, p2), 0x00, 256, stream.get()));
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+  check(pool.num_host_cached_pages() == 1, "Expected 1 page offloaded to Host");
+
+  // Prefix match for ka1 should report Host hit!
+  auto pm = pool.match_prefix({ka1});
+  check(pm.matched_pages == 1 && pm.host_hit_pages == 1 &&
+            pm.gpu_hit_pages == 0,
+        "Expected Tier-1 Host prefix hit");
+
+  // Free p2 (unindexed) so we have a free GPU page, then materialize ka1 back.
+  pool.release_gpu_page(p2);
+  int32_t restored_p = -1;
+  check(pool.materialize_host_page(ka1, restored_p, stream.get(), stream.get())
+            .is_ok(),
+        "materialize ka1");
+  std::vector<uint8_t> got_l0(256, 0), got_l1(256, 0);
+  EDGENG_CUDA_ABORT(cudaMemcpyAsync(got_l0.data(),
+                                    pool.gpu_kv_page_ptr(0, restored_p), 256,
+                                    cudaMemcpyDeviceToHost, stream.get()));
+  EDGENG_CUDA_ABORT(cudaMemcpyAsync(got_l1.data(),
+                                    pool.gpu_kv_page_ptr(1, restored_p), 256,
+                                    cudaMemcpyDeviceToHost, stream.get()));
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+  check(got_l0 == h_l0 && got_l1 == h_l1,
+        "GPU->Host->GPU KV page data mismatch!");
+
+  // 3. Recurrent State Snapshot save/restore.
+  int32_t slot = -1;
+  check(pool.alloc_recurrent_slot(slot).is_ok(), "alloc rec slot");
+  std::vector<uint8_t> rec_src(1024, 0x7E), rec_got(1024, 0x00);
+  EDGENG_CUDA_ABORT(cudaMemcpyAsync(pool.gpu_recurrent_slot_ptr(slot),
+                                    rec_src.data(), 1024,
+                                    cudaMemcpyHostToDevice, stream.get()));
+  check(
+      pool.save_recurrent_snapshot(ka1.prefix_hash, slot, stream.get()).is_ok(),
+      "save recurrent snapshot");
+  EDGENG_CUDA_ABORT(cudaMemsetAsync(pool.gpu_recurrent_slot_ptr(slot), 0x11,
+                                    1024, stream.get()));
+  check(pool.has_recurrent_snapshot(ka1.prefix_hash), "missing snapshot");
+  check(pool.restore_recurrent_snapshot(ka1.prefix_hash, slot, stream.get())
+            .is_ok(),
+        "restore recurrent snapshot");
+  EDGENG_CUDA_ABORT(cudaMemcpyAsync(rec_got.data(),
+                                    pool.gpu_recurrent_slot_ptr(slot), 1024,
+                                    cudaMemcpyDeviceToHost, stream.get()));
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+  check(rec_got == rec_src, "Recurrent snapshot restore mismatch!");
+
+  pool.free_recurrent_slot(slot);
+  pool.release_gpu_page(p1);
+  pool.release_gpu_page(restored_p);
+  std::printf("[PASS] UnifiedStatePool (Multimodal Radix + Tier-1 Offload + "
+              "Recurrent Snapshot)\n");
+}
+
+void test_cuda_graph_pool_while(int device_id) {
+  edgeng::CudaDeviceGuard guard(device_id);
+  edgeng::CudaStream stream;
+  check(stream.create(device_id).is_ok(), "graph stream create");
+
+  int32_t *d_acc = nullptr, *d_cnt = nullptr, *d_max = nullptr,
+          *d_stop = nullptr, *d_stop_at = nullptr;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_acc, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_cnt, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_max, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_stop, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_stop_at, sizeof(int32_t)));
+
+  edgeng::CudaGraphPool gpool;
+  gpool.set_device(device_id);
+  const edgeng::GraphKey key{edgeng::StepKind::MtpDraft, 1, 1, 0};
+
+  auto st = gpool.capture_while(
+      key, stream.get(),
+      [&](cudaStream_t s) -> edgeng::Status {
+        auto r1 = edgeng::launch_reset_counter(d_cnt, s);
+        if (!r1.is_ok())
+          return r1;
+        auto r2 = edgeng::launch_reset_counter(d_acc, s);
+        if (!r2.is_ok())
+          return r2;
+        return edgeng::launch_reset_counter(d_stop, s);
+      },
+      [&](cudaStream_t s, cudaGraphConditionalHandle h) -> edgeng::Status {
+        add_one_and_maybe_stop_kernel<<<1, 1, 0, s>>>(d_acc, d_cnt, d_stop,
+                                                      d_stop_at);
+        EDGENG_CUDA_CHECK(cudaGetLastError());
+        return edgeng::launch_while_loop_gate(h, d_cnt, d_max, d_stop, s);
+      });
+  check(st.is_ok(), st.message.c_str());
+
+  // Launch 1: max_steps = 5, no early stop -> acc = 1+2+3+4+5 = 15, cnt = 5.
+  int32_t max_steps = 5, stop_at = 0, got_acc = 0, got_cnt = 0;
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_max, &max_steps, 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_stop_at, &stop_at, 4, cudaMemcpyHostToDevice));
+  check(gpool.launch(key, stream.get()).is_ok(), "while launch 1");
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+  EDGENG_CUDA_ABORT(cudaMemcpy(&got_acc, d_acc, 4, cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(&got_cnt, d_cnt, 4, cudaMemcpyDeviceToHost));
+  check(got_cnt == 5 && got_acc == 15, "WHILE graph run 1 mismatch");
+
+  // Launch 2: same graph, early stop at step 3 -> acc = 1+2+3 = 6, cnt = 3!
+  max_steps = 7;
+  stop_at = 3;
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_max, &max_steps, 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_stop_at, &stop_at, 4, cudaMemcpyHostToDevice));
+  check(gpool.launch(key, stream.get()).is_ok(), "while launch 2");
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+  EDGENG_CUDA_ABORT(cudaMemcpy(&got_acc, d_acc, 4, cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(&got_cnt, d_cnt, 4, cudaMemcpyDeviceToHost));
+  check(got_cnt == 3 && got_acc == 6, "WHILE graph early-stop run 2 mismatch");
+
+  gpool.clear();
+  cudaFree(d_acc);
+  cudaFree(d_cnt);
+  cudaFree(d_max);
+  cudaFree(d_stop);
+  cudaFree(d_stop_at);
+  std::printf("[PASS] CudaGraphPool + CUDA 13.5 WHILE Conditional Graph\n");
+}
+
+void test_scheduler_and_mtp(int device_id) {
+  edgeng::StatePoolConfig pcfg{};
+  pcfg.device_id = device_id;
+  pcfg.page_size = 16;
+  pcfg.num_kv_layers = 1;
+  pcfg.page_bytes_per_layer = 128;
+  pcfg.num_gpu_pages = 16;
+  pcfg.num_host_pages = 8;
+  pcfg.recurrent_bytes_per_seq = 256;
+  pcfg.max_recurrent_slots = 4;
+  pcfg.max_host_snapshots = 4;
+
+  edgeng::UnifiedStatePool pool;
+  check(pool.init(pcfg).is_ok(), "sched pool init");
+  edgeng::CudaStream stream;
+  check(stream.create(device_id).is_ok(), "sched stream");
+
+  edgeng::SchedulerConfig scfg{};
+  scfg.max_batch_size = 4;
+  scfg.max_prefill_chunk = 20;
+  scfg.page_size = 16;
+  scfg.mtp.initial_k = 5;
+  scfg.mtp.max_k = 7;
+
+  edgeng::SpeculativeScheduler sched(scfg);
+
+  // Request 1: 36 tokens (2 full pages + 4 tail tokens).
+  edgeng::SequenceRequest r1{};
+  r1.req_id = 1;
+  r1.max_new_tokens = 10;
+  r1.stop_token_ids = {999};
+  for (int i = 0; i < 36; ++i)
+    r1.prompt_tokens.push_back(100 + i);
+  check(sched.enqueue(r1).is_ok(), "enqueue r1");
+
+  edgeng::ScheduledBatch batch{};
+  // Chunk 1: [0, 20)
+  check(sched.schedule_next(batch, &pool, stream.get()), "sched chunk 1");
+  check(batch.plan.kind == edgeng::StepKind::Prefill &&
+            batch.token_starts[0] == 0 && batch.token_counts[0] == 20,
+        "chunk 1 bounds");
+  check(sched.commit_prefill(1, 20, 0, &pool).is_ok(), "commit chunk 1");
+
+  // Chunk 2: [20, 36) -> completes prefill & produces first token 200.
+  check(sched.schedule_next(batch, &pool, stream.get()), "sched chunk 2");
+  check(batch.plan.kind == edgeng::StepKind::Prefill &&
+            batch.token_starts[0] == 20 && batch.token_counts[0] == 16,
+        "chunk 2 bounds");
+  check(sched.commit_prefill(1, 16, 200, &pool).is_ok(), "commit chunk 2");
+
+  // Save recurrent snapshot at page 1 (32-token prefix breakpoint).
+  const auto *s1 = sched.get_sequence(1);
+  check(s1 != nullptr && s1->page_keys.size() == 2, "s1 page keys");
+  check(pool.save_recurrent_snapshot(s1->page_keys[1].prefix_hash,
+                                     s1->recurrent_slot, stream.get())
+            .is_ok(),
+        "save breakpoint snapshot");
+  EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
+
+  // Decode step with MTP K=5 -> accept 5/5 drafts + 1 bonus (stop token 999).
+  check(sched.schedule_next(batch, &pool, stream.get()), "sched decode 1");
+  check(batch.plan.kind == edgeng::StepKind::DecodeVerify && batch.draft_k == 5,
+        "expected K=5 decode");
+  check(
+      sched.commit_decode(1, {201, 202, 203, 204, 205, 999}, 5, &pool).is_ok(),
+      "commit decode 1");
+  check(sched.get_sequence(1)->status == edgeng::SequenceStatus::FinishedStop,
+        "r1 should finish on stop token");
+  check(sched.mtp_controller().current_k() == 6,
+        "MTP K should step up to 6 after 100% accept");
+
+  // Request 2 shares the exact 32-token prefix + 5 new tokens -> instant hit!
+  edgeng::SequenceRequest r2{};
+  r2.req_id = 2;
+  r2.max_new_tokens = 2;
+  for (int i = 0; i < 32; ++i)
+    r2.prompt_tokens.push_back(100 + i);
+  for (int i = 0; i < 5; ++i)
+    r2.prompt_tokens.push_back(500 + i);
+  check(sched.enqueue(r2).is_ok(), "enqueue r2");
+
+  check(sched.schedule_next(batch, &pool, stream.get()), "sched r2 prefix");
+  const auto *s2 = sched.get_sequence(2);
+  check(s2->prefix_cached_tokens == 32, "Expected 32-token prefix cache hit!");
+  check(batch.token_starts[0] == 32 && batch.token_counts[0] == 5,
+        "r2 should only prefill the 5 uncached suffix tokens");
+  check(sched.commit_prefill(2, 5, 600, &pool).is_ok(), "commit r2 prefill");
+  check(sched.commit_decode(2, {601}, 0, &pool).is_ok(), "commit r2 finish");
+  check(sched.get_sequence(2)->status == edgeng::SequenceStatus::FinishedLength,
+        "r2 should finish on max_new_tokens");
+  check(pool.num_free_recurrent_slots() == 4, "All recurrent slots freed");
+
+  std::printf("[PASS] SpeculativeScheduler + MtpController + Prefix Hit\n");
 }
 
 } // namespace
@@ -73,6 +423,11 @@ int main() {
   });
   check(st.is_ok(), st.message.c_str());
 
-  std::printf("test_core PASSED\n");
+  test_safetensors_mmap();
+  test_unified_state_pool(devs[0].device_id);
+  test_cuda_graph_pool_while(devs[0].device_id);
+  test_scheduler_and_mtp(devs[0].device_id);
+
+  std::printf("test_core ALL PASSED\n");
   return 0;
 }

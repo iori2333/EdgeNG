@@ -1,7 +1,11 @@
 add_library(edgeng_core SHARED
   src/common/cuda_utils.cu
+  src/io/safetensors.cpp
   src/memory/arena.cu
+  src/memory/state_pool.cu
   src/spi/registry.cpp
+  src/runtime/graph_pool.cu
+  src/runtime/scheduler.cpp
   src/runtime/worker_group.cpp
 )
 add_library(edgeng::core ALIAS edgeng_core)

@@ -2,6 +2,7 @@ add_library(edgeng_model_qwen4_moe SHARED
   src/config.cpp
   src/ple_host_table.cpp
   src/qwen4_ops.cu
+  src/vision_encoder.cu
   src/weight_loader.cu
   src/runner.cu
 )
@@ -19,6 +20,7 @@ target_link_libraries(edgeng_model_qwen4_moe
     edgeng::kernels_sm86
     edgeng::comm_pcie
     CUDA::cudart
+    CUDA::cublas
 )
 
 target_compile_options(edgeng_model_qwen4_moe PRIVATE

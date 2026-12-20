@@ -19,10 +19,12 @@
 #include "edgeng/models/qwen4_moe/config.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
+#include "edgeng/models/qwen4_moe/vision_encoder.h"
 #include "edgeng/models/qwen4_moe/weights.h"
 #include "edgeng/runtime/graph_pool.h"
 #include "edgeng/runtime/worker_group.h"
 #include "edgeng/spi/comm.h"
+#include "edgeng/spi/serving_engine.h"
 #include "edgeng/spi/types.h"
 
 namespace edgeng::models::qwen4_moe {
@@ -39,6 +41,7 @@ struct Qwen4EngineConfig {
   bool force_fp32_gdn_verify = false;
   bool use_cuda_graph = false;
   bool enable_mtp = true;
+  bool enable_vision = true;
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
 };
@@ -86,6 +89,14 @@ public:
                  float temperature, int32_t &first_token_out,
                  Qwen4StepStats *stats_out = nullptr);
 
+  // Multimodal prefill: encodes each image through the 27L Qwen4 ViT, splices
+  // visual embeddings into `<|image_pad|>` slots, computes exact 3D MRoPE
+  // positions, and executes chunked prefill.
+  Status prefill_multimodal(const int32_t *token_ids, int32_t num_tokens,
+                            const std::vector<OwnedImageInput> &images,
+                            float temperature, int32_t &first_token_out,
+                            Qwen4StepStats *stats_out = nullptr);
+
   // Multimodal prefill accepting optional pre-computed BF16 embeddings
   // `[num_tokens, hidden_size]` (nullable -> pure text lookup) and optional 3D
   // MRoPE positions `[3, num_tokens]` (nullable -> 1D sequential positions).
@@ -94,6 +105,11 @@ public:
                              const int32_t *pos_ids_3xT, int32_t num_tokens,
                              float temperature, int32_t &first_token_out,
                              Qwen4StepStats *stats_out = nullptr);
+
+  // Forces explicit tokens (e.g., `</think>` for thinking_budget) into the
+  // running sequence and samples the next token after them.
+  Status force_tokens(const std::vector<int32_t> &tokens, float temperature,
+                      int32_t &next_token_out);
 
   // Standard 1-token autoregressive decode step (K = 0). Consumes the engine's
   // `pending_token` (or overrides if `override_input_token >= 0`), updates
@@ -122,15 +138,19 @@ public:
   }
 
   const Qwen4Config &model_config() const { return model_cfg_; }
+  const Qwen4VisionConfig &vision_config() const { return vision_cfg_; }
   const Qwen4EngineConfig &engine_config() const { return eng_cfg_; }
   int32_t seq_len() const { return main_kv_len_; }
+  int32_t next_text_pos() const { return next_text_pos_; }
   int32_t pending_token() const { return pending_tok_; }
   bool has_mtp() const { return has_mtp_; }
+  bool has_vision() const { return has_vision_; }
   CommBackendKind comm_backend() const {
     return comm_ ? comm_->active_kind() : CommBackendKind::Unknown;
   }
   size_t weight_bytes_used(int rank) const;
   size_t scratch_bytes_used(int rank) const;
+  size_t vision_weight_bytes_used() const;
 
 private:
   struct Impl;
@@ -138,10 +158,14 @@ private:
 
   Qwen4EngineConfig eng_cfg_;
   Qwen4Config model_cfg_;
+  Qwen4VisionConfig vision_cfg_;
   int32_t main_kv_len_ = 0;
   int32_t mtp_kv_len_ = 0;
+  int32_t next_text_pos_ = 0;
+  int32_t mrope_pos_delta_ = 0;
   int32_t pending_tok_ = -1;
   bool has_mtp_ = false;
+  bool has_vision_ = false;
   std::array<int32_t, 2> ple_ctx_ = {248044, 248044};
   uint64_t rng_state_ = 0x517CC1B727220A95ULL;
   std::unique_ptr<ICommunicator> comm_;

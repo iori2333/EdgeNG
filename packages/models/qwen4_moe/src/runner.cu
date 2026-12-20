@@ -438,6 +438,7 @@ Status alloc_attn_cache_slot(StaticArena &arena, int32_t num_pages,
 struct Qwen4DualGpuEngine::Impl {
   SafetensorsArchive archive;
   Qwen4HostTables host_tables;
+  Qwen4VisionEncoder vision_encoder;
   WorkerGroup workers;
   DualRankPacketExchange pkt_exchange;
   std::vector<std::unique_ptr<RankRuntime>> ranks;
@@ -1544,6 +1545,17 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     return st;
 
   has_mtp_ = eng_cfg_.enable_mtp && impl_->ranks[0]->weights.mtp.present;
+  has_vision_ = false;
+  if (eng_cfg_.enable_vision) {
+    st = load_qwen4_vision_config(eng_cfg_.model_dir, vision_cfg_);
+    if (!st.is_ok())
+      return st;
+    st = impl_->vision_encoder.init(impl_->archive, vision_cfg_,
+                                    eng_cfg_.device_ids[0]);
+    if (!st.is_ok())
+      return st;
+    has_vision_ = impl_->vision_encoder.is_initialized();
+  }
   if (eng_cfg_.prefault_host_tables) {
     // Release GPU-resident weight shards from OS page cache so the 21.5 GiB
     // Host PLE + embed_tokens tables stay permanently hot in 62 GiB Host RAM.
@@ -1556,6 +1568,8 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
 Status Qwen4DualGpuEngine::reset_sequence() {
   main_kv_len_ = 0;
   mtp_kv_len_ = 0;
+  next_text_pos_ = 0;
+  mrope_pos_delta_ = 0;
   pending_tok_ = -1;
   ple_ctx_ = {model_cfg_.eos_token_id, model_cfg_.eos_token_id};
 
@@ -1608,6 +1622,131 @@ Status Qwen4DualGpuEngine::prefill(const int32_t *token_ids, int32_t num_tokens,
                              temperature, first_token_out, stats_out);
 }
 
+Status Qwen4DualGpuEngine::prefill_multimodal(
+    const int32_t *token_ids, int32_t num_tokens,
+    const std::vector<OwnedImageInput> &images, float temperature,
+    int32_t &first_token_out, Qwen4StepStats *stats_out) {
+  if (images.empty()) {
+    return prefill(token_ids, num_tokens, temperature, first_token_out,
+                   stats_out);
+  }
+  if (!has_vision_) {
+    return Status::error(-1, "Multimodal input provided but vision encoder is "
+                             "disabled or unavailable");
+  }
+  if (num_tokens <= 0) {
+    return Status::error(-1, "prefill_multimodal requires num_tokens > 0");
+  }
+
+  const int32_t H = model_cfg_.hidden_size;
+  const int32_t merge = vision_cfg_.spatial_merge_size;
+
+  // 1. Lookup base text embeddings for the full prompt on host.
+  std::vector<uint16_t> full_embeds(static_cast<size_t>(num_tokens) * H);
+  impl_->host_tables.lookup_embed(token_ids, num_tokens, full_embeds.data());
+
+  // Sort images by token_offset to construct 3D MRoPE cleanly in linear pass.
+  std::vector<const OwnedImageInput *> sorted_imgs;
+  sorted_imgs.reserve(images.size());
+  for (const auto &img : images)
+    sorted_imgs.push_back(&img);
+  std::sort(sorted_imgs.begin(), sorted_imgs.end(),
+            [](const OwnedImageInput *a, const OwnedImageInput *b) {
+              return a->token_offset < b->token_offset;
+            });
+
+  // 2. Encode each image via 27L ViT and splice visual embeddings into
+  //    `<|image_pad|>` slots.
+  std::vector<uint16_t> vis_emb;
+  for (const OwnedImageInput *img : sorted_imgs) {
+    if (img->token_offset < 0 ||
+        img->token_offset + img->num_tokens > num_tokens) {
+      return Status::error(-1, "Image token_offset/num_tokens out of bounds");
+    }
+    const int32_t expected_patches =
+        img->grid_thw[0] * img->grid_thw[1] * img->grid_thw[2];
+    const size_t expected_elems =
+        static_cast<size_t>(expected_patches) * vision_cfg_.patch_input_dim();
+    if (img->pixels_bf16.size() != expected_elems) {
+      return Status::error(-1,
+                           "Image pixels_bf16 size does not match grid_thw");
+    }
+    auto st = impl_->vision_encoder.encode_image(
+        img->pixels_bf16.data(), img->grid_thw, img->image_hash, vis_emb);
+    if (!st.is_ok())
+      return st;
+    if (static_cast<int32_t>(vis_emb.size()) != img->num_tokens * H) {
+      return Status::error(-1,
+                           "Vision encoder output length != image num_tokens");
+    }
+    std::memcpy(full_embeds.data() + static_cast<size_t>(img->token_offset) * H,
+                vis_emb.data(), vis_emb.size() * sizeof(uint16_t));
+  }
+
+  // 3. Build exact 3D MRoPE positions [3, num_tokens] matching
+  //    Qwen4MoeModel::get_rope_index.
+  std::vector<int32_t> pos_3xT(static_cast<size_t>(num_tokens) * 3, 0);
+  int32_t cur_pos = next_text_pos_;
+  int32_t cursor = 0;
+  for (const OwnedImageInput *img : sorted_imgs) {
+    if (img->token_offset < cursor) {
+      return Status::error(-1, "Overlapping image spans in prompt");
+    }
+    // Text span preceding this image.
+    for (int32_t i = cursor; i < img->token_offset; ++i) {
+      pos_3xT[0 * num_tokens + i] = cur_pos;
+      pos_3xT[1 * num_tokens + i] = cur_pos;
+      pos_3xT[2 * num_tokens + i] = cur_pos;
+      ++cur_pos;
+    }
+    // 3D spatial-temporal grid for this image.
+    const int32_t llm_t = img->grid_thw[0];
+    const int32_t llm_h = img->grid_thw[1] / merge;
+    const int32_t llm_w = img->grid_thw[2] / merge;
+    int32_t idx = img->token_offset;
+    for (int32_t t = 0; t < llm_t; ++t) {
+      for (int32_t h = 0; h < llm_h; ++h) {
+        for (int32_t w = 0; w < llm_w; ++w) {
+          pos_3xT[0 * num_tokens + idx] = cur_pos + t;
+          pos_3xT[1 * num_tokens + idx] = cur_pos + h;
+          pos_3xT[2 * num_tokens + idx] = cur_pos + w;
+          ++idx;
+        }
+      }
+    }
+    cur_pos += std::max({llm_t, llm_h, llm_w});
+    cursor = img->token_offset + img->num_tokens;
+  }
+  // Trailing text span after the last image.
+  for (int32_t i = cursor; i < num_tokens; ++i) {
+    pos_3xT[0 * num_tokens + i] = cur_pos;
+    pos_3xT[1 * num_tokens + i] = cur_pos;
+    pos_3xT[2 * num_tokens + i] = cur_pos;
+    ++cur_pos;
+  }
+
+  return prefill_with_embeds(token_ids, full_embeds.data(), pos_3xT.data(),
+                             num_tokens, temperature, first_token_out,
+                             stats_out);
+}
+
+Status Qwen4DualGpuEngine::force_tokens(const std::vector<int32_t> &tokens,
+                                        float temperature,
+                                        int32_t &next_token_out) {
+  if (tokens.empty()) {
+    return Status::error(-1, "force_tokens requires non-empty tokens");
+  }
+  std::vector<int32_t> seq;
+  seq.reserve(tokens.size() + 1);
+  if (pending_tok_ >= 0) {
+    seq.push_back(pending_tok_);
+  }
+  seq.insert(seq.end(), tokens.begin(), tokens.end());
+  return prefill_with_embeds(seq.data(), nullptr, nullptr,
+                             static_cast<int32_t>(seq.size()), temperature,
+                             next_token_out, nullptr);
+}
+
 Status Qwen4DualGpuEngine::prefill_with_embeds(
     const int32_t *token_ids, const uint16_t *override_embeds_bf16,
     const int32_t *pos_ids_3xT, int32_t num_tokens, float temperature,
@@ -1627,6 +1766,9 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
     const int32_t c_len = std::min(chunk_cap, num_tokens - c0);
     const bool is_last_chunk = (c0 + c_len == num_tokens);
     const int32_t kv_before = main_kv_len_;
+    const int32_t pos_before = next_text_pos_;
+    const bool mtp_synced =
+        has_mtp_ && (kv_before == 0 || mtp_kv_len_ == kv_before - 1);
     const float u_rand = Impl::next_uniform(rng_state_);
 
     // 1. Prepare host embeddings, PLE N-gram embeddings, positions & slots
@@ -1643,17 +1785,23 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
       impl_->host_tables.lookup_ple_ngram(token_ids + c0, c_len, ple_ctx_,
                                           r0.h_ple_pin);
     }
+    int32_t chunk_max_pos = pos_before - 1;
     for (int32_t i = 0; i < c_len; ++i) {
       r0.h_slot_pin[i] = kv_before + i;
       if (pos_ids_3xT != nullptr) {
-        r0.h_pos_pin[0 * c_len + i] = pos_ids_3xT[0 * num_tokens + c0 + i];
-        r0.h_pos_pin[1 * c_len + i] = pos_ids_3xT[1 * num_tokens + c0 + i];
-        r0.h_pos_pin[2 * c_len + i] = pos_ids_3xT[2 * num_tokens + c0 + i];
+        const int32_t p0 = pos_ids_3xT[0 * num_tokens + c0 + i];
+        const int32_t p1 = pos_ids_3xT[1 * num_tokens + c0 + i];
+        const int32_t p2 = pos_ids_3xT[2 * num_tokens + c0 + i];
+        r0.h_pos_pin[0 * c_len + i] = p0;
+        r0.h_pos_pin[1 * c_len + i] = p1;
+        r0.h_pos_pin[2 * c_len + i] = p2;
+        chunk_max_pos = std::max({chunk_max_pos, p0, p1, p2});
       } else {
-        const int32_t p = kv_before + i;
+        const int32_t p = pos_before + i;
         r0.h_pos_pin[0 * c_len + i] = p;
         r0.h_pos_pin[1 * c_len + i] = p;
         r0.h_pos_pin[2 * c_len + i] = p;
+        chunk_max_pos = std::max(chunk_max_pos, p);
       }
     }
     r0.h_rand_u_pin[0] = u_rand;
@@ -1690,15 +1838,25 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
         return r_st;
 
       // Populate MTP 1L KV cache for pairs whose next_token is already known!
-      if (has_mtp_) {
-        // A. Boundary pair from previous chunk: (embed[c0], prev last_hc).
-        if (c0 > 0) {
+      if (mtp_synced) {
+        // A. Boundary pair from previous chunk / incremental continuation:
+        //    (embed[c0], prev last_hc).
+        if (kv_before > 0) {
           const int32_t b_slot = mtp_kv_len_;
-          const int32_t b_pos = b_slot + eng_cfg_.mtp_pos_offset;
           rt.h_mtp_slot_pin[0] = b_slot;
-          rt.h_mtp_pos_pin[0] = b_pos;
-          rt.h_mtp_pos_pin[1] = b_pos;
-          rt.h_mtp_pos_pin[2] = b_pos;
+          if (pos_ids_3xT != nullptr && c0 > 0) {
+            rt.h_mtp_pos_pin[0] =
+                pos_ids_3xT[0 * num_tokens + c0 - 1] + eng_cfg_.mtp_pos_offset;
+            rt.h_mtp_pos_pin[1] =
+                pos_ids_3xT[1 * num_tokens + c0 - 1] + eng_cfg_.mtp_pos_offset;
+            rt.h_mtp_pos_pin[2] =
+                pos_ids_3xT[2 * num_tokens + c0 - 1] + eng_cfg_.mtp_pos_offset;
+          } else {
+            const int32_t b_pos = pos_before - 1 + eng_cfg_.mtp_pos_offset;
+            rt.h_mtp_pos_pin[0] = b_pos;
+            rt.h_mtp_pos_pin[1] = b_pos;
+            rt.h_mtp_pos_pin[2] = b_pos;
+          }
           EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_pos_ids, rt.h_mtp_pos_pin,
                                             3 * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, stream));
@@ -1710,8 +1868,6 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
                                       model_cfg_);
           if (!r_st.is_ok())
             return r_st;
-          // Ensure pinned buffer is not overwritten before H2D finishes if
-          // intra-chunk follows immediately.
           if (c_len > 1) {
             EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
           }
@@ -1719,13 +1875,25 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
         // B. Intra-chunk pairs: (embed[1..c_len-1], x_hc[0..c_len-2]).
         if (c_len > 1) {
           const int32_t m_len = c_len - 1;
-          const int32_t m_before = mtp_kv_len_ + ((c0 > 0) ? 1 : 0);
+          const int32_t m_before = mtp_kv_len_ + ((kv_before > 0) ? 1 : 0);
           for (int32_t i = 0; i < m_len; ++i) {
             rt.h_mtp_slot_pin[i] = m_before + i;
-            const int32_t p = m_before + i + eng_cfg_.mtp_pos_offset;
-            rt.h_mtp_pos_pin[0 * m_len + i] = p;
-            rt.h_mtp_pos_pin[1 * m_len + i] = p;
-            rt.h_mtp_pos_pin[2 * m_len + i] = p;
+            if (pos_ids_3xT != nullptr) {
+              rt.h_mtp_pos_pin[0 * m_len + i] =
+                  pos_ids_3xT[0 * num_tokens + c0 + i] +
+                  eng_cfg_.mtp_pos_offset;
+              rt.h_mtp_pos_pin[1 * m_len + i] =
+                  pos_ids_3xT[1 * num_tokens + c0 + i] +
+                  eng_cfg_.mtp_pos_offset;
+              rt.h_mtp_pos_pin[2 * m_len + i] =
+                  pos_ids_3xT[2 * num_tokens + c0 + i] +
+                  eng_cfg_.mtp_pos_offset;
+            } else {
+              const int32_t p = pos_before + i + eng_cfg_.mtp_pos_offset;
+              rt.h_mtp_pos_pin[0 * m_len + i] = p;
+              rt.h_mtp_pos_pin[1 * m_len + i] = p;
+              rt.h_mtp_pos_pin[2 * m_len + i] = p;
+            }
           }
           EDGENG_CUDA_CHECK(
               cudaMemcpyAsync(rt.d_pos_ids, rt.h_mtp_pos_pin,
@@ -1776,8 +1944,12 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
 
     Qwen4HostTables::advance_ctx(ple_ctx_, token_ids + c0, c_len);
     main_kv_len_ += c_len;
-    if (has_mtp_) {
-      mtp_kv_len_ += ((c0 > 0) ? 1 : 0) + (c_len - 1);
+    next_text_pos_ = (pos_ids_3xT != nullptr)
+                         ? std::max(next_text_pos_, chunk_max_pos + 1)
+                         : (pos_before + c_len);
+    mrope_pos_delta_ = next_text_pos_ - main_kv_len_;
+    if (mtp_synced) {
+      mtp_kv_len_ += ((kv_before > 0) ? 1 : 0) + (c_len - 1);
     }
   }
 
@@ -1821,9 +1993,9 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
   }
   const auto t_ple1 = std::chrono::steady_clock::now();
   r0.h_slot_pin[0] = kv_before;
-  r0.h_pos_pin[0] = kv_before;
-  r0.h_pos_pin[1] = kv_before;
-  r0.h_pos_pin[2] = kv_before;
+  r0.h_pos_pin[0] = next_text_pos_;
+  r0.h_pos_pin[1] = next_text_pos_;
+  r0.h_pos_pin[2] = next_text_pos_;
   r0.h_rand_u_pin[0] = u_rand;
 
   auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
@@ -1894,6 +2066,7 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
 
   Qwen4HostTables::advance_ctx(ple_ctx_, &tok, 1);
   main_kv_len_ += 1;
+  next_text_pos_ += 1;
   if (has_mtp_)
     mtp_kv_len_ += 1;
   next_token_out = impl_->ranks[0]->h_sample_out_pin[0];
@@ -1948,7 +2121,8 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   for (int32_t s = 0; s < K; ++s) {
     const int32_t cur_tok = verify_tokens[static_cast<size_t>(s)];
     const int32_t m_kv_before = mtp_kv_len_ + s;
-    const int32_t m_pos = m_kv_before + eng_cfg_.mtp_pos_offset;
+    const int32_t m_pos =
+        m_kv_before + mrope_pos_delta_ + eng_cfg_.mtp_pos_offset;
     const float u_d = Impl::next_uniform(rng_state_);
 
     impl_->host_tables.lookup_embed(&cur_tok, 1, r0.h_embed_pin);
@@ -2013,9 +2187,9 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   const int32_t kv_before = main_kv_len_;
   for (int32_t i = 0; i < W; ++i) {
     r0.h_slot_pin[i] = kv_before + i;
-    r0.h_pos_pin[0 * W + i] = kv_before + i;
-    r0.h_pos_pin[1 * W + i] = kv_before + i;
-    r0.h_pos_pin[2 * W + i] = kv_before + i;
+    r0.h_pos_pin[0 * W + i] = next_text_pos_ + i;
+    r0.h_pos_pin[1 * W + i] = next_text_pos_ + i;
+    r0.h_pos_pin[2 * W + i] = next_text_pos_ + i;
     r0.h_rand_u_pin[i] = Impl::next_uniform(rng_state_);
   }
   for (int32_t j = 0; j < K; ++j) {
@@ -2114,6 +2288,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   // Commit Host PLE context & sequence counters.
   Qwen4HostTables::advance_ctx(ple_ctx_, verify_tokens.data(), n_accept);
   main_kv_len_ += n_accept;
+  next_text_pos_ += n_accept;
   pending_tok_ = r0.h_sample_out_pin[n_accept - 1];
 
   // ==========================================================================
@@ -2128,7 +2303,8 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
     const int32_t m_before = mtp_kv_len_ + 1;
     for (int32_t i = 0; i < catch_n; ++i) {
       r0.h_slot_pin[i] = m_before + i;
-      const int32_t p = m_before + i + eng_cfg_.mtp_pos_offset;
+      const int32_t p =
+          m_before + i + mrope_pos_delta_ + eng_cfg_.mtp_pos_offset;
       r0.h_pos_pin[0 * catch_n + i] = p;
       r0.h_pos_pin[1 * catch_n + i] = p;
       r0.h_pos_pin[2 * catch_n + i] = p;
@@ -2194,10 +2370,108 @@ size_t Qwen4DualGpuEngine::scratch_bytes_used(int rank) const {
   return impl_->ranks[static_cast<size_t>(rank)]->scratch_arena.used_bytes();
 }
 
+size_t Qwen4DualGpuEngine::vision_weight_bytes_used() const {
+  return impl_ ? impl_->vision_encoder.weight_bytes_used() : 0;
+}
+
 // ============================================================================
-// SPI IModelRunner Registration ("qwen4_moe")
+// SPI IModelRunner & IServingBackend Registration ("qwen4_moe")
 // ============================================================================
 namespace {
+
+class Qwen4ServingBackend final : public IServingBackend {
+public:
+  Status init(const ServingEngineConfig &cfg) override {
+    Qwen4EngineConfig qcfg;
+    qcfg.model_dir = cfg.model_dir;
+    qcfg.device_ids = cfg.device_ids;
+    qcfg.max_seq_len = cfg.max_seq_len;
+    qcfg.max_mtp_k = cfg.max_mtp_k;
+    qcfg.use_cuda_graph = cfg.use_cuda_graph;
+    qcfg.enable_mtp = cfg.enable_mtp;
+    qcfg.enable_vision = cfg.enable_vision;
+    qcfg.prefault_host_tables = cfg.prefault_host_tables;
+    qcfg.force_fp32_gdn_verify = cfg.force_fp32_gdn_verify;
+    default_mtp_k_ = cfg.enable_mtp ? cfg.max_mtp_k : 0;
+    return engine_.init(qcfg);
+  }
+
+  Status reset_sequence() override { return engine_.reset_sequence(); }
+
+  Status prefill(const std::vector<int32_t> &prompt_ids,
+                 const std::vector<OwnedImageInput> &images, float temperature,
+                 uint64_t seed, BackendStepOutput &out) override {
+    if (seed != 0)
+      engine_.set_rng_seed(seed);
+    int32_t first_tok = -1;
+    Qwen4StepStats stats;
+    auto st = engine_.prefill_multimodal(
+        prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), images,
+        temperature, first_tok, &stats);
+    if (!st.is_ok())
+      return st;
+    out.token_ids = {first_tok};
+    out.draft_proposed = 0;
+    out.draft_accepted = 0;
+    out.hit_eos = stats.hit_eos;
+    out.elapsed_ms = stats.elapsed_ms;
+    return Status::ok();
+  }
+
+  Status step(int32_t mtp_k, float temperature,
+              BackendStepOutput &out) override {
+    out.token_ids.clear();
+    Qwen4StepStats stats;
+    Status st;
+    if (engine_.has_mtp() && mtp_k > 0) {
+      st = engine_.mtp_step(mtp_k, temperature, out.token_ids, &stats);
+    } else {
+      int32_t tok = -1;
+      st = engine_.decode_step(temperature, tok, &stats);
+      if (st.is_ok())
+        out.token_ids.push_back(tok);
+    }
+    if (!st.is_ok())
+      return st;
+    out.draft_proposed = stats.draft_tokens_proposed;
+    out.draft_accepted = stats.draft_tokens_accepted;
+    out.hit_eos = stats.hit_eos;
+    out.elapsed_ms = stats.elapsed_ms;
+    return Status::ok();
+  }
+
+  Status force_tokens(const std::vector<int32_t> &tokens, float temperature,
+                      BackendStepOutput &out) override {
+    int32_t next_tok = -1;
+    auto st = engine_.force_tokens(tokens, temperature, next_tok);
+    if (!st.is_ok())
+      return st;
+    out.token_ids = {next_tok};
+    out.hit_eos = (next_tok == eos_token_id());
+    return Status::ok();
+  }
+
+  int32_t eos_token_id() const override {
+    return engine_.model_config().eos_token_id;
+  }
+  int32_t think_open_token_id() const override { return 248068; }
+  int32_t think_close_token_id() const override { return 248069; }
+  int32_t default_mtp_k() const override {
+    return engine_.has_mtp() ? default_mtp_k_ : 0;
+  }
+  bool has_mtp() const override { return engine_.has_mtp(); }
+  bool has_vision() const override { return engine_.has_vision(); }
+  size_t weight_bytes(int rank) const override {
+    size_t b = engine_.weight_bytes_used(rank);
+    if (rank == 0)
+      b += engine_.vision_weight_bytes_used();
+    return b;
+  }
+
+private:
+  Qwen4DualGpuEngine engine_;
+  int32_t default_mtp_k_ = 3;
+};
 
 class Qwen4ModelRunnerSpi final : public IModelRunner {
 public:
@@ -2250,6 +2524,11 @@ void register_qwen4_moe_model() {
       "qwen4_moe",
       [](const ModelLoadConfig & /*cfg*/, std::unique_ptr<IModelRunner> &out) {
         out = std::make_unique<Qwen4ModelRunnerSpi>();
+        return Status::ok();
+      });
+  ServingBackendRegistry::instance().register_backend(
+      "qwen4_moe", [](std::unique_ptr<IServingBackend> &out) {
+        out = std::make_unique<Qwen4ServingBackend>();
         return Status::ok();
       });
 }

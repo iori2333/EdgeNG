@@ -9,15 +9,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <vector>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/io/safetensors.h"
 #include "edgeng/kernels/sm86/int8_linear.h"
 #include "edgeng/kernels/sm86/mhc_router_sample.h"
 #include "edgeng/models/qwen4_moe/config.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
+#include "edgeng/models/qwen4_moe/vision_encoder.h"
 #include "edgeng/spi/model_runner.h"
 
 using namespace edgeng;
@@ -663,6 +667,291 @@ bool test_int4_g64_lm_head(std::mt19937 &rng) {
   return cos_i4 > 0.992;
 }
 
+// ============================================================================
+// Test 6: Qwen4VisionEncoder (1-block ViT + 48x48 Bilinear PosEmbed +
+//         2D Axial RoPE + Bidirectional SDPA + 2x2 PatchMerger vs FP32 CPU Ref)
+// ============================================================================
+bool test_vision_encoder(std::mt19937 &rng) {
+  Qwen4VisionConfig vcfg;
+  vcfg.depth = 1; // 1 block exercises every single ViT kernel at real dims!
+  const int32_t D = vcfg.hidden_size;             // 1152
+  const int32_t I = vcfg.intermediate_size;       // 4304
+  const int32_t H = vcfg.num_heads;               // 16
+  const int32_t Hd = vcfg.head_dim();             // 72
+  const int32_t Pin = vcfg.patch_input_dim();     // 1536
+  const int32_t Mdim = vcfg.merged_hidden_size(); // 4608
+  const int32_t OutD = vcfg.out_hidden_size;      // 2048
+  const int32_t H_p = 4, W_p = 6;
+  const int32_t N = H_p * W_p; // 24 patches -> 6 merged tokens
+
+  struct TensorRec {
+    std::string name;
+    std::vector<int64_t> shape;
+    std::vector<__nv_bfloat16> data;
+  };
+  std::vector<TensorRec> recs;
+  recs.reserve(32);
+  auto add_t = [&](const std::string &name, std::vector<int64_t> shape,
+                   float scale) -> const std::vector<__nv_bfloat16> & {
+    size_t n = 1;
+    for (int64_t s : shape)
+      n *= static_cast<size_t>(s);
+    recs.push_back(TensorRec{name, std::move(shape), rand_bf16(n, scale, rng)});
+    return recs.back().data;
+  };
+
+  const auto &patch_w =
+      add_t("model.visual.patch_embed.proj.weight", {D, 3, 2, 16, 16}, 0.03f);
+  const auto &patch_b = add_t("model.visual.patch_embed.proj.bias", {D}, 0.1f);
+  const auto &pos_e = add_t("model.visual.pos_embed.weight", {2304, D}, 0.1f);
+  const auto &n1_w = add_t("model.visual.blocks.0.norm1.weight", {D}, 0.5f);
+  const auto &n1_b = add_t("model.visual.blocks.0.norm1.bias", {D}, 0.05f);
+  const auto &qkv_w =
+      add_t("model.visual.blocks.0.attn.qkv.weight", {3 * D, D}, 0.03f);
+  const auto &qkv_b =
+      add_t("model.visual.blocks.0.attn.qkv.bias", {3 * D}, 0.05f);
+  const auto &proj_w =
+      add_t("model.visual.blocks.0.attn.proj.weight", {D, D}, 0.03f);
+  const auto &proj_b =
+      add_t("model.visual.blocks.0.attn.proj.bias", {D}, 0.05f);
+  const auto &n2_w = add_t("model.visual.blocks.0.norm2.weight", {D}, 0.5f);
+  const auto &n2_b = add_t("model.visual.blocks.0.norm2.bias", {D}, 0.05f);
+  const auto &fc1_w =
+      add_t("model.visual.blocks.0.mlp.linear_fc1.weight", {I, D}, 0.03f);
+  const auto &fc1_b =
+      add_t("model.visual.blocks.0.mlp.linear_fc1.bias", {I}, 0.05f);
+  const auto &fc2_w =
+      add_t("model.visual.blocks.0.mlp.linear_fc2.weight", {D, I}, 0.03f);
+  const auto &fc2_b =
+      add_t("model.visual.blocks.0.mlp.linear_fc2.bias", {D}, 0.05f);
+  const auto &mn_w = add_t("model.visual.merger.norm.weight", {D}, 0.5f);
+  const auto &mn_b = add_t("model.visual.merger.norm.bias", {D}, 0.05f);
+  const auto &mfc1_w =
+      add_t("model.visual.merger.linear_fc1.weight", {Mdim, Mdim}, 0.02f);
+  const auto &mfc1_b =
+      add_t("model.visual.merger.linear_fc1.bias", {Mdim}, 0.05f);
+  const auto &mfc2_w =
+      add_t("model.visual.merger.linear_fc2.weight", {OutD, Mdim}, 0.02f);
+  const auto &mfc2_b =
+      add_t("model.visual.merger.linear_fc2.bias", {OutD}, 0.05f);
+
+  // Serialize to a temporary single-file safetensors archive.
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "edgeng_vit_test";
+  fs::create_directories(tmp_dir);
+  const fs::path sf_path = tmp_dir / "model.safetensors";
+  {
+    std::ostringstream hdr;
+    hdr << "{";
+    size_t offset = 0;
+    for (size_t idx = 0; idx < recs.size(); ++idx) {
+      const auto &r = recs[idx];
+      const size_t nbytes = r.data.size() * 2;
+      if (idx > 0)
+        hdr << ",";
+      hdr << "\"" << r.name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+      for (size_t s = 0; s < r.shape.size(); ++s) {
+        if (s > 0)
+          hdr << ",";
+        hdr << r.shape[s];
+      }
+      hdr << "],\"data_offsets\":[" << offset << "," << (offset + nbytes)
+          << "]}";
+      offset += nbytes;
+    }
+    hdr << "}";
+    std::string hstr = hdr.str();
+    while (hstr.size() % 8 != 0)
+      hstr.push_back(' ');
+    uint64_t hlen = hstr.size();
+    std::ofstream ofs(sf_path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char *>(&hlen), 8);
+    ofs.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+    for (const auto &r : recs) {
+      ofs.write(reinterpret_cast<const char *>(r.data.data()),
+                static_cast<std::streamsize>(r.data.size() * 2));
+    }
+  }
+
+  SafetensorsArchive arch;
+  auto st = arch.open_dir(tmp_dir.string());
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "ViT test archive open failed: %s\n",
+                 st.message.c_str());
+    return false;
+  }
+
+  Qwen4VisionEncoder enc;
+  st = enc.init(arch, vcfg, 0, 256);
+  if (!st.is_ok() || !enc.is_initialized()) {
+    std::fprintf(stderr, "ViT encoder init failed: %s\n", st.message.c_str());
+    return false;
+  }
+
+  auto h_pix = rand_bf16(static_cast<size_t>(N) * Pin, 0.5f, rng);
+  std::vector<uint16_t> pix_u16(h_pix.size());
+  std::memcpy(pix_u16.data(), h_pix.data(), h_pix.size() * 2);
+
+  std::vector<uint16_t> gpu_out, gpu_cached;
+  st = enc.encode_image(pix_u16.data(), {1, H_p, W_p}, 0x123456789ABCDEF0ULL,
+                        gpu_out);
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "ViT encode_image failed: %s\n", st.message.c_str());
+    return false;
+  }
+  st = enc.encode_image(pix_u16.data(), {1, H_p, W_p}, 0x123456789ABCDEF0ULL,
+                        gpu_cached);
+  if (!st.is_ok() || gpu_cached != gpu_out) {
+    std::fprintf(stderr, "ViT LRU cache mismatch\n");
+    return false;
+  }
+
+  // Exact FP32 CPU reference!
+  auto linear_nt = [](const std::vector<float> &a, const std::vector<float> &w,
+                      const std::vector<float> &b, int32_t M, int32_t No,
+                      int32_t K) {
+    std::vector<float> y(static_cast<size_t>(M) * No, 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t n = 0; n < No; ++n) {
+        double acc = b[n];
+        for (int32_t k = 0; k < K; ++k)
+          acc += static_cast<double>(a[m * K + k]) * w[n * K + k];
+        y[m * No + n] = static_cast<float>(acc);
+      }
+    }
+    return y;
+  };
+  auto layernorm = [&](const std::vector<float> &x, const std::vector<float> &w,
+                       const std::vector<float> &b, int32_t M, int32_t Dim) {
+    std::vector<float> y(static_cast<size_t>(M) * Dim, 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      double s = 0.0, sq = 0.0;
+      for (int32_t d = 0; d < Dim; ++d) {
+        double v = x[m * Dim + d];
+        s += v;
+        sq += v * v;
+      }
+      double mu = s / Dim;
+      double var = std::max(0.0, sq / Dim - mu * mu);
+      double inv = 1.0 / std::sqrt(var + vcfg.layer_norm_eps);
+      for (int32_t d = 0; d < Dim; ++d)
+        y[m * Dim + d] =
+            static_cast<float>((x[m * Dim + d] - mu) * inv * w[d] + b[d]);
+    }
+    return y;
+  };
+
+  auto f_pix = bf16_to_f32(h_pix);
+  auto f_pe = bf16_to_f32(pos_e);
+  auto x =
+      linear_nt(f_pix, bf16_to_f32(patch_w), bf16_to_f32(patch_b), N, D, Pin);
+  std::vector<int32_t> ph(N), pw(N);
+  for (int32_t p = 0; p < N; ++p) {
+    int32_t hb = p / (2 * W_p);
+    int32_t rem = p - hb * (2 * W_p);
+    int32_t wb = rem >> 2;
+    int32_t sub = rem & 3;
+    ph[p] = (hb << 1) + (sub >> 1);
+    pw[p] = (wb << 1) + (sub & 1);
+    float fy = static_cast<float>(ph[p]) * 47.0f / static_cast<float>(H_p - 1);
+    float fx = static_cast<float>(pw[p]) * 47.0f / static_cast<float>(W_p - 1);
+    int32_t y0 = std::min(47, static_cast<int32_t>(std::floor(fy)));
+    int32_t y1 = std::min(47, y0 + 1);
+    int32_t x0 = std::min(47, static_cast<int32_t>(std::floor(fx)));
+    int32_t x1 = std::min(47, x0 + 1);
+    float wy = fy - y0, wx = fx - x0;
+    for (int32_t d = 0; d < D; ++d) {
+      x[p * D + d] += (1 - wy) * (1 - wx) * f_pe[(y0 * 48 + x0) * D + d] +
+                      (1 - wy) * wx * f_pe[(y0 * 48 + x1) * D + d] +
+                      wy * (1 - wx) * f_pe[(y1 * 48 + x0) * D + d] +
+                      wy * wx * f_pe[(y1 * 48 + x1) * D + d];
+    }
+  }
+
+  auto xn1 = layernorm(x, bf16_to_f32(n1_w), bf16_to_f32(n1_b), N, D);
+  auto qkv =
+      linear_nt(xn1, bf16_to_f32(qkv_w), bf16_to_f32(qkv_b), N, 3 * D, D);
+  std::vector<float> Q(H * N * Hd), K(H * N * Hd), V(H * N * Hd);
+  for (int32_t p = 0; p < N; ++p) {
+    for (int32_t h = 0; h < H; ++h) {
+      for (int32_t pair = 0; pair < 36; ++pair) {
+        bool is_w = (pair >= 18);
+        int32_t fi = is_w ? (pair - 18) : pair;
+        double inv_f =
+            std::pow(static_cast<double>(vcfg.rope_theta), -2.0 * fi / 36.0);
+        double ang = (is_w ? pw[p] : ph[p]) * inv_f;
+        float c = static_cast<float>(std::cos(ang));
+        float s = static_cast<float>(std::sin(ang));
+        int32_t c0 = h * Hd + pair, c1 = h * Hd + pair + 36;
+        float q0 = qkv[p * 3 * D + c0], q1 = qkv[p * 3 * D + c1];
+        float k0 = qkv[p * 3 * D + D + c0], k1 = qkv[p * 3 * D + D + c1];
+        Q[(h * N + p) * Hd + pair] = q0 * c - q1 * s;
+        Q[(h * N + p) * Hd + pair + 36] = q1 * c + q0 * s;
+        K[(h * N + p) * Hd + pair] = k0 * c - k1 * s;
+        K[(h * N + p) * Hd + pair + 36] = k1 * c + k0 * s;
+        V[(h * N + p) * Hd + pair] = qkv[p * 3 * D + 2 * D + c0];
+        V[(h * N + p) * Hd + pair + 36] = qkv[p * 3 * D + 2 * D + c1];
+      }
+    }
+  }
+  std::vector<float> ao(N * D, 0.0f);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(Hd));
+  for (int32_t h = 0; h < H; ++h) {
+    for (int32_t qi = 0; qi < N; ++qi) {
+      std::vector<float> sc(N);
+      float mx = -1e30f;
+      for (int32_t ki = 0; ki < N; ++ki) {
+        double dot = 0.0;
+        for (int32_t d = 0; d < Hd; ++d)
+          dot += Q[(h * N + qi) * Hd + d] * K[(h * N + ki) * Hd + d];
+        sc[ki] = static_cast<float>(dot) * scale;
+        mx = std::max(mx, sc[ki]);
+      }
+      double denom = 0.0;
+      for (int32_t ki = 0; ki < N; ++ki) {
+        sc[ki] = std::exp(sc[ki] - mx);
+        denom += sc[ki];
+      }
+      for (int32_t d = 0; d < Hd; ++d) {
+        double acc = 0.0;
+        for (int32_t ki = 0; ki < N; ++ki)
+          acc += (sc[ki] / denom) * V[(h * N + ki) * Hd + d];
+        ao[qi * D + h * Hd + d] = static_cast<float>(acc);
+      }
+    }
+  }
+  auto ap = linear_nt(ao, bf16_to_f32(proj_w), bf16_to_f32(proj_b), N, D, D);
+  for (size_t i = 0; i < x.size(); ++i)
+    x[i] += ap[i];
+
+  auto xn2 = layernorm(x, bf16_to_f32(n2_w), bf16_to_f32(n2_b), N, D);
+  auto m1 = linear_nt(xn2, bf16_to_f32(fc1_w), bf16_to_f32(fc1_b), N, I, D);
+  for (float &v : m1) {
+    v = 0.5f * v *
+        (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+  }
+  auto m2 = linear_nt(m1, bf16_to_f32(fc2_w), bf16_to_f32(fc2_b), N, D, I);
+  for (size_t i = 0; i < x.size(); ++i)
+    x[i] += m2[i];
+
+  // PatchMerger
+  auto mn = layernorm(x, bf16_to_f32(mn_w), bf16_to_f32(mn_b), N, D);
+  auto mf1 = linear_nt(mn, bf16_to_f32(mfc1_w), bf16_to_f32(mfc1_b), N / 4,
+                       Mdim, Mdim);
+  for (float &v : mf1)
+    v = 0.5f * v * (1.0f + std::erff(v * 0.7071067812f));
+  auto ref_out = linear_nt(mf1, bf16_to_f32(mfc2_w), bf16_to_f32(mfc2_b), N / 4,
+                           OutD, Mdim);
+
+  std::vector<__nv_bfloat16> gpu_bf(gpu_out.size());
+  std::memcpy(gpu_bf.data(), gpu_out.data(), gpu_out.size() * 2);
+  const double cos_vit = cosine_sim(bf16_to_f32(gpu_bf), ref_out);
+  std::printf("[Test 6] Qwen4VisionEncoder (ViT+RoPE+SDPA+Merger): cos=%.6f\n",
+              cos_vit);
+  fs::remove_all(tmp_dir);
+  return cos_vit > 0.9995;
+}
+
 } // namespace
 
 int main() {
@@ -673,6 +962,7 @@ int main() {
   all_ok &= test_mtp_ops(rng);
   all_ok &= test_real_config_and_ple();
   all_ok &= test_int4_g64_lm_head(rng);
+  all_ok &= test_vision_encoder(rng);
   if (!all_ok) {
     std::printf("FAIL: test_qwen4_ops\n");
     return 1;

@@ -11,6 +11,7 @@ from edgeng_serve.ir import (
     CanonicalRequest,
     EncodedPrompt,
     FinishDelta,
+    PrefillUsageDelta,
     TextDelta,
 )
 
@@ -72,6 +73,7 @@ async def run_canonical_stream(
         return "", None
 
     stream = engine.stream_generate(encoded, sampling)
+    sent_prefill_usage = False
     try:
         async for ev in stream:
             if ev.prompt_tokens > 0:
@@ -79,6 +81,13 @@ async def run_canonical_stream(
             if ev.cached_tokens > 0:
                 cached_tokens = ev.cached_tokens
             completion_tokens = ev.completion_tokens
+
+            if not sent_prefill_usage:
+                sent_prefill_usage = True
+                yield PrefillUsageDelta(
+                    prompt_tokens=prompt_tokens,
+                    cached_tokens=cached_tokens,
+                )
 
             if ev.token_ids:
                 for delta in parser.feed(ev.token_ids):

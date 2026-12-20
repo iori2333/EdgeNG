@@ -114,7 +114,8 @@ async def send_anthropic_stream(
                 data = json.loads(line[6:])
                 if ev_name == "message_start":
                     u = data.get("message", {}).get("usage", {})
-                    prompt_tokens = int(u.get("input_tokens", 0))
+                    cached_tokens = int(u.get("cache_read_input_tokens", 0))
+                    prompt_tokens = int(u.get("input_tokens", 0)) + cached_tokens
                 elif ev_name == "content_block_delta":
                     d = data.get("delta", {})
                     dtype = d.get("type")
@@ -125,9 +126,9 @@ async def send_anthropic_stream(
                             text_parts.append(d.get("text", ""))
                 elif ev_name == "message_delta":
                     u = data.get("usage", {})
-                    if u.get("input_tokens"):
-                        prompt_tokens = int(u["input_tokens"])
-                    cached_tokens = int(u.get("cache_read_input_tokens", 0))
+                    cached_tokens = int(u.get("cache_read_input_tokens", cached_tokens))
+                    if "input_tokens" in u:
+                        prompt_tokens = int(u["input_tokens"]) + cached_tokens
                     output_tokens = int(u.get("output_tokens", 0))
 
     t1 = time.perf_counter()

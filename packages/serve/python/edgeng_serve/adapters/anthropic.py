@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
 from typing import Any, AsyncIterator
 
@@ -28,6 +29,7 @@ from edgeng_serve.ir import (
     CanonicalTool,
     CanonicalToolCall,
     FinishDelta,
+    PrefillUsageDelta,
     TextDelta,
     ThinkingDelta,
     ToolArgsDelta,
@@ -35,6 +37,16 @@ from edgeng_serve.ir import (
     ToolCallStart,
 )
 from edgeng_serve.runner import run_canonical_stream
+
+
+def _opt_float(body: dict[str, Any], key: str, default: float) -> float:
+    val = body.get(key)
+    return float(val) if val is not None else default
+
+
+def _opt_int(body: dict[str, Any], key: str, default: int) -> int:
+    val = body.get(key)
+    return int(val) if val is not None else default
 
 
 def _anthropic_error(status_code: int, err_type: str, message: str) -> JSONResponse:
@@ -217,30 +229,48 @@ def parse_anthropic_request(body: dict[str, Any], default_model: str) -> Canonic
             )
         )
 
-    # 4. Thinking configuration.
+    # 4. Thinking configuration (`disabled`, `enabled`, `adaptive`) + `output_config.effort`.
     enable_thinking: bool | None = None
     reasoning_effort: Any = None
     thinking_budget = 0
+    thinking_disabled = False
     thinking_cfg = body.get("thinking")
     if isinstance(thinking_cfg, dict):
         ttype = str(thinking_cfg.get("type", "enabled")).lower()
         if ttype == "disabled":
             enable_thinking = False
             reasoning_effort = "off"
+            thinking_disabled = True
         else:
             enable_thinking = True
-            thinking_budget = int(thinking_cfg.get("budget_tokens") or 0)
+            thinking_budget = _opt_int(thinking_cfg, "budget_tokens", 0)
             if thinking_budget > 0 and thinking_budget <= 1024:
                 reasoning_effort = "low"
+            elif thinking_budget > 8192:
+                reasoning_effort = "xhigh"
             else:
                 reasoning_effort = "high"
 
-    # Optional explicit effort override (e.g., output_config.effort).
+    # Explicit effort override from Claude Code (`output_config.effort`).
+    # Never re-enable thinking if `thinking.type == "disabled"` was explicitly set.
     out_cfg = body.get("output_config")
-    if isinstance(out_cfg, dict) and out_cfg.get("effort") in ("low", "high", "xhigh", "off"):
-        reasoning_effort = out_cfg["effort"]
-        if reasoning_effort == "off":
-            enable_thinking = False
+    if isinstance(out_cfg, dict) and not thinking_disabled:
+        raw_effort = str(out_cfg.get("effort") or "").lower()
+        effort_map = {
+            "off": "off",
+            "none": "off",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh",
+        }
+        if raw_effort in effort_map:
+            reasoning_effort = effort_map[raw_effort]
+            if reasoning_effort == "off":
+                enable_thinking = False
+            elif enable_thinking is None:
+                enable_thinking = True
 
     return CanonicalRequest(
         model=str(body.get("model") or default_model),
@@ -248,10 +278,10 @@ def parse_anthropic_request(body: dict[str, Any], default_model: str) -> Canonic
         tools=tools,
         tool_choice=body.get("tool_choice"),
         stream=bool(body.get("stream", False)),
-        temperature=float(body.get("temperature", 0.0)),
-        top_p=float(body.get("top_p", 1.0)),
-        top_k=int(body.get("top_k", 0)),
-        max_tokens=int(body.get("max_tokens", 2048)),
+        temperature=_opt_float(body, "temperature", 0.0),
+        top_p=_opt_float(body, "top_p", 1.0),
+        top_k=_opt_int(body, "top_k", 0),
+        max_tokens=_opt_int(body, "max_tokens", 2048),
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         thinking_budget=thinking_budget,
@@ -359,6 +389,7 @@ def create_anthropic_router(
                 )
 
             fin = finish or FinishDelta(reason="stop")
+            uncached_in = max(0, fin.prompt_tokens - fin.cached_tokens)
             resp = {
                 "id": msg_id,
                 "type": "message",
@@ -368,7 +399,7 @@ def create_anthropic_router(
                 "stop_reason": _map_stop_reason(fin.reason),
                 "stop_sequence": fin.stop_sequence,
                 "usage": {
-                    "input_tokens": fin.prompt_tokens,
+                    "input_tokens": uncached_in,
                     "cache_creation_input_tokens": 0,
                     "cache_read_input_tokens": fin.cached_tokens,
                     "output_tokens": fin.completion_tokens,
@@ -377,35 +408,48 @@ def create_anthropic_router(
             return JSONResponse(resp, headers={"X-Request-Id": req_id_hdr})
 
         # Streaming Anthropic SSE path.
+        req_t0 = time.perf_counter()
+
         async def event_gen() -> AsyncIterator[str]:
             est_prompt = encoded_prompt.prompt_tokens
-            yield _sse(
-                "message_start",
-                {
-                    "type": "message_start",
-                    "message": {
-                        "id": msg_id,
-                        "type": "message",
-                        "role": "assistant",
-                        "model": creq.model,
-                        "content": [],
-                        "stop_reason": None,
-                        "stop_sequence": None,
-                        "usage": {
-                            "input_tokens": est_prompt,
-                            "cache_creation_input_tokens": 0,
-                            "cache_read_input_tokens": 0,
-                            "output_tokens": 0,
-                        },
-                    },
-                },
-            )
-            yield _sse("ping", {"type": "ping"})
-
+            started = False
+            ttft_ms = 0.0
             block_index = -1
             open_block_kind: str | None = None  # "thinking" | "text" | "tool_use"
             thinking_hasher = hashlib.sha256()
             fin = FinishDelta(reason="stop", prompt_tokens=est_prompt)
+
+            def emit_message_start(prompt_toks: int, cached_toks: int) -> list[str]:
+                nonlocal started, ttft_ms
+                if started:
+                    return []
+                started = True
+                ttft_ms = (time.perf_counter() - req_t0) * 1000.0
+                uncached = max(0, prompt_toks - cached_toks)
+                return [
+                    _sse(
+                        "message_start",
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": msg_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "model": creq.model,
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {
+                                    "input_tokens": uncached,
+                                    "cache_creation_input_tokens": 0,
+                                    "cache_read_input_tokens": cached_toks,
+                                    "output_tokens": 0,
+                                },
+                            },
+                        },
+                    ),
+                    _sse("ping", {"type": "ping"}),
+                ]
 
             def close_open_block() -> list[str]:
                 nonlocal open_block_kind
@@ -438,6 +482,17 @@ def create_anthropic_router(
             async for delta in run_canonical_stream(
                 engine, codec, creq, pre_encoded=encoded_prompt
             ):
+                if isinstance(delta, PrefillUsageDelta):
+                    for chunk in emit_message_start(
+                        delta.prompt_tokens, delta.cached_tokens
+                    ):
+                        yield chunk
+                    continue
+
+                if not started:
+                    for chunk in emit_message_start(est_prompt, 0):
+                        yield chunk
+
                 if isinstance(delta, ThinkingDelta):
                     if open_block_kind != "thinking":
                         for chunk in close_open_block():
@@ -534,6 +589,19 @@ def create_anthropic_router(
                 )
                 return
 
+            uncached_in = max(0, fin.prompt_tokens - fin.cached_tokens)
+            total_ms = (time.perf_counter() - req_t0) * 1000.0
+            hit_pct = (100.0 * fin.cached_tokens / max(1, fin.prompt_tokens))
+            print(
+                f"[EdgeNG /v1/messages] effort={creq.reasoning_effort or 'default'} "
+                f"budget={creq.thinking_budget} temp={creq.temperature:.2f} "
+                f"tools={len(creq.tools)} in={fin.prompt_tokens} "
+                f"cached={fin.cached_tokens} ({hit_pct:.1f}%) "
+                f"out={fin.completion_tokens} stop={_map_stop_reason(fin.reason)} "
+                f"ttft={ttft_ms:.1f}ms total={total_ms:.1f}ms",
+                flush=True,
+            )
+
             yield _sse(
                 "message_delta",
                 {
@@ -543,7 +611,8 @@ def create_anthropic_router(
                         "stop_sequence": fin.stop_sequence,
                     },
                     "usage": {
-                        "input_tokens": fin.prompt_tokens,
+                        "input_tokens": uncached_in,
+                        "cache_creation_input_tokens": 0,
                         "cache_read_input_tokens": fin.cached_tokens,
                         "output_tokens": fin.completion_tokens,
                     },

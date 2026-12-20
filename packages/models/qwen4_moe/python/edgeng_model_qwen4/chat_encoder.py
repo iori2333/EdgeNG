@@ -51,6 +51,8 @@ def normalize_reasoning_effort(
 ) -> str:
     if enable_thinking is False:
         return "off"
+    if reasoning_effort == "medium":
+        return "high"
     if reasoning_effort in SUPPORTED_EFFORTS:
         return reasoning_effort
     return "high"

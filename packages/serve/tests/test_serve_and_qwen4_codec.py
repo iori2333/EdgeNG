@@ -429,3 +429,37 @@ async def test_all_three_http_apis(qwen4_codec):
         )
         assert r_resp2.status_code == 200
         assert "event: response.completed" in r_resp2.text
+
+
+def test_claude_code_wire_effort_and_null_fields(qwen4_codec):
+    from edgeng_serve.adapters.anthropic import parse_anthropic_request
+
+    base = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 32000,
+        "stream": True,
+        "temperature": None,
+        "thinking": {"type": "adaptive", "display": "omitted"},
+        "messages": [{"role": "user", "content": "Say ok"}],
+    }
+
+    r_low = parse_anthropic_request({**base, "output_config": {"effort": "low"}}, "m")
+    assert r_low.temperature == 0.0
+    assert r_low.enable_thinking is True and r_low.reasoning_effort == "low"
+    assert qwen4_codec._encoder.build_segments(r_low)[1] == "low"
+
+    r_med = parse_anthropic_request({**base, "output_config": {"effort": "medium"}}, "m")
+    assert r_med.reasoning_effort == "medium"
+    assert qwen4_codec._encoder.build_segments(r_med)[1] == "high"
+
+    r_max = parse_anthropic_request({**base, "output_config": {"effort": "max"}}, "m")
+    assert r_max.reasoning_effort == "xhigh"
+    assert qwen4_codec._encoder.build_segments(r_max)[1] == "xhigh"
+
+    # MAX_THINKING_TOKENS=0 sends thinking.type="disabled" alongside output_config.effort="high".
+    r_off = parse_anthropic_request(
+        {**base, "temperature": 1, "thinking": {"type": "disabled"}, "output_config": {"effort": "high"}},
+        "m",
+    )
+    assert r_off.enable_thinking is False and r_off.reasoning_effort == "off"
+    assert qwen4_codec._encoder.build_segments(r_off)[1] == "off"

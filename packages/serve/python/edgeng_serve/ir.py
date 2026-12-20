@@ -72,7 +72,7 @@ class CanonicalRequest:
     top_k: int = 0
     max_tokens: int = 2048
     enable_thinking: bool | None = None
-    reasoning_effort: Literal["xhigh", "high", "low", "off"] | None = None
+    reasoning_effort: Literal["xhigh", "high", "medium", "low", "off"] | None = None
     thinking_budget: int = 0
     preserve_thinking: bool = True
     stop_sequences: list[str] = field(default_factory=list)
@@ -103,6 +103,12 @@ class EncodedPrompt:
     @property
     def prompt_tokens(self) -> int:
         return len(self.token_ids)
+
+
+@dataclass
+class PrefillUsageDelta:
+    prompt_tokens: int
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -144,6 +150,7 @@ class FinishDelta:
 
 
 CanonicalDelta = Union[
+    PrefillUsageDelta,
     ThinkingDelta,
     TextDelta,
     ToolCallStart,

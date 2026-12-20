@@ -3,6 +3,7 @@ add_library(edgeng_kernels_sm86 SHARED
   src/int8_linear.cu
   src/gdn.cu
   src/sparse_attn.cu
+  src/mhc_router_sample.cu
 )
 add_library(edgeng::kernels_sm86 ALIAS edgeng_kernels_sm86)
 
@@ -51,6 +52,13 @@ if(EDGENG_BUILD_TESTS)
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
   add_test(NAME test_sparse_attn COMMAND test_sparse_attn)
+
+  add_executable(test_mhc_router_sample tests/test_mhc_router_sample.cu)
+  target_link_libraries(test_mhc_router_sample PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(test_mhc_router_sample PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+  add_test(NAME test_mhc_router_sample COMMAND test_mhc_router_sample)
 endif()
 
 if(EDGENG_BUILD_BENCHMARKS)
@@ -75,6 +83,12 @@ if(EDGENG_BUILD_BENCHMARKS)
   add_executable(bench_sparse_attn benchmarks/bench_sparse_attn.cu)
   target_link_libraries(bench_sparse_attn PRIVATE edgeng::kernels_sm86 edgeng::core)
   target_compile_options(bench_sparse_attn PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+
+  add_executable(bench_mhc_router_sample benchmarks/bench_mhc_router_sample.cu)
+  target_link_libraries(bench_mhc_router_sample PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(bench_mhc_router_sample PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
 endif()

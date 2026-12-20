@@ -32,6 +32,10 @@ void print_usage(const char *prog) {
   std::printf(
       "Usage: %s [options]\n"
       "  --model-dir <path>      Model snapshot directory\n"
+      "  --draft-model-dir <p>   Optional DFlash2 draft model directory\n"
+      "  --dflash-bf16           Use BF16 cuBLAS for DFlash2 backbone (vs "
+      "W8A8)\n"
+      "  --dflash-w8a8-head      Use W8A8 LMHead for DFlash2 (vs INT4-G64)\n"
       "  --prompt-ids <csv>      Comma-separated input token IDs\n"
       "  --prefill-len <N>       Synthetic prefill length if no --prompt-ids\n"
       "  --max-tokens <N>        Tokens to generate (default: 64)\n"
@@ -90,6 +94,12 @@ int main(int argc, char **argv) {
     const std::string arg = argv[i];
     if (arg == "--model-dir" && i + 1 < argc) {
       cfg.model_dir = argv[++i];
+    } else if (arg == "--draft-model-dir" && i + 1 < argc) {
+      cfg.draft_model_dir = argv[++i];
+    } else if (arg == "--dflash-bf16") {
+      cfg.dflash2_bf16_backbone = true;
+    } else if (arg == "--dflash-w8a8-head") {
+      cfg.dflash2_int4_lm_head = false;
     } else if (arg == "--prompt-ids" && i + 1 < argc) {
       prompt_ids = parse_csv_ids(argv[++i]);
     } else if (arg == "--prefill-len" && i + 1 < argc) {
@@ -128,6 +138,53 @@ int main(int argc, char **argv) {
       offload_suffix_len = std::stoi(argv[++i]);
     } else if (arg == "--decode-profile" && i + 1 < argc) {
       decode_profile = argv[++i];
+    } else if (arg == "--bench-int4-head") {
+      constexpr int32_t kN = 124160, kK = 2048;
+      int8_t *d_xi8 = nullptr;
+      float *d_xsc = nullptr;
+      uint4 *d_wq4 = nullptr;
+      __nv_bfloat16 *d_wsc = nullptr, *d_out = nullptr;
+      cudaMalloc(&d_xi8, 8 * kK);
+      cudaMalloc(&d_xsc, 8 * sizeof(float));
+      cudaMalloc(&d_wq4, static_cast<size_t>(kN) * 64 * sizeof(uint4));
+      cudaMalloc(&d_wsc, static_cast<size_t>(kN) * 32 * sizeof(__nv_bfloat16));
+      cudaMalloc(&d_out, static_cast<size_t>(8) * kN * sizeof(__nv_bfloat16));
+      cudaMemset(d_xi8, 1, 8 * kK);
+      cudaMemset(d_xsc, 0, 8 * sizeof(float));
+      cudaMemset(d_wq4, 0x55, static_cast<size_t>(kN) * 64 * sizeof(uint4));
+      cudaMemset(d_wsc, 0,
+                 static_cast<size_t>(kN) * 32 * sizeof(__nv_bfloat16));
+      Qwen4Int4G64Weights w{kN, kK, d_wq4, d_wsc};
+      const double bytes =
+          static_cast<double>(kN) * kK / 2.0 + static_cast<double>(kN) * 32 * 2;
+      for (int m : {1, 6, 7}) {
+        for (int i = 0; i < 10; ++i)
+          launch_qwen4_int4_g64_gemv(d_xi8, d_xsc, d_out, w, nullptr, m);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        cudaEventRecord(e0);
+        for (int i = 0; i < 40; ++i)
+          launch_qwen4_int4_g64_gemv(d_xi8, d_xsc, d_out, w, nullptr, m);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        const double us = ms * 1000.0 / 40.0;
+        const double gbs = bytes / (us * 1e-6) / 1e9;
+        std::printf("int4_g64_gemv (N=%d K=%d M=%d): %6.2f us | %5.1f GB/s "
+                    "(%.1f%% of 760 GB/s peak, roofline %.1f us)\n",
+                    kN, kK, m, us, gbs, 100.0 * gbs / 760.0,
+                    bytes / 760e9 * 1e6);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+      }
+      cudaFree(d_xi8);
+      cudaFree(d_xsc);
+      cudaFree(d_wq4);
+      cudaFree(d_wsc);
+      cudaFree(d_out);
+      return 0;
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
@@ -393,9 +450,15 @@ int main(int argc, char **argv) {
     } else if (decode_profile == "b1k5") {
       prof_B = 1;
       prof_K = 5;
+    } else if (decode_profile == "b1k7") {
+      prof_B = 1;
+      prof_K = 7;
     } else if (decode_profile == "b2k2") {
       prof_B = 2;
       prof_K = 2;
+    } else if (decode_profile == "b2k3") {
+      prof_B = 2;
+      prof_K = 3;
     } else if (decode_profile == "b4k1") {
       prof_B = 4;
       prof_K = 1;
@@ -495,7 +558,9 @@ int main(int argc, char **argv) {
                 mp.host_prefix_kv_pages, mp.host_prefix_snapshots);
 
     auto run_prefill_and_release = [&](const std::vector<int32_t> &toks,
-                                       int32_t &first_tok, Qwen4StepStats &ps) {
+                                       int32_t &first_tok, Qwen4StepStats &ps,
+                                       std::vector<int32_t> *dec_out = nullptr,
+                                       double *al_out = nullptr) {
       int32_t sid = 0;
       auto r = engine.acquire_slot(sid);
       if (!r.is_ok()) {
@@ -508,6 +573,32 @@ int main(int argc, char **argv) {
       if (!r.is_ok()) {
         std::fprintf(stderr, "prefill failed: %s\n", r.message.c_str());
         std::exit(1);
+      }
+      if (dec_out != nullptr && engine.has_mtp()) {
+        dec_out->clear();
+        dec_out->push_back(first_tok);
+        const int32_t k_test = engine.has_dflash2() ? 7 : 3;
+        int32_t steps = 0;
+        int32_t emitted = 0;
+        while (static_cast<int32_t>(dec_out->size()) < 32 && steps < 16) {
+          std::vector<int32_t> acc;
+          Qwen4StepStats ds{};
+          auto dr = engine.mtp_step(k_test, 0.0f, acc, &ds, sid);
+          if (!dr.is_ok()) {
+            std::fprintf(stderr, "offload mtp_step failed: %s\n",
+                         dr.message.c_str());
+            std::exit(1);
+          }
+          for (int32_t t : acc)
+            dec_out->push_back(t);
+          emitted += ds.tokens_emitted;
+          ++steps;
+          if (ds.hit_eos)
+            break;
+        }
+        if (al_out != nullptr) {
+          *al_out = steps > 0 ? static_cast<double>(emitted) / steps : 0.0;
+        }
       }
       engine.release_slot(sid);
     };
@@ -528,11 +619,33 @@ int main(int argc, char **argv) {
     //    if enabled.
     int32_t tok_cold = -1;
     Qwen4StepStats ps_a_cold{};
+    std::vector<int32_t> dec_cold, dec_gpu_hit, dec_host_hit;
+    double al_cold = 0.0, al_gpu_hit = 0.0, al_host_hit = 0.0;
     const auto t_a0 = std::chrono::steady_clock::now();
-    run_prefill_and_release(seq_a, tok_cold, ps_a_cold);
+    run_prefill_and_release(seq_a, tok_cold, ps_a_cold,
+                            engine.has_dflash2() ? &dec_cold : nullptr,
+                            engine.has_dflash2() ? &al_cold : nullptr);
     const double wall_a_cold = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - t_a0)
                                    .count();
+
+    if (engine.has_dflash2()) {
+      // 1b. Immediate Tier-1 GPU Hit on A to verify GPU-tier ring restore.
+      int32_t tok_gpu = -1;
+      Qwen4StepStats ps_gpu{};
+      run_prefill_and_release(seq_a, tok_gpu, ps_gpu, &dec_gpu_hit,
+                              &al_gpu_hit);
+      size_t n_eq = 0;
+      const size_t n_cmp = std::min(dec_cold.size(), dec_gpu_hit.size());
+      for (size_t i = 0; i < n_cmp; ++i) {
+        if (dec_cold[i] == dec_gpu_hit[i])
+          ++n_eq;
+      }
+      std::printf("[1b] GPUHit A (DFlash2):   cached=%d | tok0=%d (match=%d) | "
+                  "decode_eq=%zu/%zu | AL=%.2f (cold=%.2f)\n",
+                  ps_gpu.cached_tokens, tok_gpu, (tok_gpu == tok_cold) ? 1 : 0,
+                  n_eq, n_cmp, al_gpu_hit, al_cold);
+    }
 
     // 2. Eviction Pressure: Prefill B then C -> evicts A's GPU snapshot & all
     //    pages D2H to Tier-2 Host RAM!
@@ -551,11 +664,24 @@ int main(int argc, char **argv) {
     int32_t tok_host_hit = -1;
     Qwen4StepStats ps_a_hit{};
     const auto t_hit0 = std::chrono::steady_clock::now();
-    run_prefill_and_release(seq_a, tok_host_hit, ps_a_hit);
+    run_prefill_and_release(seq_a, tok_host_hit, ps_a_hit,
+                            engine.has_dflash2() ? &dec_host_hit : nullptr,
+                            engine.has_dflash2() ? &al_host_hit : nullptr);
     const double wall_a_hit = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t_hit0)
                                   .count();
     const auto st_after_hit = engine.prefix_cache_stats();
+    if (engine.has_dflash2()) {
+      size_t n_eq = 0;
+      const size_t n_cmp = std::min(dec_cold.size(), dec_host_hit.size());
+      for (size_t i = 0; i < n_cmp; ++i) {
+        if (dec_cold[i] == dec_host_hit[i])
+          ++n_eq;
+      }
+      std::printf("[3b] HostHit A (DFlash2):  decode_eq=%zu/%zu | AL=%.2f "
+                  "(cold=%.2f)\n",
+                  n_eq, n_cmp, al_host_hit, al_cold);
+    }
 
     // 4. Repeat Host Hit (evict with B again, then hit A a 2nd time for steady
     //    state comparison!)

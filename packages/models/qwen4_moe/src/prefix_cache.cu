@@ -619,6 +619,9 @@ struct RankCacheStorage {
   uint8_t *rec_pool_base = nullptr;
   size_t rec_slot_bytes = 0;
   size_t rec_meta_off = 0;
+  size_t rec_dflash2_off = 0;
+  size_t dflash2_kv_bytes = 0;
+  std::vector<uint8_t *> slot_dflash2_rings;
   size_t full_kv_page_bytes = 0;
   size_t layer_page_size = 0;
   int32_t max_host_kv_pages = 0;
@@ -1356,7 +1359,7 @@ struct Qwen4PrefixCache::Impl {
 
       // Stage 0: Copy ONLY Meta + 1 COW tail page (~275 KiB -> 22 us H2D!) so
       // compute can begin Layer 0 after < 0.3 ms!
-      const size_t tail_bytes = rs.rec_slot_bytes - rs.rec_meta_off;
+      const size_t tail_bytes = rs.rec_dflash2_off - rs.rec_meta_off;
       EDGENG_CUDA_CHECK(cudaMemcpyAsync(gpu_rec + rs.rec_meta_off,
                                         host_rec + rs.rec_meta_off, tail_bytes,
                                         cudaMemcpyHostToDevice, hs));
@@ -1395,6 +1398,16 @@ struct Qwen4PrefixCache::Impl {
           EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_attn_evts[stg], hs));
         }
       }
+      if (rs.dflash2_kv_bytes > 0 &&
+          rs.slot_dflash2_rings[static_cast<size_t>(slot_id)] != nullptr) {
+        EDGENG_CUDA_CHECK(cudaMemcpyAsync(
+            gpu_rec + rs.rec_dflash2_off, host_rec + rs.rec_dflash2_off,
+            rs.dflash2_kv_bytes, cudaMemcpyHostToDevice, hs));
+        EDGENG_CUDA_CHECK(
+            cudaMemcpyAsync(rs.slot_dflash2_rings[static_cast<size_t>(slot_id)],
+                            gpu_rec + rs.rec_dflash2_off, rs.dflash2_kv_bytes,
+                            cudaMemcpyDeviceToDevice, hs));
+      }
     } else {
       // GDN snapshot is already GPU-resident (~50 us VRAM unpack), only missing
       // KV pages need H2D streaming!
@@ -1415,6 +1428,13 @@ struct Qwen4PrefixCache::Impl {
             return st;
         }
         EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_attn_evts[l], hs));
+      }
+      if (rs.dflash2_kv_bytes > 0 &&
+          rs.slot_dflash2_rings[static_cast<size_t>(slot_id)] != nullptr) {
+        EDGENG_CUDA_CHECK(
+            cudaMemcpyAsync(rs.slot_dflash2_rings[static_cast<size_t>(slot_id)],
+                            gpu_rec + rs.rec_dflash2_off, rs.dflash2_kv_bytes,
+                            cudaMemcpyDeviceToDevice, hs));
       }
     }
 
@@ -1520,11 +1540,23 @@ Status Qwen4PrefixCache::init_multi_slot(
     stg->device_id = rp.device_id;
     stg->has_mtp = rp.has_mtp;
     stg->max_host_kv_pages = cfg_.max_host_kv_pages;
+    stg->dflash2_kv_bytes = rp.dflash2_kv_bytes;
     stg->slot_tbls.resize(slots.size());
+    stg->slot_dflash2_rings.resize(slots.size(), nullptr);
     for (size_t s = 0; s < slots.size(); ++s) {
       auto st = build_table(slots[s], stg->slot_tbls[s]);
       if (!st.is_ok())
         return st;
+      if (stg->dflash2_kv_bytes > 0) {
+        if (slots[s].dflash2_kv_ring == nullptr ||
+            slots[s].dflash2_kv_bytes != stg->dflash2_kv_bytes) {
+          return Status::error(-1,
+                               "Inconsistent DFlash2 KV ring pointer/size in "
+                               "PrefixCache init");
+        }
+        stg->slot_dflash2_rings[s] =
+            reinterpret_cast<uint8_t *>(slots[s].dflash2_kv_ring);
+      }
     }
     const auto &tbl = stg->slot_tbls[0];
 
@@ -1565,7 +1597,9 @@ Status Qwen4PrefixCache::init_multi_slot(
                                 static_cast<size_t>(tbl.num_attn_layers) *
                                     kMaxRingRem * kRingRowStride +
                                 full_kv_page_bytes;
-    stg->rec_slot_bytes = (raw_rec_slot + 255ULL) & ~255ULL;
+    stg->rec_dflash2_off = (raw_rec_slot + 255ULL) & ~255ULL;
+    stg->rec_slot_bytes =
+        (stg->rec_dflash2_off + stg->dflash2_kv_bytes + 255ULL) & ~255ULL;
 
     size_t gpu_snap_bytes = 0;
     if (cfg_.max_gpu_entries > 0) {
@@ -2008,6 +2042,13 @@ Status Qwen4PrefixCache::restore_rank(int rank, int32_t entry_id,
                                                    e.mtp_len, tail_logical_page,
                                                    tail_phys_page, rs.has_mtp);
   EDGENG_CUDA_CHECK(cudaGetLastError());
+  if (rs.dflash2_kv_bytes > 0 &&
+      rs.slot_dflash2_rings[static_cast<size_t>(slot_id)] != nullptr) {
+    EDGENG_CUDA_CHECK(
+        cudaMemcpyAsync(rs.slot_dflash2_rings[static_cast<size_t>(slot_id)],
+                        rec_slot + rs.rec_dflash2_off, rs.dflash2_kv_bytes,
+                        cudaMemcpyDeviceToDevice, stream));
+  }
   return Status::ok();
 }
 
@@ -2161,6 +2202,13 @@ Status Qwen4PrefixCache::save_rank(int rank, int32_t entry_id,
           tbl, rec_slot, e.num_tokens, e.mtp_len, tail_logical_page,
           e.tail_phys_page_on_save, rs.has_mtp);
   EDGENG_CUDA_CHECK(cudaGetLastError());
+  if (rs.dflash2_kv_bytes > 0 &&
+      rs.slot_dflash2_rings[static_cast<size_t>(slot_id)] != nullptr) {
+    EDGENG_CUDA_CHECK(
+        cudaMemcpyAsync(rec_slot + rs.rec_dflash2_off,
+                        rs.slot_dflash2_rings[static_cast<size_t>(slot_id)],
+                        rs.dflash2_kv_bytes, cudaMemcpyDeviceToDevice, stream));
+  }
   // Record stream event so proactive background D2H on `d2h_stream` waits in
   // hardware for this VRAM snapshot save without blocking the host CPU!
   EDGENG_CUDA_CHECK(cudaEventRecord(rs.save_ready_evt, stream));

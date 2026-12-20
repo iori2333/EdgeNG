@@ -1,5 +1,6 @@
 add_library(edgeng_model_qwen4_moe SHARED
   src/config.cpp
+  src/dflash2.cu
   src/ple_host_table.cpp
   src/prefix_cache.cu
   src/qwen4_ops.cu

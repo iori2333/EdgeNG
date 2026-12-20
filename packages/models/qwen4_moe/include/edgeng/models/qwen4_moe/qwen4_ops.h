@@ -196,13 +196,13 @@ Status launch_qwen4_select_row(const __nv_bfloat16 *src, __nv_bfloat16 *dst,
                                const int32_t *d_num_accept, int32_t static_row,
                                int32_t row_elems, cudaStream_t stream);
 
-// Per-64-group symmetric INT4 weight view (used exclusively for fast MTP Draft
+// Per-64-group symmetric INT4 weight view (used exclusively for fast Draft
 // lm_head while Main 40L Verify retains exact W8A8 lm_head).
-// Layout for K=2048 (32 groups of 64):
-//   w_q4:     [N, 2, 32] uint4 (512B-coalesced across 32 warp lanes; biased +8)
-//   w_scales: [N, 32] BF16     (per-group dequant scale = max(|g|) / 7.0f)
+// Tensor-Core mma.sync.m16n8k32.s32.u8.s8.s32 layout for K=2048 (32 groups):
+//   w_q4:     [N/16, 32, 32] uint4 (512B-coalesced/warp; biased +8 nibbles)
+//   w_scales: [N/16, 32, 16] BF16  (per-group dequant scale = max(|g|) / 7.0f)
 struct Qwen4Int4G64Weights {
-  int32_t out_features = 0; // N
+  int32_t out_features = 0; // N (multiple of 16)
   int32_t in_features = 0;  // K = 2048
   uint4 *w_q4 = nullptr;
   __nv_bfloat16 *w_scales = nullptr;
@@ -213,7 +213,7 @@ Status quantize_bf16_weights_int4_g64(const __nv_bfloat16 *w_bf16,
                                       __nv_bfloat16 *w_scales_out, int32_t N,
                                       int32_t K, cudaStream_t stream);
 
-// Small-batch (M=1..4) Roofline-bound INT4-G64 GEMV for MTP Draft lm_head.
+// Small-batch (M=1..8) Roofline-bound INT8 TC INT4-G64 GEMV for Draft lm_head.
 Status launch_qwen4_int4_g64_gemv(const int8_t *x_int8, const float *x_scales,
                                   __nv_bfloat16 *out_bf16,
                                   const Qwen4Int4G64Weights &w,

@@ -114,8 +114,13 @@ public:
     }
 
     // Stream in row chunks if larger than staging buffer (e.g. lm_head 124K).
-    const int32_t max_rows =
+    // Align chunk size down to a multiple of 16 when quantizing INT4-G64 TC
+    // tiles (`[N/16, 32, 32]` uint4).
+    int32_t max_rows =
         std::max<int32_t>(1, static_cast<int32_t>(d_bf16_cap_ / K));
+    if (opt_i4_out != nullptr && K == 2048 && max_rows >= 16) {
+      max_rows &= ~15;
+    }
     for (int32_t r0 = 0; r0 < N; r0 += max_rows) {
       const int32_t chunk_n = std::min(max_rows, N - r0);
       const size_t elems = static_cast<size_t>(chunk_n) * K;
@@ -462,7 +467,7 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
                                const Qwen4Config &cfg, int32_t rank,
                                int32_t world_size, int32_t device_id,
                                StaticArena &weight_arena, Qwen4RankWeights &out,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, bool load_builtin_mtp) {
   if (world_size <= 0 || rank < 0 || rank >= world_size ||
       (cfg.num_experts % world_size) != 0 ||
       (cfg.num_key_value_heads % world_size) != 0 ||
@@ -693,8 +698,9 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
   if (!st.is_ok())
     return st;
 
-  // 6. Optional 1-layer MTP weights (mtp.*).
-  if (archive.has("mtp.fc_embedding.weight")) {
+  // 6. Optional 1-layer MTP weights (mtp.*). Skipped when external DFlash2
+  // drafter is enabled, freeing ~0.42 GB/GPU.
+  if (load_builtin_mtp && archive.has("mtp.fc_embedding.weight")) {
     out.mtp.present = true;
     st = loader.load_bf16_tensor(archive, "mtp.pre_fc_norm_embedding.weight", H,
                                  out.mtp.pre_fc_norm_emb_w);

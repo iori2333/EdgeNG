@@ -87,6 +87,21 @@ class Qwen4ModelCodec(BaseModelCodec):
             default=0,
             help="Override GPU prefix GDN snapshot count (0 = auto-size, default up to 8)",
         )
+        group.add_argument(
+            "--draft-model-dir",
+            default="",
+            help="Path to local DFlash2 draft model checkpoint directory (enables block-diffusion drafting)",
+        )
+        group.add_argument(
+            "--qwen4-dflash-bf16",
+            action="store_true",
+            help="Use BF16 cuBLAS instead of W8A8 INT8 for DFlash2 draft backbone",
+        )
+        group.add_argument(
+            "--qwen4-dflash-w8a8-head",
+            action="store_true",
+            help="Use W8A8 instead of INT4-G64 LMHead for DFlash2 draft logits",
+        )
 
     @classmethod
     def extract_model_options(cls, args: argparse.Namespace) -> dict[str, str]:
@@ -104,7 +119,19 @@ class Qwen4ModelCodec(BaseModelCodec):
         gpu_snapshots = int(getattr(args, "qwen4_gpu_snapshots", 0) or 0)
         if gpu_snapshots > 0:
             opts["gpu_snapshots"] = str(gpu_snapshots)
+        draft_dir = str(getattr(args, "draft_model_dir", "") or "").strip()
+        if draft_dir:
+            opts["draft_model_dir"] = str(Path(draft_dir).resolve())
+        if getattr(args, "qwen4_dflash_bf16", False):
+            opts["dflash_bf16"] = "true"
+        if getattr(args, "qwen4_dflash_w8a8_head", False):
+            opts["dflash_w8a8_head"] = "true"
         return opts
+
+    @classmethod
+    def default_mtp_k(cls, model_options: dict[str, str]) -> int:
+        """Use K=7 when DFlash2 block-diffusion drafting is configured, else K=3."""
+        return 7 if str(model_options.get("draft_model_dir", "")).strip() else 3
 
     @classmethod
     def estimate_memory_plan(
@@ -146,8 +173,28 @@ class Qwen4ModelCodec(BaseModelCodec):
         num_attn = sum(1 for lt in layer_types if lt != "linear_attention")
         if num_gdn == 0 and num_attn == 0:
             num_gdn, num_attn = 30, 10
-        has_mtp = bool(enable_mtp and int(tc.get("mtp_num_hidden_layers", 1)) > 0)
-        total_kv_layers = num_attn + (1 if has_mtp else 0)
+        draft_dir = str(model_options.get("draft_model_dir", "")).strip()
+        use_dflash2 = bool(enable_mtp and draft_dir)
+        has_builtin_mtp = bool(
+            not use_dflash2 and enable_mtp and int(tc.get("mtp_num_hidden_layers", 1)) > 0
+        )
+        total_kv_layers = num_attn + (1 if has_builtin_mtp else 0)
+
+        dflash2_ring_bytes = 0
+        if use_dflash2:
+            df_layers, df_win, df_hkv, df_hd = 5, 2048, 2, 128
+            df_cfg_path = Path(draft_dir) / "config.json"
+            if df_cfg_path.is_file():
+                try:
+                    dc = json.loads(df_cfg_path.read_text(encoding="utf-8"))
+                    df_layers = int(dc.get("num_hidden_layers", df_layers))
+                    df_win = int(dc.get("sliding_window", df_win))
+                    df_hkv = int(dc.get("num_key_value_heads", df_hkv))
+                    df_hd = int(dc.get("head_dim", df_hd))
+                except Exception:
+                    pass
+            df_hkv_l = max(1, df_hkv // world)
+            dflash2_ring_bytes = df_layers * 2 * df_win * df_hkv_l * df_hd * 2
 
         hk_l = int(tc.get("linear_num_key_heads", 16)) // world
         hv_l = int(tc.get("linear_num_value_heads", 32)) // world
@@ -222,7 +269,8 @@ class Qwen4ModelCodec(BaseModelCodec):
             + total_kv_layers * 3 * (128 * 4 + 3 * 4)
             + prefix_kv_page_bytes
         )
-        prefix_rec_snap_bytes = (raw_rec_snap + 255) & ~255
+        rec_dflash2_off = (raw_rec_snap + 255) & ~255
+        prefix_rec_snap_bytes = (rec_dflash2_off + dflash2_ring_bytes + 255) & ~255
 
         # Tier-2 Pinned Host KV Pool sizing (independent of GPU max_seq_len).
         host_snaps = 0

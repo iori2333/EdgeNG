@@ -531,12 +531,43 @@ def test_cli_size_parsers_and_plugin_options():
     assert mt == "qwen4_moe"
     assert codec_cls is not None
     assert args.max_vram == "18G,18G"
+    assert args.mtp_k == 3
     assert opts == {
         "prefault_host_tables": "false",
         "force_fp32_gdn_verify": "true",
         "gpu_snapshots": "12",
         "mtp_pos_offset": "2",
     }
+
+    # Passing --draft-model-dir resolves default_mtp_k=7 and DFlash2 model_options.
+    args_df, mt_df, _, opts_df = parse_serve_args(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--draft-model-dir",
+            MODEL_DIR,
+            "--qwen4-dflash-bf16",
+            "--qwen4-dflash-w8a8-head",
+        ]
+    )
+    assert mt_df == "qwen4_moe"
+    assert args_df.mtp_k == 7
+    assert opts_df["draft_model_dir"] == str(Path(MODEL_DIR).resolve())
+    assert opts_df["dflash_bf16"] == "true"
+    assert opts_df["dflash_w8a8_head"] == "true"
+
+    # Explicit --mtp-k overrides plugin default even when --draft-model-dir is set.
+    args_df_k5, _, _, _ = parse_serve_args(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--draft-model-dir",
+            MODEL_DIR,
+            "--mtp-k",
+            "5",
+        ]
+    )
+    assert args_df_k5.mtp_k == 5
 
 
 def test_cli_inspect_memory_plan_and_fail_fast(capsys):
@@ -602,6 +633,27 @@ def test_cli_inspect_memory_plan_and_fail_fast(capsys):
     assert rc_nopfx == 0
     plan_nopfx = json.loads(capsys.readouterr().out)["plan"]
     assert plan4["effective_max_seq_len"] >= int(plan_nopfx["effective_max_seq_len"] * 0.90)
+
+    # DFlash2 mode drops the built-in 11th MTP KV layer -> more unified GPU KV pages!
+    rc_dflash = _run_inspect(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--draft-model-dir",
+            MODEL_DIR,
+            "--max-vram",
+            "18G",
+            "--host-kv-cache-size",
+            "8G",
+            "--max-batch-size",
+            "4",
+            "--json",
+        ]
+    )
+    assert rc_dflash == 0
+    plan_df = json.loads(capsys.readouterr().out)["plan"]
+    assert plan_df is not None and plan_df["ok"] is True
+    assert plan_df["gpu_total_kv_pages"] > plan4["gpu_total_kv_pages"]
 
     rc_fail = _run_inspect(
         [

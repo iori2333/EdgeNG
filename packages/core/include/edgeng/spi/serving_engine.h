@@ -204,6 +204,9 @@ public:
   virtual int32_t think_open_token_id() const { return -1; }
   virtual int32_t think_close_token_id() const { return -1; }
   virtual int32_t default_mtp_k() const = 0;
+  virtual int32_t max_mtp_k_for_batch(int32_t batch_size) const {
+    return (batch_size <= 1) ? 7 : ((batch_size == 2) ? 2 : 1);
+  }
   virtual bool has_mtp() const = 0;
   virtual bool has_vision() const = 0;
   virtual bool has_prefix_cache() const { return false; }

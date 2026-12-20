@@ -1426,7 +1426,7 @@ bool test_prefix_cache(std::mt19937 &rng) {
 }
 
 bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
-  constexpr int32_t N = 2048, K = 2048, M = 4;
+  constexpr int32_t N = 2048, K = 2048, M = 7;
   auto h_x = rand_bf16(M * K, 1.0f, rng);
   auto h_w = rand_bf16(N * K, 0.1f, rng);
   auto *d_x = gpu_alloc_copy(h_x);
@@ -1494,7 +1494,7 @@ bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
       got_kvl[0] == 16 && got_kvl[1] == 32 && got_sm[0] == 20 * 16 + 0 &&
       got_sm[1] == 70 * 16 + 0 && got_dt[0] == 17 && got_dt[2] == 42;
 
-  std::printf("[Test 8] Batched INT4-G64 (M=4 bit-exact=%d) & UVA DraftPrep "
+  std::printf("[Test 8] Batched INT4-G64 (M=7 bit-exact=%d) & UVA DraftPrep "
               "(exact=%d)\n",
               ok_i4, ok_uva);
 

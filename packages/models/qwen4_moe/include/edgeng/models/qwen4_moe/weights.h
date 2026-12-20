@@ -122,6 +122,7 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
                                const Qwen4Config &cfg, int32_t rank,
                                int32_t world_size, int32_t device_id,
                                StaticArena &weight_arena, Qwen4RankWeights &out,
-                               cudaStream_t stream);
+                               cudaStream_t stream,
+                               bool load_builtin_mtp = true);
 
 } // namespace edgeng::models::qwen4_moe

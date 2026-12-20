@@ -187,6 +187,30 @@ copy_strided_qkv_rows_kernel(const __nv_bfloat16 *__restrict__ src,
   }
 }
 
+// Populates `verify_embed_dev [B * W, H]` directly on GPU from pinned Host UVA
+// `embed_tokens [V, H]` using `[d_anchor_tokens[b], d_draft_tokens[b*K..]]`.
+__global__ void dflash2_fill_verify_embeds_kernel(
+    const uint16_t *__restrict__ d_embed_uva,
+    const int32_t *__restrict__ d_anchor_tokens,
+    const int32_t *__restrict__ d_draft_tokens, int32_t W, int32_t H,
+    __nv_bfloat16 *__restrict__ verify_embed_dev) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  const int32_t b = row / W;
+  const int32_t j = row - b * W;
+  const int32_t K = W - 1;
+  const int32_t tok =
+      (j == 0) ? d_anchor_tokens[b] : d_draft_tokens[b * K + (j - 1)];
+  const int32_t vec_h = H >> 3;
+  const auto *src = reinterpret_cast<const uint4 *>(
+      d_embed_uva + static_cast<size_t>(tok) * H);
+  auto *dst = reinterpret_cast<uint4 *>(verify_embed_dev +
+                                        static_cast<size_t>(row) * H);
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < vec_h;
+       i += static_cast<int32_t>(blockDim.x)) {
+    dst[i] = src[i];
+  }
+}
+
 struct DualRankPacketExchange {
   PacketExchangeSlot *h_slots = nullptr;
   std::array<PacketExchangeSlot *, 2> dev_slots = {nullptr, nullptr};
@@ -400,10 +424,14 @@ struct RankRuntime {
   GdnConfig gdn_cfg;
   SparseAttnConfig attn_cfg;
 
+  // Optional external DFlash2 parallel draft runtime.
+  DFlash2RankRuntime dflash2;
+
   ~RankRuntime() { release(); }
 
   void release() {
     graph_pool.clear();
+    dflash2.destroy();
     if (h_embed_pin)
       cudaFreeHost(h_embed_pin);
     if (h_ple_pin)
@@ -523,6 +551,8 @@ bool parse_bool_opt(const std::string &v, bool &out) {
 // ============================================================================
 struct Qwen4DualGpuEngine::Impl {
   SafetensorsArchive archive;
+  SafetensorsArchive dflash_archive;
+  DFlash2HostCodebooks dflash_codebooks;
   Qwen4HostTables host_tables;
   Qwen4VisionEncoder vision_encoder;
   Qwen4PrefixCache prefix_cache;
@@ -531,8 +561,27 @@ struct Qwen4DualGpuEngine::Impl {
   std::vector<std::unique_ptr<RankRuntime>> ranks;
   uint16_t *h_embed_uva = nullptr; // Pinned UVA copy of embed_tokens (~970 MiB)
 
+  static Status dflash2_exchange_trampoline(void *ctx,
+                                            const LocalTopKPacket *local_pkts,
+                                            LocalTopKPacket *out_rank0,
+                                            LocalTopKPacket *out_rank1,
+                                            int32_t num_tokens, int32_t rank,
+                                            cudaStream_t stream) {
+    auto *ex = static_cast<DualRankPacketExchange *>(ctx);
+    return ex->exchange(local_pkts, out_rank0, out_rank1, num_tokens, rank,
+                        stream);
+  }
+
+  DFlash2PacketExchanger make_dflash2_exchanger() {
+    DFlash2PacketExchanger ex;
+    ex.ctx = &pkt_exchange;
+    ex.exchange_fn = &Impl::dflash2_exchange_trampoline;
+    return ex;
+  }
+
   ~Impl() {
     prefix_cache.synchronize_async_transfers();
+    dflash_codebooks.release();
     if (h_embed_uva != nullptr) {
       cudaFreeHost(h_embed_uva);
       h_embed_uva = nullptr;
@@ -571,8 +620,11 @@ struct Qwen4DualGpuEngine::Impl {
     const int32_t qgkv_dim = (2 * hq_l + 2 * hkv_l) * cfg.head_dim;
     const int32_t proj_dim = std::max(qkvzab_dim, qgkv_dim);
 
-    // Fixed compute scratch (~205 MiB actual) with generous alignment headroom.
-    constexpr size_t kFixedScratchBytes = 384ULL * 1024 * 1024;
+    // Fixed compute scratch (~205 MiB base + optional ~40 MiB DFlash2) with
+    // generous alignment headroom.
+    const size_t kFixedScratchBytes = ecfg.draft_model_dir.empty()
+                                          ? (384ULL * 1024 * 1024)
+                                          : (432ULL * 1024 * 1024);
     auto &a = rt.scratch_arena;
     auto st = a.init(rt.device_id, kFixedScratchBytes);
     if (!st.is_ok())
@@ -1343,6 +1395,16 @@ struct Qwen4DualGpuEngine::Impl {
       if (!st.is_ok())
         return st;
       pending_mlp_inject = false;
+      if (rt.dflash2.active) {
+        const int32_t tap_idx = rt.dflash2.cfg.tap_index_for_layer(l);
+        if (tap_idx >= 0) {
+          st = launch_dflash2_pack_aux_tap(
+              rt.sub_in_bf16, rt.dflash2.aux_hidden, T, tap_idx,
+              rt.dflash2.cfg.num_taps(), cfg.hidden_size, stream);
+          if (!st.is_ok())
+            return st;
+        }
+      }
 
       // Attention or GDN sublayer (with per-layer hardware wait when async
       // Tier-2 Host H2D prefetch is active on `h2d_stream`!).
@@ -1430,6 +1492,16 @@ struct Qwen4DualGpuEngine::Impl {
         if (!st.is_ok())
           return st;
         pending_mlp_inject = false;
+        if (rt.dflash2.active) {
+          const int32_t tap_idx = rt.dflash2.cfg.tap_index_for_layer(l);
+          if (tap_idx >= 0) {
+            st = launch_dflash2_pack_aux_tap(
+                rt.sub_in_bf16, rt.dflash2.aux_hidden, T, tap_idx,
+                rt.dflash2.cfg.num_taps(), cfg.hidden_size, stream);
+            if (!st.is_ok())
+              return st;
+          }
+        }
 
         if (has_async_wait) {
           if (layer_wait->meta_ready) {
@@ -2272,6 +2344,16 @@ struct Qwen4DualGpuEngine::Impl {
       if (!st.is_ok())
         return st;
       pending_mlp_inject = false;
+      if (rt.dflash2.active) {
+        const int32_t tap_idx = rt.dflash2.cfg.tap_index_for_layer(l);
+        if (tap_idx >= 0) {
+          st = launch_dflash2_pack_aux_tap(
+              rt.sub_in_bf16, rt.dflash2.aux_hidden, T, tap_idx,
+              rt.dflash2.cfg.num_taps(), cfg.hidden_size, stream);
+          if (!st.is_ok())
+            return st;
+        }
+      }
 
       if (lw.type == LayerType::LinearAttention) {
         st = run_gdn_sublayer_batch(rt, lw.gdn, lw.gdn_idx, slot_ids, B, W,
@@ -2339,6 +2421,16 @@ struct Qwen4DualGpuEngine::Impl {
         if (!st.is_ok())
           return st;
         pending_mlp_inject = false;
+        if (rt.dflash2.active) {
+          const int32_t tap_idx = rt.dflash2.cfg.tap_index_for_layer(l);
+          if (tap_idx >= 0) {
+            st = launch_dflash2_pack_aux_tap(
+                rt.sub_in_bf16, rt.dflash2.aux_hidden, T, tap_idx,
+                rt.dflash2.cfg.num_taps(), cfg.hidden_size, stream);
+            if (!st.is_ok())
+              return st;
+          }
+        }
 
         st = run_full_attn_sublayer_batch(
             rt, lw.attn, slot_ids, kv_lens_before, tok_counts.data(), B, T,
@@ -2993,6 +3085,21 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     }
   }
 
+  // 1b. Optional external DFlash2 parallel draft model.
+  use_dflash2_ = false;
+  if (eng_cfg_.enable_mtp && !eng_cfg_.draft_model_dir.empty()) {
+    st = load_dflash2_config(eng_cfg_.draft_model_dir, dflash_cfg_);
+    if (!st.is_ok())
+      return st;
+    st = impl_->dflash_archive.open_dir(eng_cfg_.draft_model_dir);
+    if (!st.is_ok())
+      return st;
+    st = impl_->dflash_codebooks.load(impl_->dflash_archive, dflash_cfg_);
+    if (!st.is_ok())
+      return st;
+    use_dflash2_ = true;
+  }
+
   // 2. Initialize multi-GPU communicator (`pcie_dual`) & packet exchange.
   const int world_size = static_cast<int>(eng_cfg_.device_ids.size());
   if (eng_cfg_.weight_arena_bytes == 0) {
@@ -3033,13 +3140,32 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
 
     r_st = load_qwen4_rank_weights(impl_->archive, model_cfg_, rank, world_size,
                                    dev_id, rt->weight_arena, rt->weights,
-                                   rt->stream);
+                                   rt->stream,
+                                   /*load_builtin_mtp=*/!use_dflash2_);
     if (!r_st.is_ok())
       return r_st;
+
+    if (use_dflash2_) {
+      r_st = load_dflash2_rank_weights(
+          impl_->dflash_archive, dflash_cfg_, rank, world_size, dev_id,
+          eng_cfg_.dflash2_bf16_backbone, rt->weight_arena, rt->dflash2.weights,
+          rt->stream);
+      if (!r_st.is_ok())
+        return r_st;
+    }
 
     r_st = impl_->init_rank_fixed_scratch(*rt, model_cfg_, eng_cfg_);
     if (!r_st.is_ok())
       return r_st;
+
+    if (use_dflash2_) {
+      r_st = rt->dflash2.init_runtime(
+          dflash_cfg_, dev_id, rank, world_size, eng_cfg_.max_batch_slots,
+          eng_cfg_.max_chunk_tokens, eng_cfg_.dflash2_bf16_backbone,
+          eng_cfg_.dflash2_int4_lm_head, rt->scratch_arena, rt->stream);
+      if (!r_st.is_ok())
+        return r_st;
+    }
 
     if (impl_->h_embed_uva != nullptr) {
       uint16_t *dev_emb = nullptr;
@@ -3054,7 +3180,23 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   if (!st.is_ok())
     return st;
 
-  has_mtp_ = eng_cfg_.enable_mtp && impl_->ranks[0]->weights.mtp.present;
+  has_builtin_mtp_ = !use_dflash2_ && eng_cfg_.enable_mtp &&
+                     impl_->ranks[0]->weights.mtp.present;
+  has_mtp_ = use_dflash2_ || has_builtin_mtp_;
+  if (use_dflash2_) {
+    std::fprintf(
+        stderr,
+        "[EdgeNG] DFlash2 Draft Enabled: layers=%d block_size=%d "
+        "sliding_window=%d backbone=%s lm_head=%s taps=%d "
+        "ring_kv=%.1f MiB/slot/GPU codebooks=HostUVA\n",
+        dflash_cfg_.num_hidden_layers, dflash_cfg_.block_size,
+        dflash_cfg_.sliding_window,
+        eng_cfg_.dflash2_bf16_backbone ? "BF16" : "W8A8",
+        eng_cfg_.dflash2_int4_lm_head ? "INT4-G64" : "W8A8",
+        dflash_cfg_.num_taps(),
+        static_cast<double>(dflash2_slot_kv_bytes(dflash_cfg_, world_size)) /
+            (1024.0 * 1024.0));
+  }
   has_vision_ = false;
   if (eng_cfg_.enable_vision) {
     st = load_qwen4_vision_config(eng_cfg_.model_dir, vision_cfg_);
@@ -3138,7 +3280,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     else
       ++num_attn;
   }
-  const int32_t total_kv_layers = num_attn + (has_mtp_ ? 1 : 0);
+  const int32_t total_kv_layers = num_attn + (has_builtin_mtp_ ? 1 : 0);
 
   const size_t gdn_per_slot =
       static_cast<size_t>(num_gdn) *
@@ -3175,7 +3317,10 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   const size_t prefix_kv_page_bytes =
       static_cast<size_t>(total_kv_layers) * layer_page_aligned;
 
-  // Per-snapshot GDN recurrent + conv + PLE + last_hc + rings + 1 tail page.
+  // Per-snapshot GDN recurrent + conv + PLE + last_hc + rings + 1 tail page
+  // (+ fixed 5 MiB DFlash2 sliding KV ring when DFlash2 is enabled).
+  const size_t dflash2_ring_bytes =
+      use_dflash2_ ? dflash2_slot_kv_bytes(dflash_cfg_, world_size) : 0ULL;
   const size_t raw_rec_snap =
       static_cast<size_t>(num_gdn) *
           (static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float) +
@@ -3184,7 +3329,9 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
       static_cast<size_t>(total_kv_layers) * 3ULL *
           (128ULL * sizeof(float) + 3ULL * sizeof(int32_t)) +
       prefix_kv_page_bytes;
-  const size_t prefix_rec_snap_bytes = (raw_rec_snap + 255ULL) & ~255ULL;
+  const size_t rec_dflash2_off = (raw_rec_snap + 255ULL) & ~255ULL;
+  const size_t prefix_rec_snap_bytes =
+      (rec_dflash2_off + dflash2_ring_bytes + 255ULL) & ~255ULL;
 
   // Tier-2 Pinned Host RAM KV Pool sizing (independent of GPU max_seq_len!).
   int32_t plan_host_snaps = 0;
@@ -3367,7 +3514,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     CudaDeviceGuard guard(dev_id);
     auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
     return impl_->init_rank_kv_pool(rt, model_cfg_, eng_cfg_, total_gpu_pages,
-                                    max_logical_pages, has_mtp_);
+                                    max_logical_pages, has_builtin_mtp_);
   });
   if (!st.is_ok())
     return st;
@@ -3392,7 +3539,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
             rt.gdn_cfg.head_dim;
         p.attn_hkv_local = rt.attn_cfg.num_kv_heads;
         p.attn_head_dim = model_cfg_.head_dim;
-        p.has_mtp = has_mtp_;
+        p.has_mtp = has_builtin_mtp_;
         p.gdn_states = sl.gdn_states;
         p.gdn_convs = sl.gdn_convs;
         p.ple_conv_state = sl.ple_conv_state;
@@ -3407,7 +3554,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
           p.k_raw_ring.push_back(kv_slot.k_raw_ring);
           p.k_pos_ring.push_back(kv_slot.k_pos_ring);
         }
-        if (has_mtp_) {
+        if (has_builtin_mtp_) {
           p.k_cache.push_back(sl.mtp_kv.kv.k_cache);
           p.v_cache.push_back(sl.mtp_kv.kv.v_cache);
           p.k_scales.push_back(sl.mtp_kv.kv.k_scales);
@@ -3418,6 +3565,10 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
           p.k_pos_ring.push_back(sl.mtp_kv.k_pos_ring);
         }
         p.num_attn_layers = static_cast<int32_t>(p.k_cache.size());
+        if (use_dflash2_ && rt.dflash2.active) {
+          p.dflash2_kv_ring = rt.dflash2.slot_kv_rings[s];
+          p.dflash2_kv_bytes = rt.dflash2.slot_kv_bytes;
+        }
         rptrs[static_cast<size_t>(r)].push_back(std::move(p));
       }
     }
@@ -3520,15 +3671,18 @@ Status Qwen4DualGpuEngine::warmup(int32_t default_mtp_k) {
   //    - Dense buckets: 256 (short prompts <=256) and 512 (257..512)
   //    - Sparse buckets: 4K, 8K, 16K (covering typical 2K..16K agent prompts)
   int32_t graphs_warmed = 0;
+  const int32_t max_spec_k =
+      use_dflash2_ ? std::min(eng_cfg_.max_mtp_k, dflash_cfg_.block_size - 1)
+                   : eng_cfg_.max_mtp_k;
   const int32_t warm_k =
-      has_mtp_ ? std::clamp(default_mtp_k, 0, eng_cfg_.max_mtp_k) : 0;
+      has_mtp_ ? std::clamp(default_mtp_k, 0, max_spec_k) : 0;
   if (eng_cfg_.use_cuda_graph) {
     auto &sl = slots_[0];
     int32_t next_tok = -1;
     // Short-prompt dense bucket (code 1: <= 256 tokens): K=0 and K=warm_k.
     if (warm_prefill >= 64) {
       sl.main_kv_len = 64;
-      sl.mtp_kv_len = has_mtp_ ? 63 : 0;
+      sl.mtp_kv_len = has_builtin_mtp_ ? 63 : 0;
       sl.next_text_pos = 64;
       sl.mrope_pos_delta = 0;
       sl.pending_tok = 1;
@@ -3552,7 +3706,7 @@ Status Qwen4DualGpuEngine::warmup(int32_t default_mtp_k) {
       // Medium-prompt dense bucket (code 2: 257..512 tokens) when pref >= 320.
       if (warm_prefill >= 320) {
         sl.main_kv_len = 320;
-        sl.mtp_kv_len = 319;
+        sl.mtp_kv_len = has_builtin_mtp_ ? 319 : 0;
         sl.next_text_pos = 320;
         sl.mrope_pos_delta = 0;
         sl.pending_tok = 1;
@@ -3614,7 +3768,7 @@ Status Qwen4DualGpuEngine::warmup(int32_t default_mtp_k) {
           EDGENG_CUDA_CHECK(
               cudaMemsetAsync(akv.k_comp_scale, 0, kc_sc_bytes, rt.stream));
         }
-        if (has_mtp_ && rsl.mtp_kv.kv.k_scales != nullptr) {
+        if (has_builtin_mtp_ && rsl.mtp_kv.kv.k_scales != nullptr) {
           EDGENG_CUDA_CHECK(
               cudaMemsetAsync(rsl.mtp_kv.kv.k_scales, 0, sc_bytes, rt.stream));
           EDGENG_CUDA_CHECK(
@@ -3631,7 +3785,7 @@ Status Qwen4DualGpuEngine::warmup(int32_t default_mtp_k) {
 
       for (int32_t tkv : active_targets) {
         sl.main_kv_len = tkv;
-        sl.mtp_kv_len = has_mtp_ ? (tkv - 1) : 0;
+        sl.mtp_kv_len = has_builtin_mtp_ ? (tkv - 1) : 0;
         sl.next_text_pos = tkv;
         sl.mrope_pos_delta = 0;
         sl.pending_tok = 1;
@@ -3813,6 +3967,11 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
         static_cast<size_t>(model_cfg_.hc_hidden_size()) *
             model_cfg_.ple_conv_state_len() * sizeof(__nv_bfloat16),
         rt.stream));
+    if (rt.dflash2.active) {
+      auto dst = rt.dflash2.clear_slot(slot_id, rt.stream);
+      if (!dst.is_ok())
+        return dst;
+    }
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(rt.stream));
     return Status::ok();
   });
@@ -3835,7 +3994,7 @@ Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
       static_cast<int32_t>(sl.active_tokens.size()) != sl.main_kv_len) {
     return Status::ok();
   }
-  if (has_mtp_ && sl.mtp_kv_len != sl.main_kv_len - 1) {
+  if (has_builtin_mtp_ && sl.mtp_kv_len != sl.main_kv_len - 1) {
     return Status::ok();
   }
   const int32_t eid = impl_->prefix_cache.begin_save_paged(
@@ -3970,7 +4129,7 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
         return rst;
 
       sl.main_kv_len = L;
-      sl.mtp_kv_len = has_mtp_ ? (L - 1) : 0;
+      sl.mtp_kv_len = has_builtin_mtp_ ? (L - 1) : 0;
       sl.next_text_pos = match.next_text_pos;
       sl.mrope_pos_delta = match.mrope_pos_delta;
       sl.ple_ctx = match.ple_ctx;
@@ -4252,7 +4411,7 @@ Status Qwen4DualGpuEngine::prefill_chunks_impl(
     const int32_t kv_before = sl.main_kv_len;
     const int32_t pos_before = sl.next_text_pos;
     const bool mtp_synced =
-        has_mtp_ && (kv_before == 0 || sl.mtp_kv_len == kv_before - 1);
+        has_builtin_mtp_ && (kv_before == 0 || sl.mtp_kv_len == kv_before - 1);
     const float u_rand = Impl::next_uniform(rng_state_);
 
     auto page_st = ensure_slot_pages(
@@ -4328,6 +4487,16 @@ Status Qwen4DualGpuEngine::prefill_chunks_impl(
                                             comm_.get(), model_cfg_, lw_evts);
       if (!r_st.is_ok())
         return r_st;
+
+      if (rt.dflash2.active) {
+        if (lw_evts != nullptr && lw_evts->all_done != nullptr) {
+          EDGENG_CUDA_CHECK(cudaStreamWaitEvent(stream, lw_evts->all_done, 0));
+        }
+        r_st = rt.dflash2.materialize_context_kv_single(
+            slot_id, c_len, kv_before, nullptr, nullptr, &rt.lin_ws, stream);
+        if (!r_st.is_ok())
+          return r_st;
+      }
 
       if (mtp_synced) {
         if (lw_evts != nullptr) {
@@ -4588,6 +4757,13 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
                                          model_cfg_.hc_hidden_size(), cap_s);
             if (!ws.is_ok())
               return ws;
+            if (rt.dflash2.active) {
+              ws = rt.dflash2.materialize_context_kv_single(
+                  slot_id, 1, kv_before, rt.d_kv_lens, nullptr, &rt.lin_ws,
+                  cap_s);
+              if (!ws.is_ok())
+                return ws;
+            }
             return impl_->run_lm_head_and_sample(rt, rt.weights.final_mixer,
                                                  rt.last_hc, 1, 0, temperature,
                                                  false, model_cfg_, cap_s);
@@ -4603,6 +4779,12 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
                                           model_cfg_.hc_hidden_size(), s);
         if (!ds.is_ok())
           return ds;
+        if (rt.dflash2.active) {
+          ds = rt.dflash2.materialize_context_kv_single(
+              slot_id, 1, kv_before, rt.d_kv_lens, nullptr, &rt.lin_ws, s);
+          if (!ds.is_ok())
+            return ds;
+        }
         return impl_->run_lm_head_and_sample(rt, rt.weights.final_mixer,
                                              rt.last_hc, 1, 0, temperature,
                                              false, model_cfg_, s);
@@ -4674,7 +4856,10 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   if (sl.pending_tok < 0) {
     return Status::error(-1, "mtp_step called before prefill");
   }
-  const int32_t K = std::min(num_draft_k, eng_cfg_.max_mtp_k);
+  const int32_t max_spec_k =
+      use_dflash2_ ? std::min(eng_cfg_.max_mtp_k, dflash_cfg_.block_size - 1)
+                   : eng_cfg_.max_mtp_k;
+  const int32_t K = std::min(num_draft_k, max_spec_k);
   const int32_t W = K + 1;
   if (sl.main_kv_len + W > eng_cfg_.max_seq_len) {
     return Status::error(-1, "Sequence approaching max_seq_len");
@@ -4691,33 +4876,18 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   std::array<int32_t, kMaxExchangeTokens> verify_tokens{};
   verify_tokens[0] = sl.pending_tok;
 
-  // Phase 1: Whole-Draft Single CUDA Graph for all K draft steps via UVA
-  // embed_tokens lookup (eliminates K-1 host sync roundtrips & Phase-2 embed
-  // H2D!). Falls back to per-step rollout only at the sparse/dense transition
-  // boundary or when temperature > 0 / CUDA Graph disabled.
-  const int32_t m_kv_end = sl.mtp_kv_len + K - 1;
-  const auto whole_d_bkt = Impl::make_dev_kv_bucket(
-      &m_kv_end, 1, 1, model_cfg_.indexer_budget, r0.attn_ws.max_comp_blocks);
-  const bool same_regime = ((sl.mtp_kv_len + 1 <= model_cfg_.indexer_budget) ==
-                            (sl.mtp_kv_len + K <= model_cfg_.indexer_budget));
-  const bool use_whole_draft = eng_cfg_.use_cuda_graph && temperature <= 0.0f &&
-                               impl_->h_embed_uva != nullptr &&
-                               whole_d_bkt.active && same_regime;
-
-  if (use_whole_draft) {
-    const int32_t m_kv0 = sl.mtp_kv_len;
-    const int32_t m_pos0 = m_kv0 + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
-    impl_->host_tables.lookup_embed(&verify_tokens[0], 1, r0.h_embed_pin);
-    r0.h_slot_pin[0] =
-        sl.page_table[static_cast<size_t>(m_kv0 >> 4)] * kKvPageSize +
-        (m_kv0 & 15);
-    r0.h_pos_pin[0] = m_pos0;
-    r0.h_pos_pin[1] = m_pos0;
-    r0.h_pos_pin[2] = m_pos0;
-    r0.h_kv_lens_pin[0] = m_kv0;
+  bool use_whole_draft = false;
+  if (use_dflash2_) {
+    // Phase 1 (DFlash2): Single parallel block-diffusion pass proposing all K
+    // draft tokens via 5L sliding-window GQA + dynamic conv + Host UVA
+    // candidate selector. One captured CUDA Graph covers ALL context lengths!
+    use_whole_draft = (impl_->h_embed_uva != nullptr);
+    r0.h_draft_tok_pin[0] = sl.pending_tok;
+    r0.h_kv_lens_pin[0] = sl.main_kv_len;
     for (int32_t s = 0; s < K; ++s) {
       r0.h_rand_u_pin[s] = Impl::next_uniform(rng_state_);
     }
+    const auto pkt_ex = impl_->make_dflash2_exchanger();
 
     auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
       CudaDeviceGuard guard(dev_id);
@@ -4725,53 +4895,53 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
       rt.bind_slot(slot_id);
       cudaStream_t stream = rt.stream;
 
-      EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(rt.embed_dev, r0.h_embed_pin,
-                          static_cast<size_t>(H) * sizeof(uint16_t),
-                          cudaMemcpyHostToDevice, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin,
-                                        3 * sizeof(int32_t),
+      auto bst = rt.dflash2.bind_slots(&slot_id, 1, stream);
+      if (!bst.is_ok())
+        return bst;
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.dflash2.d_anchor_tokens,
+                                        r0.h_draft_tok_pin, sizeof(int32_t),
                                         cudaMemcpyHostToDevice, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin,
-                                        sizeof(int32_t), cudaMemcpyHostToDevice,
-                                        stream));
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.dflash2.d_prefix_lens,
+                                        r0.h_kv_lens_pin, sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream));
       EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin,
-                                        sizeof(float), cudaMemcpyHostToDevice,
-                                        stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin,
-                                        sizeof(int32_t), cudaMemcpyHostToDevice,
-                                        stream));
+                                        static_cast<size_t>(K) * sizeof(float),
+                                        cudaMemcpyHostToDevice, stream));
 
-      GraphKey gk;
-      gk.kind = StepKind::MtpDraft;
-      gk.batch_size = 6300 + slot_id;
-      gk.num_tokens = K;
-      gk.variant_id = whole_d_bkt.bucket_key;
-      Qwen4DraftUvaSlots uva_slots;
-      uva_slots.page_tables[0] = rt.page_table;
-      uva_slots.batch_size = 1;
+      auto run_dflash_draft = [&](cudaStream_t cap_s) -> Status {
+        const auto *emb_uva =
+            reinterpret_cast<const __nv_bfloat16 *>(rt.d_embed_uva);
+        auto ds = rt.dflash2.draft_step(
+            /*batch_size=*/1, /*block_size=*/W, emb_uva,
+            impl_->dflash_codebooks, rt.weights.lm_head,
+            rt.weights.lm_head_draft_i4, rt.weights.vocab_start,
+            rt.weights.vocab_local, rt.lm_logits, rt.topk_ws, rt.local_pkts,
+            rt.pkt_rank0, rt.pkt_rank1, pkt_ex, comm_.get(), &rt.lin_ws,
+            rt.d_rand_u, temperature, rt.d_draft_tokens, rt.d_draft_probs,
+            cap_s);
+        if (!ds.is_ok())
+          return ds;
+        if (rt.d_embed_uva != nullptr) {
+          dflash2_fill_verify_embeds_kernel<<<W, 256, 0, cap_s>>>(
+              rt.d_embed_uva, rt.dflash2.d_anchor_tokens, rt.d_draft_tokens, W,
+              H, rt.embed_dev);
+          EDGENG_CUDA_CHECK(cudaGetLastError());
+        }
+        return Status::ok();
+      };
 
-      auto r_st = rt.graph_pool.launch_or_capture(
-          gk, stream, [&](cudaStream_t cap_s) -> Status {
-            for (int32_t s = 0; s < K; ++s) {
-              const __nv_bfloat16 *emb_s =
-                  rt.embed_dev + static_cast<size_t>(s) * H;
-              const __nv_bfloat16 *hc_s = (s == 0) ? rt.last_hc : rt.mtp_hc;
-              auto ds = impl_->run_mtp_draft_step_on_stream(
-                  rt, emb_s, hc_s, m_kv_end, temperature, s, comm_.get(),
-                  model_cfg_, cap_s, &whole_d_bkt);
-              if (!ds.is_ok())
-                return ds;
-              ds = launch_qwen4_uva_draft_prep(
-                  rt.d_embed_uva, model_cfg_.vocab_size, H,
-                  rt.d_accepted_tokens, rt.d_draft_tokens, nullptr,
-                  rt.embed_dev, rt.d_kv_lens, rt.d_pos_ids, rt.d_slot_mapping,
-                  uva_slots, s, K, W, /*advance_state=*/(s + 1 < K), cap_s);
-              if (!ds.is_ok())
-                return ds;
-            }
-            return Status::ok();
-          });
+      Status r_st;
+      if (eng_cfg_.use_cuda_graph && temperature <= 0.0f &&
+          rt.d_embed_uva != nullptr) {
+        GraphKey gk;
+        gk.kind = StepKind::MtpDraft;
+        gk.batch_size = 6400;
+        gk.num_tokens = W;
+        gk.variant_id = 0;
+        r_st = rt.graph_pool.launch_or_capture(gk, stream, run_dflash_draft);
+      } else {
+        r_st = run_dflash_draft(stream);
+      }
       if (!r_st.is_ok())
         return r_st;
 
@@ -4791,25 +4961,35 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
       verify_tokens[static_cast<size_t>(s + 1)] = r0.h_sample_out_pin[s];
     }
   } else {
-    for (int32_t s = 0; s < K; ++s) {
-      const int32_t cur_tok = verify_tokens[static_cast<size_t>(s)];
-      const int32_t m_kv_before = sl.mtp_kv_len + s;
-      const int32_t m_pos =
-          m_kv_before + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
-      const float u_d = Impl::next_uniform(rng_state_);
+    // Phase 1: Whole-Draft Single CUDA Graph for all K draft steps via UVA
+    // embed_tokens lookup (eliminates K-1 host sync roundtrips & Phase-2 embed
+    // H2D!). Falls back to per-step rollout only at the sparse/dense transition
+    // boundary or when temperature > 0 / CUDA Graph disabled.
+    const int32_t m_kv_end = sl.mtp_kv_len + K - 1;
+    const auto whole_d_bkt = Impl::make_dev_kv_bucket(
+        &m_kv_end, 1, 1, model_cfg_.indexer_budget, r0.attn_ws.max_comp_blocks);
+    const bool same_regime =
+        ((sl.mtp_kv_len + 1 <= model_cfg_.indexer_budget) ==
+         (sl.mtp_kv_len + K <= model_cfg_.indexer_budget));
+    use_whole_draft = eng_cfg_.use_cuda_graph && temperature <= 0.0f &&
+                      impl_->h_embed_uva != nullptr && whole_d_bkt.active &&
+                      same_regime;
 
-      impl_->host_tables.lookup_embed(&cur_tok, 1, r0.h_embed_pin);
+    if (use_whole_draft) {
+      const int32_t m_kv0 = sl.mtp_kv_len;
+      const int32_t m_pos0 =
+          m_kv0 + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
+      impl_->host_tables.lookup_embed(&verify_tokens[0], 1, r0.h_embed_pin);
       r0.h_slot_pin[0] =
-          sl.page_table[static_cast<size_t>(m_kv_before >> 4)] * kKvPageSize +
-          (m_kv_before & 15);
-      r0.h_pos_pin[0] = m_pos;
-      r0.h_pos_pin[1] = m_pos;
-      r0.h_pos_pin[2] = m_pos;
-      r0.h_rand_u_pin[0] = u_d;
-      r0.h_kv_lens_pin[0] = m_kv_before;
-      const auto d_bkt = Impl::make_dev_kv_bucket(&m_kv_before, 1, 1,
-                                                  model_cfg_.indexer_budget,
-                                                  r0.attn_ws.max_comp_blocks);
+          sl.page_table[static_cast<size_t>(m_kv0 >> 4)] * kKvPageSize +
+          (m_kv0 & 15);
+      r0.h_pos_pin[0] = m_pos0;
+      r0.h_pos_pin[1] = m_pos0;
+      r0.h_pos_pin[2] = m_pos0;
+      r0.h_kv_lens_pin[0] = m_kv0;
+      for (int32_t s = 0; s < K; ++s) {
+        r0.h_rand_u_pin[s] = Impl::next_uniform(rng_state_);
+      }
 
       auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
         CudaDeviceGuard guard(dev_id);
@@ -4834,18 +5014,44 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
                                           sizeof(int32_t),
                                           cudaMemcpyHostToDevice, stream));
 
-        const __nv_bfloat16 *hc_in = (s == 0) ? rt.last_hc : rt.mtp_hc;
-        auto r_st = impl_->run_mtp_layer(rt, rt.embed_dev, hc_in, m_kv_before,
-                                         1, /*do_sample=*/true, temperature, s,
-                                         eng_cfg_.use_cuda_graph, comm_.get(),
-                                         model_cfg_, &d_bkt);
+        GraphKey gk;
+        gk.kind = StepKind::MtpDraft;
+        gk.batch_size = 6300 + slot_id;
+        gk.num_tokens = K;
+        gk.variant_id = whole_d_bkt.bucket_key;
+        Qwen4DraftUvaSlots uva_slots;
+        uva_slots.page_tables[0] = rt.page_table;
+        uva_slots.batch_size = 1;
+
+        auto r_st = rt.graph_pool.launch_or_capture(
+            gk, stream, [&](cudaStream_t cap_s) -> Status {
+              for (int32_t s = 0; s < K; ++s) {
+                const __nv_bfloat16 *emb_s =
+                    rt.embed_dev + static_cast<size_t>(s) * H;
+                const __nv_bfloat16 *hc_s = (s == 0) ? rt.last_hc : rt.mtp_hc;
+                auto ds = impl_->run_mtp_draft_step_on_stream(
+                    rt, emb_s, hc_s, m_kv_end, temperature, s, comm_.get(),
+                    model_cfg_, cap_s, &whole_d_bkt);
+                if (!ds.is_ok())
+                  return ds;
+                ds = launch_qwen4_uva_draft_prep(
+                    rt.d_embed_uva, model_cfg_.vocab_size, H,
+                    rt.d_accepted_tokens, rt.d_draft_tokens, nullptr,
+                    rt.embed_dev, rt.d_kv_lens, rt.d_pos_ids, rt.d_slot_mapping,
+                    uva_slots, s, K, W, /*advance_state=*/(s + 1 < K), cap_s);
+                if (!ds.is_ok())
+                  return ds;
+              }
+              return Status::ok();
+            });
         if (!r_st.is_ok())
           return r_st;
 
         if (rank == 0) {
           EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.h_sample_out_pin, rt.d_accepted_tokens,
-                              sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+              cudaMemcpyAsync(rt.h_sample_out_pin, rt.d_draft_tokens,
+                              static_cast<size_t>(K) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, stream));
         }
         EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
         return Status::ok();
@@ -4853,7 +5059,74 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
       if (!st.is_ok())
         return st;
 
-      verify_tokens[static_cast<size_t>(s + 1)] = r0.h_sample_out_pin[0];
+      for (int32_t s = 0; s < K; ++s) {
+        verify_tokens[static_cast<size_t>(s + 1)] = r0.h_sample_out_pin[s];
+      }
+    } else {
+      for (int32_t s = 0; s < K; ++s) {
+        const int32_t cur_tok = verify_tokens[static_cast<size_t>(s)];
+        const int32_t m_kv_before = sl.mtp_kv_len + s;
+        const int32_t m_pos =
+            m_kv_before + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
+        const float u_d = Impl::next_uniform(rng_state_);
+
+        impl_->host_tables.lookup_embed(&cur_tok, 1, r0.h_embed_pin);
+        r0.h_slot_pin[0] =
+            sl.page_table[static_cast<size_t>(m_kv_before >> 4)] * kKvPageSize +
+            (m_kv_before & 15);
+        r0.h_pos_pin[0] = m_pos;
+        r0.h_pos_pin[1] = m_pos;
+        r0.h_pos_pin[2] = m_pos;
+        r0.h_rand_u_pin[0] = u_d;
+        r0.h_kv_lens_pin[0] = m_kv_before;
+        const auto d_bkt = Impl::make_dev_kv_bucket(&m_kv_before, 1, 1,
+                                                    model_cfg_.indexer_budget,
+                                                    r0.attn_ws.max_comp_blocks);
+
+        auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+          CudaDeviceGuard guard(dev_id);
+          auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+          rt.bind_slot(slot_id);
+          cudaStream_t stream = rt.stream;
+
+          EDGENG_CUDA_CHECK(
+              cudaMemcpyAsync(rt.embed_dev, r0.h_embed_pin,
+                              static_cast<size_t>(H) * sizeof(uint16_t),
+                              cudaMemcpyHostToDevice, stream));
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin,
+                                            3 * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream));
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin,
+                                            sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream));
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin,
+                                            sizeof(float),
+                                            cudaMemcpyHostToDevice, stream));
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin,
+                                            sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream));
+
+          const __nv_bfloat16 *hc_in = (s == 0) ? rt.last_hc : rt.mtp_hc;
+          auto r_st = impl_->run_mtp_layer(rt, rt.embed_dev, hc_in, m_kv_before,
+                                           1, /*do_sample=*/true, temperature,
+                                           s, eng_cfg_.use_cuda_graph,
+                                           comm_.get(), model_cfg_, &d_bkt);
+          if (!r_st.is_ok())
+            return r_st;
+
+          if (rank == 0) {
+            EDGENG_CUDA_CHECK(cudaMemcpyAsync(
+                rt.h_sample_out_pin, rt.d_accepted_tokens, sizeof(int32_t),
+                cudaMemcpyDeviceToHost, stream));
+          }
+          EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+          return Status::ok();
+        });
+        if (!st.is_ok())
+          return st;
+
+        verify_tokens[static_cast<size_t>(s + 1)] = r0.h_sample_out_pin[0];
+      }
     }
   }
   const auto t_after_draft = std::chrono::steady_clock::now();
@@ -4867,7 +5140,8 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   }
   const auto t_after_ple = std::chrono::steady_clock::now();
   const int32_t kv_before = sl.main_kv_len;
-  const bool fuse_mtp_catchup = (sl.mtp_kv_len + 1 == sl.main_kv_len);
+  const bool fuse_mtp_catchup =
+      has_builtin_mtp_ && (sl.mtp_kv_len + 1 == sl.main_kv_len);
   for (int32_t i = 0; i < W; ++i) {
     const int32_t lpos = kv_before + i;
     r0.h_slot_pin[i] =
@@ -4944,6 +5218,13 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
             rt, rt.embed_dev + H, rt.hc_verify, kv_before, K, model_cfg_, s,
             /*d_kv_ptr=*/rt.d_kv_lens, /*d_valid_accept=*/rt.d_num_accept,
             /*pos_stride=*/W, /*pos_offset=*/eng_cfg_.mtp_pos_offset);
+      } else if (rt.dflash2.active) {
+        // Fused device-gated DFlash2 context KV commit inside Verify Graph:
+        // materializes exact `d_num_accept` accepted rows into the 5L sliding
+        // ring buffer with zero host sync or Phase-3 catch-up!
+        vs = rt.dflash2.materialize_context_kv_single(
+            slot_id, W, kv_before, /*d_pos_start=*/rt.d_kv_lens,
+            /*d_num_valid=*/rt.d_num_accept, &rt.lin_ws, s);
       }
       return vs;
     };
@@ -5031,7 +5312,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   sl.next_text_pos += n_accept;
   sl.pending_tok = r0.h_sample_out_pin[n_accept - 1];
 
-  if (!fuse_mtp_catchup && n_accept > 1) {
+  if (has_builtin_mtp_ && !fuse_mtp_catchup && n_accept > 1) {
     const int32_t catch_n = n_accept - 1;
     const int32_t m_before = sl.mtp_kv_len + 1;
     for (int32_t i = 0; i < catch_n; ++i) {
@@ -5070,7 +5351,9 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
     if (!st.is_ok())
       return st;
   }
-  sl.mtp_kv_len += n_accept;
+  if (has_builtin_mtp_) {
+    sl.mtp_kv_len += n_accept;
+  }
 
   if (stats_out) {
     const auto t1 = std::chrono::steady_clock::now();
@@ -5129,9 +5412,24 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
 
   // Cap uniform K so total batched verify tokens T = B * (K + 1) <= 8!
   const int32_t max_k_for_b = (kMaxExchangeTokens / B) - 1;
-  int32_t K = has_mtp_ ? std::min(eng_cfg_.max_mtp_k, max_k_for_b) : 0;
+  const int32_t max_spec_k =
+      use_dflash2_ ? std::min(eng_cfg_.max_mtp_k, dflash_cfg_.block_size - 1)
+                   : eng_cfg_.max_mtp_k;
+  int32_t K = has_mtp_ ? std::min(max_spec_k, max_k_for_b) : 0;
   for (const auto &it : items) {
     K = std::min(K, std::max(0, it.mtp_k));
+  }
+  if (use_dflash2_ && K > 0) {
+    // DFlash2 batched selector requires uniform temperature across slots;
+    // mixed-temperature multi-slot steps safely fall back to K=0.
+    const float t_ref = items[0].temperature;
+    for (int32_t b = 1; b < B; ++b) {
+      if (std::fabs(items[static_cast<size_t>(b)].temperature - t_ref) >
+          1e-5f) {
+        K = 0;
+        break;
+      }
+    }
   }
   const int32_t W = K + 1;
   const int32_t T = B * W;
@@ -5173,22 +5471,109 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
 
   bool all_greedy = true;
   int32_t slot_mask = 0;
-  bool fuse_mtp_catchup = (K > 0);
+  bool fuse_mtp_catchup = (has_builtin_mtp_ && K > 0);
   for (int32_t b = 0; b < B; ++b) {
     slot_mask |= ((slot_ids[b] & 3) << (2 * b));
     if (temps[b] > 0.0f)
       all_greedy = false;
-    if (slots_[static_cast<size_t>(slot_ids[b])].mtp_kv_len + 1 !=
-        slots_[static_cast<size_t>(slot_ids[b])].main_kv_len) {
+    if (has_builtin_mtp_ &&
+        slots_[static_cast<size_t>(slot_ids[b])].mtp_kv_len + 1 !=
+            slots_[static_cast<size_t>(slot_ids[b])].main_kv_len) {
       fuse_mtp_catchup = false;
     }
   }
 
   // ==========================================================================
-  // Phase 1: Batched 1-Layer MTP Draft Rollout (K steps, T_draft = B/step)
+  // Phase 1: Batched Speculative Draft (DFlash2 parallel OR 1L MTP K steps)
   // ==========================================================================
   bool used_whole_draft = false;
-  if (K > 0) {
+  if (K > 0 && use_dflash2_) {
+    used_whole_draft = (impl_->h_embed_uva != nullptr);
+    for (int32_t b = 0; b < B; ++b) {
+      r0.h_draft_tok_pin[b] = verify_tokens[static_cast<size_t>(b)][0];
+      r0.h_kv_lens_pin[b] = kv_lens[static_cast<size_t>(b)];
+      for (int32_t s = 0; s < K; ++s) {
+        r0.h_rand_u_pin[b * K + s] = Impl::next_uniform(rng_state_);
+      }
+    }
+    const auto pkt_ex = impl_->make_dflash2_exchanger();
+    const float batch_temp = temps[0];
+
+    auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+      CudaDeviceGuard guard(dev_id);
+      auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+      cudaStream_t stream = rt.stream;
+
+      auto bst = rt.dflash2.bind_slots(slot_ids.data(), B, stream);
+      if (!bst.is_ok())
+        return bst;
+      EDGENG_CUDA_CHECK(
+          cudaMemcpyAsync(rt.dflash2.d_anchor_tokens, r0.h_draft_tok_pin,
+                          static_cast<size_t>(B) * sizeof(int32_t),
+                          cudaMemcpyHostToDevice, stream));
+      EDGENG_CUDA_CHECK(
+          cudaMemcpyAsync(rt.dflash2.d_prefix_lens, r0.h_kv_lens_pin,
+                          static_cast<size_t>(B) * sizeof(int32_t),
+                          cudaMemcpyHostToDevice, stream));
+      EDGENG_CUDA_CHECK(
+          cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin,
+                          static_cast<size_t>(B * K) * sizeof(float),
+                          cudaMemcpyHostToDevice, stream));
+
+      auto run_dflash_batch = [&](cudaStream_t cap_s) -> Status {
+        const auto *emb_uva =
+            reinterpret_cast<const __nv_bfloat16 *>(rt.d_embed_uva);
+        auto ds = rt.dflash2.draft_step(
+            B, W, emb_uva, impl_->dflash_codebooks, rt.weights.lm_head,
+            rt.weights.lm_head_draft_i4, rt.weights.vocab_start,
+            rt.weights.vocab_local, rt.lm_logits, rt.topk_ws, rt.local_pkts,
+            rt.pkt_rank0, rt.pkt_rank1, pkt_ex, comm_.get(), &rt.lin_ws,
+            rt.d_rand_u, batch_temp, rt.d_draft_tokens, rt.d_draft_probs,
+            cap_s);
+        if (!ds.is_ok())
+          return ds;
+        if (rt.d_embed_uva != nullptr) {
+          dflash2_fill_verify_embeds_kernel<<<T, 256, 0, cap_s>>>(
+              rt.d_embed_uva, rt.dflash2.d_anchor_tokens, rt.d_draft_tokens, W,
+              H, rt.embed_dev);
+          EDGENG_CUDA_CHECK(cudaGetLastError());
+        }
+        return Status::ok();
+      };
+
+      Status r_st;
+      if (eng_cfg_.use_cuda_graph && all_greedy && rt.d_embed_uva != nullptr) {
+        GraphKey gk;
+        gk.kind = StepKind::MtpDraft;
+        gk.batch_size = 7400 + B * 16 + (W & 15);
+        gk.num_tokens = T;
+        gk.variant_id = 0;
+        r_st = rt.graph_pool.launch_or_capture(gk, stream, run_dflash_batch);
+      } else {
+        r_st = run_dflash_batch(stream);
+      }
+      if (!r_st.is_ok())
+        return r_st;
+
+      if (rank == 0) {
+        EDGENG_CUDA_CHECK(
+            cudaMemcpyAsync(rt.h_sample_out_pin, rt.d_draft_tokens,
+                            static_cast<size_t>(B * K) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, stream));
+      }
+      EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+      return Status::ok();
+    });
+    if (!st.is_ok())
+      return st;
+
+    for (int32_t b = 0; b < B; ++b) {
+      for (int32_t s = 0; s < K; ++s) {
+        verify_tokens[static_cast<size_t>(b)][static_cast<size_t>(s + 1)] =
+            r0.h_sample_out_pin[b * K + s];
+      }
+    }
+  } else if (K > 0) {
     std::array<int32_t, kMaxBatchSlots> ones{};
     std::array<int32_t, kMaxBatchSlots> m_kv_end{};
     bool same_regime = true;
@@ -5483,6 +5868,11 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
     EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin,
                                       static_cast<size_t>(B) * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, stream));
+    if (rt.dflash2.active) {
+      auto bst = rt.dflash2.bind_slots(slot_ids.data(), B, stream);
+      if (!bst.is_ok())
+        return bst;
+    }
 
     auto run_batch_verify_tail = [&](cudaStream_t s) -> Status {
       EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.hc_verify, rt.x_hc,
@@ -5550,6 +5940,13 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
               static_cast<size_t>(hc_dim) * sizeof(__nv_bfloat16),
               cudaMemcpyDeviceToDevice, s));
         }
+      }
+      if (rt.dflash2.active) {
+        vs = rt.dflash2.materialize_context_kv_batch(
+            B, W, rt.d_kv_lens, (K > 0) ? rt.d_num_accept : nullptr, &rt.lin_ws,
+            s);
+        if (!vs.is_ok())
+          return vs;
       }
       return Status::ok();
     };
@@ -5667,7 +6064,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
   // ==========================================================================
   // Phase 3: Fallback Batched MTP KV Catch-Up (only when not fused in Phase 2)
   // ==========================================================================
-  if (K > 0 && !fuse_mtp_catchup && total_catch > 0) {
+  if (has_builtin_mtp_ && K > 0 && !fuse_mtp_catchup && total_catch > 0) {
     std::vector<int32_t> catch_toks;
     catch_toks.reserve(static_cast<size_t>(total_catch));
     int32_t c_off = 0;
@@ -5735,7 +6132,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
     if (!st.is_ok())
       return st;
   }
-  if (K > 0) {
+  if (has_builtin_mtp_ && K > 0) {
     for (int32_t b = 0; b < B; ++b) {
       slots_[static_cast<size_t>(slot_ids[b])].mtp_kv_len +=
           n_accepts[static_cast<size_t>(b)];
@@ -5837,6 +6234,24 @@ public:
                                "'gpu_snapshots': " +
                                    v);
         }
+      } else if (k == "draft_model_dir") {
+        qcfg.draft_model_dir = v;
+      } else if (k == "dflash_bf16") {
+        bool b = false;
+        if (!parse_bool_opt(v, b)) {
+          return Status::error(-1, "Invalid boolean for qwen4 option "
+                                   "'dflash_bf16': " +
+                                       v);
+        }
+        qcfg.dflash2_bf16_backbone = b;
+      } else if (k == "dflash_w8a8_head") {
+        bool b = false;
+        if (!parse_bool_opt(v, b)) {
+          return Status::error(-1, "Invalid boolean for qwen4 option "
+                                   "'dflash_w8a8_head': " +
+                                       v);
+        }
+        qcfg.dflash2_int4_lm_head = !b;
       } else {
         return Status::error(-1, "Unknown qwen4_moe model_option: '" + k + "'");
       }
@@ -5960,6 +6375,12 @@ public:
   int32_t think_close_token_id() const override { return 248069; }
   int32_t default_mtp_k() const override {
     return engine_.has_mtp() ? default_mtp_k_ : 0;
+  }
+  int32_t max_mtp_k_for_batch(int32_t batch_size) const override {
+    if (engine_.has_dflash2()) {
+      return (batch_size <= 1) ? 7 : ((batch_size == 2) ? 3 : 1);
+    }
+    return (batch_size <= 1) ? 7 : ((batch_size == 2) ? 2 : 1);
   }
   bool has_mtp() const override { return engine_.has_mtp(); }
   bool has_vision() const override { return engine_.has_vision(); }

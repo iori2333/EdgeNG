@@ -17,6 +17,7 @@
 #include "edgeng/kernels/sm86/sparse_attn.h"
 #include "edgeng/memory/arena.h"
 #include "edgeng/models/qwen4_moe/config.h"
+#include "edgeng/models/qwen4_moe/dflash2.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
 #include "edgeng/models/qwen4_moe/prefix_cache.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
@@ -46,6 +47,9 @@ struct Qwen4MemoryPlan {
 
 struct Qwen4EngineConfig {
   std::string model_dir;
+  std::string draft_model_dir; // External DFlash2 draft model directory
+  bool dflash2_bf16_backbone = false;
+  bool dflash2_int4_lm_head = true;
   std::vector<int> device_ids = {0, 1};
   int32_t max_seq_len = 0; // 0 = auto-derive from unified GPU KV Pool
   int32_t max_batch_slots = 1;
@@ -207,6 +211,9 @@ public:
                           : slots_[static_cast<size_t>(slot_id)].pending_tok;
   }
   bool has_mtp() const { return has_mtp_; }
+  bool has_builtin_mtp() const { return has_builtin_mtp_; }
+  bool has_dflash2() const { return use_dflash2_; }
+  int32_t dflash2_block_size() const { return dflash_cfg_.block_size; }
   bool has_vision() const { return has_vision_; }
   bool has_prefix_cache() const { return has_prefix_cache_; }
   const Qwen4MemoryPlan &memory_plan() const { return mem_plan_; }
@@ -285,8 +292,11 @@ private:
   Qwen4MemoryPlan mem_plan_;
   Qwen4Config model_cfg_;
   Qwen4VisionConfig vision_cfg_;
+  DFlash2Config dflash_cfg_;
   std::vector<HostSeqSlot> slots_;
   bool has_mtp_ = false;
+  bool has_builtin_mtp_ = false;
+  bool use_dflash2_ = false;
   bool has_vision_ = false;
   bool has_prefix_cache_ = false;
   uint64_t rng_state_ = 0x517CC1B727220A95ULL;

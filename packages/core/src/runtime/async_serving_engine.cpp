@@ -572,10 +572,10 @@ void AsyncServingEngine::worker_main() {
       continue;
 
     // 4. Execute ONE batched decode/MTP step across all active sequences!
-    //    Adaptive speculative depth by batch size (keeps total verify tokens
-    //    compact while maximizing throughput): B=1->K<=7, B=2->K=2, B>=3->K=1.
+    //    Adaptive speculative depth is delegated to the backend SPI so each
+    //    speculative drafter chooses its optimal per-batch verify width.
     const int32_t B = static_cast<int32_t>(active.size());
-    const int32_t max_k_for_b = (B == 1) ? 7 : ((B == 2) ? 2 : 1);
+    const int32_t max_k_for_b = backend_->max_mtp_k_for_batch(B);
     int32_t batch_k = max_k_for_b;
     for (const auto &ar : active) {
       int32_t k_i = std::min(ar.mtp_k, max_k_for_b);

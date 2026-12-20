@@ -75,6 +75,11 @@ class BaseModelCodec(ABC):
         return {}
 
     @classmethod
+    def default_mtp_k(cls, model_options: dict[str, str]) -> int:
+        """Return model-preferred default speculative horizon K."""
+        return 3
+
+    @classmethod
     def estimate_memory_plan(
         cls,
         model_dir: str,

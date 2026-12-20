@@ -72,6 +72,11 @@ struct RankStatePointers {
   std::vector<float *> k_comp_scale;
   std::vector<float *> k_raw_ring;
   std::vector<int32_t *> k_pos_ring;
+
+  // Optional per-slot DFlash2 sliding-window KV ring buffer (fixed size,
+  // independent of sequence length).
+  void *dflash2_kv_ring = nullptr;
+  size_t dflash2_kv_bytes = 0;
 };
 
 // Image alignment signature included in prefix cache keys so different images

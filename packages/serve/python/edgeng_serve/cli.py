@@ -245,8 +245,8 @@ def _add_shared_engine_groups(
     g_rt.add_argument(
         "--mtp-k",
         type=int,
-        default=3,
-        help="Default speculative draft horizon K (default: 3)",
+        default=None,
+        help="Default speculative draft horizon K (default: model plugin preference)",
     )
     g_rt.add_argument(
         "--no-mtp", action="store_true", help="Disable speculative MTP decoding"
@@ -398,6 +398,12 @@ def parse_serve_args(
     if codec_cls is None:
         codec_cls = get_codec_class(model_type)
     model_options = _collect_model_options(args, codec_cls)
+    if args.mtp_k is None:
+        args.mtp_k = (
+            codec_cls.default_mtp_k(model_options)
+            if codec_cls is not None
+            else 3
+        )
     return args, model_type, codec_cls, model_options
 
 

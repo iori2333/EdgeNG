@@ -9,7 +9,7 @@
 `packages/core/include/edgeng/spi/` 定义共享层与扩展层之间的接口：
 
 - **`IServingBackend` & `ServingBackendRegistry`**（`spi/serving_engine.h`）：
-  - 提供 `init(ServingEngineConfig)`、`acquire_slot` / `release_slot`、`prefill_slot`、`step_batch`、`force_tokens_slot`，以及容量与水位查询接口（`effective_max_seq_len()`、`kv_pool_gpu_*()`、`kv_pool_host_*()`、`available_kv_pages()`）。
+  - 提供 `init(ServingEngineConfig)`、`acquire_slot` / `release_slot`、`prefill_slot`、可选分块 prefill 接口（`supports_chunked_prefill` / `begin_prefill_slot` / `step_prefill_slot`）、`step_batch`、`force_tokens_slot`，以及容量与水位查询接口（`effective_max_seq_len()`、`kv_pool_gpu_*()`、`kv_pool_host_*()`、`available_kv_pages()`）。
   - `ServingEngineConfig` 仅包含通用字段（设备列表、显存与主机内存预算、最大批大小、MTP/Vision/PrefixCache/CUDA Graph 开关）；模型专有参数通过 `std::unordered_map<std::string, std::string> model_options` 传入，由具体后端解析与校验。
   - 支持编译期注册和运行期 `dlopen("libedgeng_model_<type>.so")` 动态加载。
 - **`IModelRunner` & `ModelFactoryRegistry`**（`spi/model_runner.h`）：定义显存估算、权重绑定与单步前向接口。
@@ -84,11 +84,12 @@ Tier 2 (Pinned Host RAM KV Pool):
 ### 4.1 线程与异步事件通道
 - **1-Master + N-Worker**：
   - `AsyncServingEngine` 运行独立后台线程，处理请求入队校验、槽位分配（`acquire_slot` / `release_slot`）、prefill、continuous batching decode 以及客户端取消（`cancel`）。
-  - `WorkerGroup` 为每张 GPU 维护 1 个常驻线程与非阻塞 `cudaStream_t`。
+  - `WorkerGroup` 为每张 GPU 维护 1 个常驻线程与非阻塞 `cudaStream_t`，采用 Dekker 原子短时自旋后回退条件变量（hybrid spin-before-sleep）同步，活跃解码期消除 OS futex 唤醒抖动，空闲期 CPU 占用回落至 0%。
   - 后台线程向事件队列写入 `TokenEvent` 后通过 Linux `eventfd` 通知 Python AsyncIO，C++ 执行路径不获取 Python GIL。
 
-### 4.2 Continuous Batching 与自适应 MTP
+### 4.2 Continuous Batching、分块 Prefill 穿插与自适应 MTP
 - **Continuous Batching（`B = 1 .. max_batch_size`）**：调度器将就绪槽位合并传入 `IServingBackend::step_batch()`，在批维共享稠密线性层、MoE、卡间 all-reduce 与 LM head 的权重读取。
+- **分块 Prefill 穿插（Chunked-Prefill Interleaving）**：当后端实现 `supports_chunked_prefill()` 且存在活跃 decode 槽位时，调度器在每轮循环中仅推进 1 个 prefill chunk（`<= 512` tokens）即穿插执行一次活跃槽位的 `step_batch()`，将并发长冷启动对在途流式输出的尾延迟（ITL）限制在单个 chunk 耗时内；无活跃 decode 槽位时连续推进所有 chunk，并在每个 chunk 边界检查 `cancel()` 以支持快速中止。
 - **自适应推测深度 $K(B)$**：随并发批大小 $B$ 调整每请求 draft 步数，在单流低 TPOT 与多并发聚合吞吐之间做折中。
 - **`thinking_budget` 上限控制**：当请求指定 `thinking_budget > 0` 且 thinking block 生成 token 数到达上限时，调度器调用 `force_tokens_slot()` 强制注入闭合标签（如 `</think>`）。
 - **`MtpController`**：基于滑动窗口接受率与标定延迟表调整目标 $K$，支持设备端置信度早停。

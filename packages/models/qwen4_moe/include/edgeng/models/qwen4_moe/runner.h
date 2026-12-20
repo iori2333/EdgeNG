@@ -220,7 +220,7 @@ public:
   }
   size_t weight_bytes_used(int rank) const;
   size_t scratch_bytes_used(int rank) const;
-  size_t vision_weight_bytes_used() const;
+  size_t vision_weight_bytes_used(int rank = -1) const;
 
 private:
   struct Impl;

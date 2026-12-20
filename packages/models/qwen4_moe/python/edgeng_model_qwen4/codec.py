@@ -158,11 +158,13 @@ class Qwen4ModelCodec(BaseModelCodec):
 
         # Fixed per-GPU allocations matching runner.cu Phase 1:
         # Weight arena (10.75 GiB TP2 / 21.5 GiB 1-GPU), fixed scratch (384 MiB),
-        # CUDA context + comm buffers (~360 MiB), plus ViT (~0.89 GiB on GPU 0).
+        # CUDA context + comm buffers (~360 MiB), plus 2-GPU pipeline-split ViT
+        # (~600 MiB/GPU on 2 GPUs, or ~1060 MiB on 1 GPU).
         weight_arena = (11008 * _MIB) if world >= 2 else (22016 * _MIB)
         fixed_scratch = 384 * _MIB
         cuda_ctx_comm = 360 * _MIB
-        vit_gpu0 = (910 * _MIB) if (enable_vision and "vision_config" in raw) else 0
+        has_vis = bool(enable_vision and "vision_config" in raw)
+        vit_per_gpu = (600 * _MIB if world >= 2 else 1060 * _MIB) if has_vis else 0
         runtime_headroom = (512 * _MIB) if use_cuda_graph else (192 * _MIB)
 
         gpu_kv_budget = 1 << 62
@@ -177,7 +179,7 @@ class Qwen4ModelCodec(BaseModelCodec):
             else:
                 util = max(0.10, min(0.98, float(gpu_memory_utilization)))
                 target_b = int(total_b * util)
-            fixed_r = weight_arena + fixed_scratch + cuda_ctx_comm + (vit_gpu0 if r == 0 else 0)
+            fixed_r = weight_arena + fixed_scratch + cuda_ctx_comm + vit_per_gpu
             min_target = min(min_target, target_b)
             max_fixed = max(max_fixed, fixed_r)
             avail_r = target_b - fixed_r - runtime_headroom

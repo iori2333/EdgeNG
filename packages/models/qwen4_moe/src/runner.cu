@@ -3060,8 +3060,10 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     st = load_qwen4_vision_config(eng_cfg_.model_dir, vision_cfg_);
     if (!st.is_ok())
       return st;
+    const int vit_dev1 = (world_size >= 2) ? eng_cfg_.device_ids[1] : -1;
     st = impl_->vision_encoder.init(impl_->archive, vision_cfg_,
-                                    eng_cfg_.device_ids[0]);
+                                    eng_cfg_.device_ids[0],
+                                    /*max_patches=*/6400, vit_dev1);
     if (!st.is_ok())
       return st;
     has_vision_ = impl_->vision_encoder.is_initialized();
@@ -5762,8 +5764,8 @@ size_t Qwen4DualGpuEngine::scratch_bytes_used(int rank) const {
   return rt.scratch_arena.used_bytes() + rt.kv_arena.used_bytes();
 }
 
-size_t Qwen4DualGpuEngine::vision_weight_bytes_used() const {
-  return impl_ ? impl_->vision_encoder.weight_bytes_used() : 0;
+size_t Qwen4DualGpuEngine::vision_weight_bytes_used(int rank) const {
+  return impl_ ? impl_->vision_encoder.weight_bytes_used(rank) : 0;
 }
 
 // ============================================================================
@@ -5963,10 +5965,8 @@ public:
   bool has_vision() const override { return engine_.has_vision(); }
   bool has_prefix_cache() const override { return engine_.has_prefix_cache(); }
   size_t weight_bytes(int rank) const override {
-    size_t b = engine_.weight_bytes_used(rank);
-    if (rank == 0)
-      b += engine_.vision_weight_bytes_used();
-    return b;
+    return engine_.weight_bytes_used(rank) +
+           engine_.vision_weight_bytes_used(rank);
   }
   int32_t effective_max_seq_len() const override {
     return engine_.memory_plan().effective_max_seq_len;

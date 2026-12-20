@@ -947,10 +947,78 @@ bool test_vision_encoder(std::mt19937 &rng) {
   std::vector<__nv_bfloat16> gpu_bf(gpu_out.size());
   std::memcpy(gpu_bf.data(), gpu_out.data(), gpu_out.size() * 2);
   const double cos_vit = cosine_sim(bf16_to_f32(gpu_bf), ref_out);
-  std::printf("[Test 6] Qwen4VisionEncoder (ViT+RoPE+SDPA+Merger): cos=%.6f\n",
-              cos_vit);
+
+  // Also test 2-GPU pipeline-split ViT (depth=2: block 0 on GPU 0, block 1 +
+  // merger on GPU 1) bit-exact vs 1-GPU depth=2 when >= 2 GPUs are available.
+  int dev_count = 0;
+  bool pipe_ok = true;
+  if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count >= 2) {
+    // Duplicate block 0 tensors as block 1 into a 2-block safetensors archive.
+    std::vector<TensorRec> recs2 = recs;
+    const size_t base_n = recs.size();
+    for (size_t i = 0; i < base_n; ++i) {
+      const std::string p0 = "model.visual.blocks.0.";
+      if (recs[i].name.rfind(p0, 0) == 0) {
+        TensorRec r1 = recs[i];
+        r1.name = "model.visual.blocks.1." + recs[i].name.substr(p0.size());
+        recs2.push_back(std::move(r1));
+      }
+    }
+    const fs::path tmp_dir2 = tmp_dir / "pipe2";
+    fs::create_directories(tmp_dir2);
+    const fs::path st2_path = tmp_dir2 / "vit2.safetensors";
+    {
+      std::string hdr = "{";
+      size_t off = 0;
+      for (size_t i = 0; i < recs2.size(); ++i) {
+        if (i > 0)
+          hdr += ",";
+        const size_t nbytes = recs2[i].data.size() * sizeof(__nv_bfloat16);
+        hdr += "\"" + recs2[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t s = 0; s < recs2[i].shape.size(); ++s) {
+          if (s > 0)
+            hdr += ",";
+          hdr += std::to_string(recs2[i].shape[s]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," +
+               std::to_string(off + nbytes) + "]}";
+        off += nbytes;
+      }
+      hdr += "}";
+      const uint64_t hlen = hdr.size();
+      std::ofstream ofs(st2_path, std::ios::binary);
+      ofs.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+      ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      for (const auto &r : recs2) {
+        ofs.write(reinterpret_cast<const char *>(r.data.data()),
+                  static_cast<std::streamsize>(r.data.size() * 2));
+      }
+    }
+    SafetensorsArchive arch2;
+    if (!arch2.open_dir(tmp_dir2.string()).is_ok())
+      pipe_ok = false;
+    Qwen4VisionConfig vcfg2 = vcfg;
+    vcfg2.depth = 2;
+    Qwen4VisionEncoder enc_1gpu, enc_2gpu;
+    std::vector<uint16_t> out_1gpu, out_2gpu;
+    if (pipe_ok) {
+      pipe_ok =
+          enc_1gpu.init(arch2, vcfg2, 0, 256, -1).is_ok() &&
+          enc_2gpu.init(arch2, vcfg2, 0, 256, 1).is_ok() &&
+          enc_1gpu.encode_image(pix_u16.data(), {1, H_p, W_p}, 0, out_1gpu)
+              .is_ok() &&
+          enc_2gpu.encode_image(pix_u16.data(), {1, H_p, W_p}, 0, out_2gpu)
+              .is_ok() &&
+          out_1gpu == out_2gpu && enc_2gpu.weight_bytes_used(0) > 0 &&
+          enc_2gpu.weight_bytes_used(1) > 0;
+    }
+  }
+
+  std::printf("[Test 6] Qwen4VisionEncoder (ViT+RoPE+SDPA+Merger): cos=%.6f "
+              "| 2GPU_pipe_exact=%d\n",
+              cos_vit, pipe_ok ? 1 : 0);
   fs::remove_all(tmp_dir);
-  return cos_vit > 0.9995;
+  return cos_vit > 0.9995 && pipe_ok;
 }
 
 // ============================================================================

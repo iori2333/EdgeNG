@@ -54,8 +54,12 @@ public:
   Qwen4VisionEncoder(const Qwen4VisionEncoder &) = delete;
   Qwen4VisionEncoder &operator=(const Qwen4VisionEncoder &) = delete;
 
+  // Initializes single-GPU or 2-GPU pipeline-split ViT (when
+  // secondary_device_id >= 0 && secondary_device_id != device_id, splits the
+  // 27 transformer blocks across both GPUs for balanced VRAM usage).
   Status init(const SafetensorsArchive &archive, const Qwen4VisionConfig &cfg,
-              int device_id, int32_t max_patches = 6400);
+              int device_id, int32_t max_patches = 6400,
+              int secondary_device_id = -1);
 
   // Encodes one preprocessed image (patches in 2x2 spatial-merge block order):
   //   pixels_bf16: [T*H_p*W_p, 1536] BF16 on host
@@ -67,7 +71,9 @@ public:
                       uint64_t image_hash, std::vector<uint16_t> &out_bf16);
 
   bool is_initialized() const { return initialized_; }
-  size_t weight_bytes_used() const;
+  // stage < 0 returns total across stages; stage = 0 or 1 returns per-GPU
+  // weight bytes used.
+  size_t weight_bytes_used(int stage = -1) const;
   const Qwen4VisionConfig &config() const { return cfg_; }
 
 private:

@@ -104,6 +104,11 @@ public:
   // runtime arenas.
   Status init(const Qwen4EngineConfig &cfg);
 
+  // Runs a lightweight startup warmup (512-token prefill, hot B=1 CUDA Graph
+  // pre-capture for dense and 4K/8K/16K sparse buckets, and minimal ViT encode)
+  // without polluting the prefix cache or serving metrics.
+  Status warmup(int32_t default_mtp_k = 3);
+
   // Resets all per-sequence recurrent, conv, PLE, and KV caches for slot_id.
   Status reset_sequence(int32_t slot_id = 0);
 

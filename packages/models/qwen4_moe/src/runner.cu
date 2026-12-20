@@ -3484,6 +3484,205 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   return Status::ok();
 }
 
+Status Qwen4DualGpuEngine::warmup(int32_t default_mtp_k) {
+  if (!impl_ || slots_.empty()) {
+    return Status::error(-1, "Engine must be initialized before warmup");
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool saved_pc = has_prefix_cache_;
+  const uint64_t saved_rng = rng_state_;
+  has_prefix_cache_ = false;
+
+  auto cleanup = [&]() {
+    (void)reset_sequence(0);
+    slots_[0].in_use = false;
+    has_prefix_cache_ = saved_pc;
+    rng_state_ = saved_rng;
+  };
+
+  // 1. Prefill warmup (1 full chunk <= 512 tokens) to trigger lazy CUDA module
+  //    loading, dynamic SMEM attributes, PCIe AllReduce paths, and P0 clocks.
+  const int32_t warm_prefill = std::min(
+      eng_cfg_.max_chunk_tokens, std::max(16, eng_cfg_.max_seq_len - 32));
+  std::vector<int32_t> dummy_prompt(static_cast<size_t>(warm_prefill), 1);
+  int32_t first_tok = -1;
+  auto st = prefill_with_embeds(dummy_prompt.data(), nullptr, nullptr,
+                                warm_prefill, 0.0f, first_tok, nullptr, nullptr,
+                                /*slot_id=*/0);
+  if (!st.is_ok()) {
+    cleanup();
+    return st;
+  }
+
+  // 2. Pre-capture hot B=1 (slot 0) Whole-Step CUDA Graphs:
+  //    - Dense buckets: 256 (short prompts <=256) and 512 (257..512)
+  //    - Sparse buckets: 4K, 8K, 16K (covering typical 2K..16K agent prompts)
+  int32_t graphs_warmed = 0;
+  const int32_t warm_k =
+      has_mtp_ ? std::clamp(default_mtp_k, 0, eng_cfg_.max_mtp_k) : 0;
+  if (eng_cfg_.use_cuda_graph) {
+    auto &sl = slots_[0];
+    int32_t next_tok = -1;
+    // Short-prompt dense bucket (code 1: <= 256 tokens): K=0 and K=warm_k.
+    if (warm_prefill >= 64) {
+      sl.main_kv_len = 64;
+      sl.mtp_kv_len = has_mtp_ ? 63 : 0;
+      sl.next_text_pos = 64;
+      sl.mrope_pos_delta = 0;
+      sl.pending_tok = 1;
+    }
+    st = decode_step(0.0f, next_tok, nullptr, 0);
+    if (!st.is_ok()) {
+      cleanup();
+      return st;
+    }
+    ++graphs_warmed;
+
+    if (warm_k > 0) {
+      std::vector<int32_t> acc;
+      st = mtp_step(warm_k, 0.0f, acc, nullptr, 0);
+      if (!st.is_ok()) {
+        cleanup();
+        return st;
+      }
+      graphs_warmed += 2; // Whole-Draft + Whole-Verify (dense <=256)
+
+      // Medium-prompt dense bucket (code 2: 257..512 tokens) when pref >= 320.
+      if (warm_prefill >= 320) {
+        sl.main_kv_len = 320;
+        sl.mtp_kv_len = 319;
+        sl.next_text_pos = 320;
+        sl.mrope_pos_delta = 0;
+        sl.pending_tok = 1;
+        st = mtp_step(warm_k, 0.0f, acc, nullptr, 0);
+        if (!st.is_ok()) {
+          cleanup();
+          return st;
+        }
+        graphs_warmed += 2;
+      }
+    }
+
+    const int32_t sparse_targets[] = {2064, 4112, 8208}; // 4K, 8K, 16K buckets
+    std::vector<int32_t> active_targets;
+    int32_t max_needed_pages = 0;
+    const int32_t total_free_pages =
+        static_cast<int32_t>(sl.page_table.size()) + available_kv_pages();
+    for (int32_t tkv : sparse_targets) {
+      if (tkv <= model_cfg_.indexer_budget)
+        continue;
+      const int32_t need_pg =
+          (tkv + warm_k + 32 + kKvPageSize - 1) / kKvPageSize;
+      if (tkv + warm_k + 32 <= eng_cfg_.max_seq_len &&
+          need_pg <= total_free_pages) {
+        active_targets.push_back(tkv);
+        max_needed_pages = std::max(max_needed_pages, need_pg);
+      }
+    }
+
+    if (!active_targets.empty()) {
+      st = ensure_slot_pages(0, max_needed_pages);
+      if (!st.is_ok()) {
+        cleanup();
+        return st;
+      }
+      int32_t max_phys = 0;
+      for (int32_t p : sl.page_table) {
+        max_phys = std::max(max_phys, p);
+      }
+      const int32_t zero_pages = max_phys + 1;
+      const int32_t world = static_cast<int32_t>(impl_->ranks.size());
+      const int32_t hkv_l = model_cfg_.num_key_value_heads / world;
+      const size_t sc_bytes =
+          static_cast<size_t>(zero_pages) * hkv_l * kKvPageSize * sizeof(float);
+      const size_t kc_sc_bytes =
+          static_cast<size_t>(zero_pages) * 4 * sizeof(float);
+
+      // Zero KV & compressed-key scales for warmup pages so uninitialized VRAM
+      // never introduces NaN/Inf during sparse graph capture.
+      st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+        CudaDeviceGuard guard(dev_id);
+        auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+        auto &rsl = rt.slots[0];
+        for (auto &akv : rsl.attn_kv) {
+          EDGENG_CUDA_CHECK(
+              cudaMemsetAsync(akv.kv.k_scales, 0, sc_bytes, rt.stream));
+          EDGENG_CUDA_CHECK(
+              cudaMemsetAsync(akv.kv.v_scales, 0, sc_bytes, rt.stream));
+          EDGENG_CUDA_CHECK(
+              cudaMemsetAsync(akv.k_comp_scale, 0, kc_sc_bytes, rt.stream));
+        }
+        if (has_mtp_ && rsl.mtp_kv.kv.k_scales != nullptr) {
+          EDGENG_CUDA_CHECK(
+              cudaMemsetAsync(rsl.mtp_kv.kv.k_scales, 0, sc_bytes, rt.stream));
+          EDGENG_CUDA_CHECK(
+              cudaMemsetAsync(rsl.mtp_kv.kv.v_scales, 0, sc_bytes, rt.stream));
+          EDGENG_CUDA_CHECK(cudaMemsetAsync(rsl.mtp_kv.k_comp_scale, 0,
+                                            kc_sc_bytes, rt.stream));
+        }
+        return Status::ok();
+      });
+      if (!st.is_ok()) {
+        cleanup();
+        return st;
+      }
+
+      for (int32_t tkv : active_targets) {
+        sl.main_kv_len = tkv;
+        sl.mtp_kv_len = has_mtp_ ? (tkv - 1) : 0;
+        sl.next_text_pos = tkv;
+        sl.mrope_pos_delta = 0;
+        sl.pending_tok = 1;
+        if (warm_k > 0) {
+          std::vector<int32_t> acc;
+          st = mtp_step(warm_k, 0.0f, acc, nullptr, 0);
+          if (!st.is_ok()) {
+            cleanup();
+            return st;
+          }
+          graphs_warmed += 2;
+        } else {
+          st = decode_step(0.0f, next_tok, nullptr, 0);
+          if (!st.is_ok()) {
+            cleanup();
+            return st;
+          }
+          ++graphs_warmed;
+        }
+      }
+    }
+  }
+
+  // 3. Minimal ViT warmup (image_hash = 0 bypasses LRU cache) to initialize
+  //    cuBLAS handles and vision kernels once before serving.
+  bool vision_warmed = false;
+  if (has_vision_) {
+    const int32_t m = std::max(2, vision_cfg_.spatial_merge_size);
+    const std::array<int32_t, 3> g = {1, m, m};
+    std::vector<uint16_t> dummy_px(
+        static_cast<size_t>(m * m) * vision_cfg_.patch_input_dim(), 0);
+    std::vector<uint16_t> vis_emb;
+    st = impl_->vision_encoder.encode_image(dummy_px.data(), g,
+                                            /*image_hash=*/0, vis_emb);
+    if (!st.is_ok()) {
+      cleanup();
+      return st;
+    }
+    vision_warmed = true;
+  }
+
+  cleanup();
+  const auto t1 = std::chrono::steady_clock::now();
+  const double warm_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  std::fprintf(stderr,
+               "[EdgeNG] Warmup complete in %.1f ms (prefill=%d, graphs=%d, "
+               "mtp_k=%d, vision=%d)\n",
+               warm_ms, warm_prefill, graphs_warmed, warm_k,
+               vision_warmed ? 1 : 0);
+  return Status::ok();
+}
+
 int32_t Qwen4DualGpuEngine::available_kv_pages() const {
   return impl_ ? impl_->prefix_cache.available_gpu_pages() : 0;
 }
@@ -5644,6 +5843,8 @@ public:
     default_mtp_k_ = cfg.enable_mtp ? cfg.max_mtp_k : 0;
     return engine_.init(qcfg);
   }
+
+  Status warmup() override { return engine_.warmup(default_mtp_k_); }
 
   int32_t max_batch_size() const override { return engine_.max_batch_slots(); }
 

@@ -1,0 +1,38 @@
+add_library(edgeng_kernels_sm86 SHARED
+  src/nvfp4_moe.cu
+)
+add_library(edgeng::kernels_sm86 ALIAS edgeng_kernels_sm86)
+
+target_include_directories(edgeng_kernels_sm86
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(edgeng_kernels_sm86
+  PUBLIC
+    edgeng::core
+    CUDA::cudart
+)
+
+target_compile_options(edgeng_kernels_sm86 PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
+)
+
+if(EDGENG_BUILD_TESTS)
+  add_executable(test_nvfp4_moe tests/test_nvfp4_moe.cu)
+  target_link_libraries(test_nvfp4_moe PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(test_nvfp4_moe PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+  add_test(NAME test_nvfp4_moe COMMAND test_nvfp4_moe)
+endif()
+
+if(EDGENG_BUILD_BENCHMARKS)
+  add_executable(bench_nvfp4_moe benchmarks/bench_nvfp4_moe.cu)
+  target_link_libraries(bench_nvfp4_moe PRIVATE edgeng::kernels_sm86 edgeng::core)
+  target_compile_options(bench_nvfp4_moe PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  )
+endif()

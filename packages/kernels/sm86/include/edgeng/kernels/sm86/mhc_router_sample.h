@@ -100,16 +100,41 @@ Status launch_tp2_local_topk(const __nv_bfloat16 *logits_bf16,
                              LocalTopKWorkspace *workspace,
                              cudaStream_t stream);
 
+// Optional CUDA-Graph-safe device overrides, top_k/top_p filtering, and sparse
+// proposal distribution (`draft_cand_ids`, `draft_q_rows`) for unbiased
+// DFlash2 speculative rejection sampling.
+struct Tp2MtpSampleOptions {
+  const float *d_temperature = nullptr;   // optional device scalar override
+  const float *d_top_p = nullptr;         // optional device scalar override
+  const int32_t *d_top_k = nullptr;       // optional device scalar override
+  float top_p = 1.0f;                     // host fallback when d_top_p==nullptr
+  int32_t top_k = 0;                      // host fallback (<=0: disabled)
+  const float *rand_u_resample = nullptr; // optional independent Uniform(0,1)
+                                          // [K] for residual draw on rejection
+  const int32_t *draft_cand_ids = nullptr; // optional [K, draft_top_k]
+  const float *draft_q_rows = nullptr;     // optional [K, draft_top_k]
+  int32_t draft_top_k = 0;                 // candidates per draft row (e.g. 16)
+};
+
 // Merges GPU 0 + GPU 1 LocalTopKPackets into exact global greedy/softmax
-// probabilities and executes Device-Side MTP Speculative Rejection Sampling:
+// probabilities (with optional top_k / top_p truncation) and executes
+// Device-Side MTP Speculative Rejection Sampling:
 //   - Verify window has W = K + 1 positions (0..K):
 //       positions 0..K-1 verify `draft_tokens[0..K-1]`
 //       position  K      samples bonus token if all K drafts are accepted!
 //   - temperature <= 0.0f: exact deterministic greedy verification.
-//   - temperature >  0.0f: exact stochastic rejection sampling using `rand_u`.
+//   - temperature >  0.0f: exact unbiased stochastic rejection sampling using
+//     `rand_u` (accept/bonus) and `opts.rand_u_resample` (residual draw).
 //   - Writes `accepted_tokens[0..*d_num_accept-1]`, `*d_num_accept` in
-//   [1..K+1],
-//     and `*d_stop_flag` (1 if any accepted token == eos_token_id, else 0).
+//     [1..K+1], and `*d_stop_flag` (1 if any accepted token == eos_token_id).
+Status launch_tp2_merge_and_mtp_sample(
+    const LocalTopKPacket *pkt_rank0, const LocalTopKPacket *pkt_rank1,
+    const int32_t *draft_tokens, const float *draft_probs, const float *rand_u,
+    int32_t num_draft_k, float temperature, int32_t eos_token_id,
+    int32_t *accepted_tokens_out, int32_t *d_num_accept_out,
+    uint32_t *d_stop_flag_out, const Tp2MtpSampleOptions &opts,
+    cudaStream_t stream);
+
 Status launch_tp2_merge_and_mtp_sample(
     const LocalTopKPacket *pkt_rank0, const LocalTopKPacket *pkt_rank1,
     const int32_t *draft_tokens, const float *draft_probs, const float *rand_u,

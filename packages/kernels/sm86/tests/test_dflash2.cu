@@ -507,8 +507,11 @@ void test_selector_host_uva() {
   CHECK_CUDA(cudaMalloc(&d_out_probs, B * kGamma * sizeof(float)));
   CHECK_CUDA(cudaMalloc(&ws.cand_ids, B * kGamma * kTopK * sizeof(int32_t)));
   CHECK_CUDA(cudaMalloc(&ws.unary_logits, B * kGamma * kTopK * sizeof(float)));
+  CHECK_CUDA(cudaMalloc(&ws.q_rows, B * kGamma * kTopK * sizeof(float)));
   CHECK_CUDA(
       cudaMalloc(&ws.edge_scores, B * kGamma * kTopK * kTopK * sizeof(float)));
+  float *d_temps = nullptr;
+  CHECK_CUDA(cudaMalloc(&d_temps, B * sizeof(float)));
 
   CHECK_CUDA(cudaMemcpy(d_p0, h_p0.data(),
                         h_p0.size() * sizeof(LocalTopKPacket),
@@ -547,13 +550,23 @@ void test_selector_host_uva() {
     }
   }
 
-  // 2. Stochastic check (valid probs in (0, 1])
+  // 2. Stochastic check (valid probs in (0, 1] and q_rows sum to 1.0)
   CHECK_OK(launch_dflash2_selector_merge_score_walk(
       d_p0, d_p1, d_hsel, d_anchor, d_pred_uva, d_succ_uva, d_u, B, kGamma,
       kRank, kTopK, 1.0f, 1.0f, ws, d_out_toks, d_out_probs, 0));
   CHECK_CUDA(cudaDeviceSynchronize());
+  std::vector<float> got_q(B * kGamma * kTopK);
+  std::vector<int32_t> got_cids(B * kGamma * kTopK);
+  CHECK_CUDA(cudaMemcpy(got_toks.data(), d_out_toks,
+                        got_toks.size() * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost));
   CHECK_CUDA(cudaMemcpy(got_probs.data(), d_out_probs,
                         got_probs.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaMemcpy(got_q.data(), ws.q_rows, got_q.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaMemcpy(got_cids.data(), ws.cand_ids,
+                        got_cids.size() * sizeof(int32_t),
                         cudaMemcpyDeviceToHost));
   for (int i = 0; i < B * kGamma; ++i) {
     if (!(got_probs[i] > 0.0f && got_probs[i] <= 1.0f)) {
@@ -561,9 +574,58 @@ void test_selector_host_uva() {
                    got_probs[i]);
       std::exit(1);
     }
+    float q_sum = 0.0f;
+    float q_matched = -1.0f;
+    for (int c = 0; c < kTopK; ++c) {
+      q_sum += got_q[i * kTopK + c];
+      if (got_cids[i * kTopK + c] == got_toks[i]) {
+        q_matched = got_q[i * kTopK + c];
+      }
+    }
+    if (std::fabs(q_sum - 1.0f) > 1e-4f ||
+        std::fabs(q_matched - got_probs[i]) > 1e-5f) {
+      std::fprintf(
+          stderr, "selector q_rows mismatch at %d: sum=%f matched=%f prob=%f\n",
+          i, q_sum, q_matched, got_probs[i]);
+      std::exit(1);
+    }
   }
-  std::printf("[PASS] selector (Host UVA codebooks, greedy=exact, T=1.0 ok)\n");
 
+  // 3. Per-batch device temperature override: b=0 greedy (0.0), b=1 T=1.0!
+  float h_temps[B] = {0.0f, 1.0f};
+  CHECK_CUDA(
+      cudaMemcpy(d_temps, h_temps, sizeof(h_temps), cudaMemcpyHostToDevice));
+  CHECK_OK(launch_dflash2_selector_merge_score_walk(
+      d_p0, d_p1, d_hsel, d_anchor, d_pred_uva, d_succ_uva, d_u, B, kGamma,
+      kRank, kTopK, 1.0f, 0.5f, ws, d_out_toks, d_out_probs, 0, d_temps));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  CHECK_CUDA(cudaMemcpy(got_toks.data(), d_out_toks,
+                        got_toks.size() * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaMemcpy(got_probs.data(), d_out_probs,
+                        got_probs.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaMemcpy(got_q.data(), ws.q_rows, got_q.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+  for (int e = 0; e < kGamma; ++e) {
+    if (got_toks[e] != ref_toks[e] || std::fabs(got_probs[e] - 1.0f) > 1e-6f) {
+      std::fprintf(stderr, "mixed-temp b=0 greedy mismatch at %d\n", e);
+      std::exit(1);
+    }
+    float q_sum = 0.0f;
+    for (int c = 0; c < kTopK; ++c) {
+      q_sum += got_q[(kGamma + e) * kTopK + c];
+    }
+    if (std::fabs(q_sum - 1.0f) > 1e-4f) {
+      std::fprintf(stderr, "mixed-temp b=1 q_rows sum mismatch at %d: %f\n", e,
+                   q_sum);
+      std::exit(1);
+    }
+  }
+  std::printf("[PASS] selector (Host UVA codebooks, greedy=exact, q_rows & "
+              "per-batch d_temperatures ok)\n");
+
+  cudaFree(d_temps);
   cudaFree(d_p0);
   cudaFree(d_p1);
   cudaFree(d_hsel);
@@ -573,6 +635,7 @@ void test_selector_host_uva() {
   cudaFree(d_out_probs);
   cudaFree(ws.cand_ids);
   cudaFree(ws.unary_logits);
+  cudaFree(ws.q_rows);
   cudaFree(ws.edge_scores);
   cudaFreeHost(h_pred);
   cudaFreeHost(h_succ);

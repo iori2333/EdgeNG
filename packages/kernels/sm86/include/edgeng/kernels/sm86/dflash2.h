@@ -27,6 +27,9 @@ struct DFlash2Workspace {
   // [max_B * (max_block_size - 1) * kDFlash2MaxTopK]
   int32_t *cand_ids = nullptr;
   float *unary_logits = nullptr;
+  // [max_B * (max_block_size - 1) * kDFlash2MaxTopK] realized path proposal
+  // distributions q_rows[b, e, c] for unbiased speculative rejection sampling.
+  float *q_rows = nullptr;
   // [max_B * (max_block_size - 1) * kDFlash2MaxTopK * kDFlash2MaxTopK]
   float *edge_scores = nullptr;
 };
@@ -153,9 +156,12 @@ Status launch_dflash2_sliding_attn(
 //      per candidate row into SMEM:
 //        score[b, e, p, c] = unary[b, e, c]
 //                          + dot(A[pred(b,e,p)] * h_sel[b, e], B[cand(b,e,c)])
-//   3. Runs exact `selector_walk` (greedy if `temperature <= 0`, else
+//   3. Runs exact `selector_walk` (greedy if `temp <= 0`, else
 //      temperature-scaled softmax sampling with `rand_u [B, gamma]`):
-//      writes `draft_tokens_out [B * gamma]` and `draft_probs_out [B * gamma]`.
+//      writes `draft_tokens_out [B * gamma]`, `draft_probs_out [B * gamma]`,
+//      and (when `ws.q_rows != nullptr`) full realized `q_rows [B * gamma, K]`.
+//      When `d_temperatures != nullptr`, reads per-batch-item temperature on
+//      device so a single captured CUDA Graph serves both greedy and T > 0.
 Status launch_dflash2_selector_merge_score_walk(
     const LocalTopKPacket *pkt_rank0, const LocalTopKPacket *pkt_rank1,
     const __nv_bfloat16 *h_sel, const int32_t *d_anchor_tokens,
@@ -163,6 +169,7 @@ Status launch_dflash2_selector_merge_score_walk(
     const __nv_bfloat16 *successor_codebook, const float *d_rand_u,
     int32_t batch_size, int32_t gamma, int32_t selector_rank, int32_t top_k,
     float output_multiplier, float temperature, DFlash2Workspace &ws,
-    int32_t *draft_tokens_out, float *draft_probs_out, cudaStream_t stream);
+    int32_t *draft_tokens_out, float *draft_probs_out, cudaStream_t stream,
+    const float *d_temperatures = nullptr);
 
 } // namespace edgeng::kernels::sm86

@@ -1461,13 +1461,16 @@ __global__ void __launch_bounds__(256, 2) dflash2_selector_score_edges_kernel(
 
 __global__ void dflash2_selector_walk_kernel(
     const float *__restrict__ edge_scores, const int32_t *__restrict__ cand_ids,
-    const float *__restrict__ d_rand_u, int32_t gamma, int32_t top_k,
+    const float *__restrict__ d_rand_u,
+    const float *__restrict__ d_temperatures, int32_t gamma, int32_t top_k,
     float temperature, int32_t *__restrict__ draft_tokens_out,
-    float *__restrict__ draft_probs_out) {
+    float *__restrict__ draft_probs_out, float *__restrict__ q_rows_out) {
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t lane = static_cast<int32_t>(threadIdx.x); // 0..31
-  const bool greedy = (temperature <= 0.0f);
-  const float inv_temp = greedy ? 1.0f : (1.0f / fmaxf(temperature, 1e-5f));
+  const float req_temp =
+      (d_temperatures != nullptr) ? d_temperatures[b] : temperature;
+  const bool greedy = (req_temp <= 0.0f);
+  const float inv_temp = greedy ? 1.0f : (1.0f / fmaxf(req_temp, 1e-5f));
 
   int32_t prev = 0;
   for (int32_t e = 0; e < gamma; ++e) {
@@ -1480,6 +1483,7 @@ __global__ void dflash2_selector_walk_kernel(
 
     int32_t picked = 0;
     float picked_prob = 1.0f;
+    float lane_q = 0.0f;
 
     if (greedy) {
       // Exact deterministic argmax breaking ties toward smallest lane index.
@@ -1496,6 +1500,7 @@ __global__ void dflash2_selector_walk_kernel(
       }
       picked = best_i;
       picked_prob = 1.0f;
+      lane_q = (lane == picked) ? 1.0f : 0.0f;
     } else {
       const float max_s = warp_reduce_max(sc);
       const float ex = (lane < top_k) ? __expf((sc - max_s) * inv_temp) : 0.0f;
@@ -1516,8 +1521,12 @@ __global__ void dflash2_selector_walk_kernel(
           __ballot_sync(0xFFFFFFFFu, (lane < top_k) && (u >= cdf));
       picked = min(__popc(mask), top_k - 1);
       picked_prob = __shfl_sync(0xFFFFFFFFu, p, picked);
+      lane_q = p;
     }
 
+    if (q_rows_out != nullptr && lane < top_k) {
+      q_rows_out[static_cast<size_t>(row) * top_k + lane] = lane_q;
+    }
     if (lane == 0) {
       draft_tokens_out[row] =
           cand_ids[static_cast<size_t>(row) * top_k + picked];
@@ -1740,7 +1749,8 @@ Status launch_dflash2_selector_merge_score_walk(
     const __nv_bfloat16 *successor_codebook, const float *d_rand_u,
     int32_t batch_size, int32_t gamma, int32_t selector_rank, int32_t top_k,
     float output_multiplier, float temperature, DFlash2Workspace &ws,
-    int32_t *draft_tokens_out, float *draft_probs_out, cudaStream_t stream) {
+    int32_t *draft_tokens_out, float *draft_probs_out, cudaStream_t stream,
+    const float *d_temperatures) {
   if (batch_size <= 0 || gamma <= 0)
     return Status::ok();
   if (top_k <= 0 || top_k > kDFlash2MaxTopK || selector_rank <= 0 ||
@@ -1762,8 +1772,8 @@ Status launch_dflash2_selector_merge_score_walk(
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   dflash2_selector_walk_kernel<<<batch_size, 32, 0, stream>>>(
-      ws.edge_scores, ws.cand_ids, d_rand_u, gamma, top_k, temperature,
-      draft_tokens_out, draft_probs_out);
+      ws.edge_scores, ws.cand_ids, d_rand_u, d_temperatures, gamma, top_k,
+      temperature, draft_tokens_out, draft_probs_out, ws.q_rows);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }

@@ -494,6 +494,181 @@ void test_tp2_topk_and_mtp_sample() {
   cudaFree(d_stop);
 }
 
+void test_tp2_unbiased_sampling_topk_topp_and_graph() {
+  // Construct exact 4-token distribution:
+  //   rank 0 holds ids {10, 12} with probs {0.40, 0.20}
+  //   rank 1 holds ids {11, 13} with probs {0.30, 0.10}
+  // Logits = log(prob), sum(exp(logits)) = 1.0 -> global_lse = 0.0.
+  LocalTopKPacket h_p0[2]{}, h_p1[2]{};
+  for (int w = 0; w < 2; ++w) {
+    for (int i = 0; i < kTp2TopK; ++i) {
+      h_p0[w].topk_ids[i] = -1;
+      h_p0[w].topk_logits[i] = -1e30f;
+      h_p1[w].topk_ids[i] = -1;
+      h_p1[w].topk_logits[i] = -1e30f;
+    }
+    h_p0[w].topk_ids[0] = 10;
+    h_p0[w].topk_logits[0] = std::log(0.40f);
+    h_p0[w].topk_ids[1] = 12;
+    h_p0[w].topk_logits[1] = std::log(0.20f);
+    h_p0[w].max_logit = h_p0[w].topk_logits[0];
+    h_p0[w].log_sum_exp = std::log(0.60f);
+
+    h_p1[w].topk_ids[0] = 11;
+    h_p1[w].topk_logits[0] = std::log(0.30f);
+    h_p1[w].topk_ids[1] = 13;
+    h_p1[w].topk_logits[1] = std::log(0.10f);
+    h_p1[w].max_logit = h_p1[w].topk_logits[0];
+    h_p1[w].log_sum_exp = std::log(0.40f);
+  }
+
+  LocalTopKPacket *d_p0 = nullptr, *d_p1 = nullptr;
+  int32_t *d_draft = nullptr, *d_cand = nullptr, *d_acc = nullptr,
+          *d_nacc = nullptr, *d_topk = nullptr;
+  float *d_qrows = nullptr, *d_u = nullptr, *d_ures = nullptr,
+        *d_temp = nullptr, *d_topp = nullptr;
+  uint32_t *d_stop = nullptr;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_p0, 2 * sizeof(LocalTopKPacket)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_p1, 2 * sizeof(LocalTopKPacket)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_draft, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_cand, 4 * sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_qrows, 4 * sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_u, 2 * sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_ures, 2 * sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_temp, sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_topp, sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_topk, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_acc, 2 * sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_nacc, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_stop, sizeof(uint32_t)));
+
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_p0, h_p0, 2 * sizeof(LocalTopKPacket),
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_p1, h_p1, 2 * sizeof(LocalTopKPacket),
+                               cudaMemcpyHostToDevice));
+
+  // 1. Device-side (d_temp, d_top_p, d_top_k) inside ONE captured CUDA Graph:
+  //    replay #1 greedy (T=0) -> must reject draft 11 and emit argmax 10.
+  //    replay #2 T=1.0, top_k=2 -> must reject draft 12 (rank 3 pruned) even
+  //    at u_accept=0.0, and emit in {10, 11}.
+  //    replay #3 T=1.0, top_p=0.65 (top_k=0) -> keeps {10, 11} (0.4+0.3>=0.65),
+  //    rejects draft 12.
+  cudaStream_t stream;
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  EDGENG_CUDA_ABORT(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  Tp2MtpSampleOptions gopts;
+  gopts.d_temperature = d_temp;
+  gopts.d_top_p = d_topp;
+  gopts.d_top_k = d_topk;
+  gopts.rand_u_resample = d_ures;
+  gopts.draft_cand_ids = d_cand;
+  gopts.draft_q_rows = d_qrows;
+  gopts.draft_top_k = 4;
+
+  EDGENG_CUDA_ABORT(
+      cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  check(launch_tp2_merge_and_mtp_sample(d_p0, d_p1, d_draft, nullptr, d_u, 1,
+                                        0.0f, 999, d_acc, d_nacc, d_stop, gopts,
+                                        stream)
+            .is_ok(),
+        "capture temp-agnostic sample graph");
+  EDGENG_CUDA_ABORT(cudaStreamEndCapture(stream, &graph));
+  EDGENG_CUDA_ABORT(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+  const int32_t h_cand[4] = {10, 11, 12, 13};
+  const float h_q[4] = {0.10f, 0.60f, 0.25f, 0.05f};
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_cand, h_cand, sizeof(h_cand), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_qrows, h_q, sizeof(h_q), cudaMemcpyHostToDevice));
+
+  auto run_graph_once = [&](int32_t draft_tok, float temp, float top_p,
+                            int32_t top_k, float u_acc, float u_res,
+                            int32_t &out_tok, int32_t &out_nacc) {
+    float hu[2] = {u_acc, 0.01f};
+    float hur[2] = {u_res, 0.01f};
+    EDGENG_CUDA_ABORT(cudaMemcpyAsync(d_draft, &draft_tok, 4,
+                                      cudaMemcpyHostToDevice, stream));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpyAsync(d_temp, &temp, 4, cudaMemcpyHostToDevice, stream));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpyAsync(d_topp, &top_p, 4, cudaMemcpyHostToDevice, stream));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpyAsync(d_topk, &top_k, 4, cudaMemcpyHostToDevice, stream));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpyAsync(d_u, hu, 8, cudaMemcpyHostToDevice, stream));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpyAsync(d_ures, hur, 8, cudaMemcpyHostToDevice, stream));
+    EDGENG_CUDA_ABORT(cudaGraphLaunch(exec, stream));
+    EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream));
+    EDGENG_CUDA_ABORT(cudaMemcpy(&out_tok, d_acc, 4, cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(cudaMemcpy(&out_nacc, d_nacc, 4, cudaMemcpyDeviceToHost));
+  };
+
+  int32_t tok = -1, nacc = 0;
+  // Replay 1: greedy via device temp = 0.0f.
+  run_graph_once(11, 0.0f, 1.0f, 0, 0.0f, 0.5f, tok, nacc);
+  check(nacc == 1 && tok == 10, "graph greedy replay failed");
+
+  // Replay 2: T=1.0, top_k=2 prunes token 12 (rank 3).
+  run_graph_once(12, 1.0f, 1.0f, 2, 0.0f, 0.5f, tok, nacc);
+  check(nacc == 1 && (tok == 10 || tok == 11), "graph top_k=2 replay failed");
+
+  // Replay 3: T=1.0, top_p=0.65 keeps {10, 11}, prunes 12.
+  run_graph_once(12, 1.0f, 0.65f, 0, 0.0f, 0.5f, tok, nacc);
+  check(nacc == 1 && (tok == 10 || tok == 11),
+        "graph top_p=0.65 replay failed");
+
+  // 2. Exact unbiased marginal distribution check with full q_rows!
+  //    p = {0.40, 0.30, 0.20, 0.10}, q = {0.10, 0.60, 0.25, 0.05}.
+  //    Integrate over draft_c in 0..3 weighted by q[c] and 20x20 grid of
+  //    (u_acc, u_res) midpoints -> marginal emitted probs MUST equal p!
+  double marg[4] = {0.0, 0.0, 0.0, 0.0};
+  constexpr int kGrid = 20;
+  const double cell_w = 1.0 / (kGrid * kGrid);
+  for (int c = 0; c < 4; ++c) {
+    for (int ia = 0; ia < kGrid; ++ia) {
+      const float ua = (ia + 0.5f) / kGrid;
+      for (int ir = 0; ir < kGrid; ++ir) {
+        const float ur = (ir + 0.5f) / kGrid;
+        run_graph_once(h_cand[c], 1.0f, 1.0f, 0, ua, ur, tok, nacc);
+        check(tok >= 10 && tok <= 13, "unbiased sample out of range");
+        marg[tok - 10] += static_cast<double>(h_q[c]) * cell_w;
+      }
+    }
+  }
+  const double ref_p[4] = {0.40, 0.30, 0.20, 0.10};
+  for (int i = 0; i < 4; ++i) {
+    if (std::fabs(marg[i] - ref_p[i]) > 0.015) {
+      std::fprintf(stderr,
+                   "Unbiased q_rows marginal mismatch[%d]: got=%.4f ref=%.4f\n",
+                   i, marg[i], ref_p[i]);
+      std::exit(1);
+    }
+  }
+  std::printf("[PASS] TP2 Temp-Agnostic Graph + top_k/top_p + Unbiased q_rows "
+              "marginal=[%.3f,%.3f,%.3f,%.3f]\n",
+              marg[0], marg[1], marg[2], marg[3]);
+
+  EDGENG_CUDA_ABORT(cudaGraphExecDestroy(exec));
+  EDGENG_CUDA_ABORT(cudaGraphDestroy(graph));
+  EDGENG_CUDA_ABORT(cudaStreamDestroy(stream));
+  cudaFree(d_p0);
+  cudaFree(d_p1);
+  cudaFree(d_draft);
+  cudaFree(d_cand);
+  cudaFree(d_qrows);
+  cudaFree(d_u);
+  cudaFree(d_ures);
+  cudaFree(d_temp);
+  cudaFree(d_topp);
+  cudaFree(d_topk);
+  cudaFree(d_acc);
+  cudaFree(d_nacc);
+  cudaFree(d_stop);
+}
+
 } // namespace
 
 int main() {
@@ -518,6 +693,7 @@ int main() {
   test_tp2_packet(16385, false, true);
   test_tp2_packet(131072, false, true);
   test_tp2_topk_and_mtp_sample();
+  test_tp2_unbiased_sampling_topk_topp_and_graph();
   std::printf("test_mhc_router_sample ALL PASSED\n");
   return 0;
 }

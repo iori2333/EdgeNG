@@ -916,31 +916,47 @@ tp2_topk_merge_kernel(const LocalTopKWorkspace *__restrict__ workspace,
 }
 
 // Single-block device-side TP2 Merge + Exact MTP Rejection Sampling!
-// Runs in ~2 us with ZERO host sync; directly feeds GDN Commit & CUDA WHILE!
+// Runs in ~2-4 us with ZERO host sync; supports device-side (temp, top_p,
+// top_k) overrides for temperature-agnostic CUDA Graphs, exact Top-64
+// top_k/top_p truncation, and full sparse `draft_q_rows` unbiased residual
+// resampling for DFlash2.
 __global__ void tp2_merge_and_mtp_sample_kernel(
     const LocalTopKPacket *__restrict__ pkt0,
     const LocalTopKPacket *__restrict__ pkt1,
     const int32_t *__restrict__ draft_tokens,
     const float *__restrict__ draft_probs, const float *__restrict__ rand_u,
-    int32_t num_draft_k, float temperature, int32_t eos_token_id,
-    int32_t *__restrict__ accepted_tokens, int32_t *__restrict__ d_num_accept,
-    uint32_t *__restrict__ d_stop_flag) {
+    const float *__restrict__ rand_u_resample,
+    const int32_t *__restrict__ draft_cand_ids,
+    const float *__restrict__ draft_q_rows, int32_t draft_top_k,
+    int32_t num_draft_k, float temperature, float host_top_p,
+    int32_t host_top_k, const float *__restrict__ d_temperature,
+    const float *__restrict__ d_top_p, const int32_t *__restrict__ d_top_k,
+    int32_t eos_token_id, int32_t *__restrict__ accepted_tokens,
+    int32_t *__restrict__ d_num_accept, uint32_t *__restrict__ d_stop_flag) {
   if (threadIdx.x != 0)
     return;
 
-  const bool greedy = (temperature <= 0.0f);
-  const float inv_temp = greedy ? 1.0f : (1.0f / temperature);
+  const float temp = (d_temperature != nullptr) ? *d_temperature : temperature;
+  const float top_p = (d_top_p != nullptr) ? *d_top_p : host_top_p;
+  const int32_t top_k = (d_top_k != nullptr) ? *d_top_k : host_top_k;
+  const bool greedy = (temp <= 0.0f);
+  const float inv_temp = greedy ? 1.0f : (1.0f / fmaxf(temp, 1e-5f));
+  const bool use_top_k = (top_k > 0);
+  const bool use_top_p = (top_p > 0.0f && top_p < 1.0f - 1e-6f);
+  const bool has_sparse_q =
+      (draft_cand_ids != nullptr && draft_q_rows != nullptr && draft_top_k > 0);
 
   int32_t n_accept = 0;
   uint32_t hit_eos = 0u;
 
   auto sample_from_merged = [&](int32_t pos, int32_t draft_tok, float draft_p,
-                                float u_rand, bool is_verify_pos,
-                                bool &accepted_out, int32_t &sampled_tok_out) {
+                                float u_accept, float u_res_opt, bool has_u_res,
+                                bool is_verify_pos, bool &accepted_out,
+                                int32_t &sampled_tok_out) {
     const LocalTopKPacket &p0 = pkt0[pos];
     const LocalTopKPacket &p1 = pkt1[pos];
 
-    // Exact global Top-1 argmax (for greedy mode).
+    // Exact global Top-1 argmax (for greedy mode and safe fallback).
     const float m0 = p0.topk_logits[0];
     const float m1 = p1.topk_logits[0];
     const int32_t argmax_id =
@@ -959,86 +975,196 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
       return;
     }
 
-    // Exact merged global LogSumExp (temperature = 1.0 uses exact LSE; for
-    // general temperature, compute normalized Top-64 distribution).
-    const float g_max = fmaxf(m0, m1);
-    float probs[2 * kTp2TopK];
+    // 1. Exact descending 2-way merge of rank-0 and rank-1 sorted Top-32
+    //    packets into sorted global Top-64 `(ids[0..n_valid-1],
+    //    logits[0..n_valid-1])`.
     int32_t ids[2 * kTp2TopK];
-    float sum_p = 0.0f;
-    for (int i = 0; i < kTp2TopK; ++i) {
-      ids[i] = p0.topk_ids[i];
-      probs[i] =
-          (ids[i] >= 0) ? __expf((p0.topk_logits[i] - g_max) * inv_temp) : 0.0f;
-      sum_p += probs[i];
+    float logits[2 * kTp2TopK];
+    int32_t i0 = 0;
+    int32_t i1 = 0;
+    int32_t n_valid = 0;
+    while (n_valid < 2 * kTp2TopK) {
+      const bool v0 = (i0 < kTp2TopK && p0.topk_ids[i0] >= 0);
+      const bool v1 = (i1 < kTp2TopK && p1.topk_ids[i1] >= 0);
+      if (!v0 && !v1)
+        break;
+      bool take0 = false;
+      if (v0 && v1) {
+        const float l0 = p0.topk_logits[i0];
+        const float l1 = p1.topk_logits[i1];
+        take0 = (l0 > l1) || (l0 == l1 && p0.topk_ids[i0] <= p1.topk_ids[i1]);
+      } else {
+        take0 = v0;
+      }
+      if (take0) {
+        ids[n_valid] = p0.topk_ids[i0];
+        logits[n_valid] = p0.topk_logits[i0];
+        ++i0;
+      } else {
+        ids[n_valid] = p1.topk_ids[i1];
+        logits[n_valid] = p1.topk_logits[i1];
+        ++i1;
+      }
+      ++n_valid;
     }
-    for (int i = 0; i < kTp2TopK; ++i) {
-      ids[kTp2TopK + i] = p1.topk_ids[i];
-      probs[kTp2TopK + i] = (ids[kTp2TopK + i] >= 0)
-                                ? __expf((p1.topk_logits[i] - g_max) * inv_temp)
-                                : 0.0f;
-      sum_p += probs[kTp2TopK + i];
-    }
-    // Use exact global denominator when temperature == 1.0f.
-    float denom = sum_p;
-    if (fabsf(temperature - 1.0f) < 1e-5f) {
-      const float lse_max = fmaxf(p0.log_sum_exp, p1.log_sum_exp);
-      const float global_lse = lse_max + logf(__expf(p0.log_sum_exp - lse_max) +
-                                              __expf(p1.log_sum_exp - lse_max));
-      denom = __expf(global_lse - g_max);
-    }
-    const float inv_denom = (denom > 1e-30f) ? (1.0f / denom) : 1.0f;
 
-    if (is_verify_pos) {
-      float p_target = 0.0f;
-      for (int i = 0; i < 2 * kTp2TopK; ++i) {
-        if (ids[i] == draft_tok) {
-          p_target = probs[i] * inv_denom;
-          break;
-        }
-      }
-      const float ratio = (draft_p > 1e-12f) ? (p_target / draft_p) : 1.0f;
-      if (u_rand <= fminf(1.0f, ratio)) {
-        accepted_out = true;
-        sampled_tok_out = draft_tok;
-        return;
-      }
-      // Rejection: sample from residual distribution norm(max(0, p_target -
-      // q)).
-      accepted_out = false;
-      float res_sum = 0.0f;
-      for (int i = 0; i < 2 * kTp2TopK; ++i) {
-        float p_i = probs[i] * inv_denom;
-        if (ids[i] == draft_tok) {
-          p_i = fmaxf(0.0f, p_i - draft_p);
-        }
-        probs[i] = p_i;
-        res_sum += p_i;
-      }
-      float thr = u_rand * res_sum;
-      float cum = 0.0f;
+    if (n_valid == 0) {
+      accepted_out = is_verify_pos && (draft_tok == argmax_id);
       sampled_tok_out = argmax_id;
-      for (int i = 0; i < 2 * kTp2TopK; ++i) {
-        cum += probs[i];
-        if (cum >= thr && ids[i] >= 0) {
-          sampled_tok_out = ids[i];
-          break;
-        }
-      }
       return;
     }
 
-    // Bonus token at position K: sample directly from merged target
-    // distribution.
-    accepted_out = true;
-    float thr = u_rand * sum_p;
-    float cum = 0.0f;
-    sampled_tok_out = argmax_id;
-    for (int i = 0; i < 2 * kTp2TopK; ++i) {
-      cum += probs[i];
-      if (cum >= thr && ids[i] >= 0) {
-        sampled_tok_out = ids[i];
+    // 2. Unnormalized temperature-scaled weights + exact full-vocab
+    //    denominator when temp == 1.0f.
+    const float g_max = logits[0];
+    float probs[2 * kTp2TopK];
+    float sum_w = 0.0f;
+    for (int32_t i = 0; i < n_valid; ++i) {
+      const float wi = __expf((logits[i] - g_max) * inv_temp);
+      probs[i] = wi;
+      sum_w += wi;
+    }
+
+    float denom_full = sum_w;
+    if (fabsf(temp - 1.0f) < 1e-5f) {
+      const float lse_max = fmaxf(p0.log_sum_exp, p1.log_sum_exp);
+      const float global_lse = lse_max + logf(__expf(p0.log_sum_exp - lse_max) +
+                                              __expf(p1.log_sum_exp - lse_max));
+      denom_full = fmaxf(sum_w, __expf(global_lse - g_max));
+    }
+
+    // 3. Apply top_k then top_p truncation and normalize target probabilities
+    //    `probs[0..n_keep-1]`.
+    int32_t n_keep = n_valid;
+    float p_sum = 0.0f;
+    if (!use_top_k && !use_top_p) {
+      const float inv_d = (denom_full > 1e-30f) ? (1.0f / denom_full) : 1.0f;
+      for (int32_t i = 0; i < n_keep; ++i) {
+        probs[i] *= inv_d;
+        p_sum += probs[i];
+      }
+    } else {
+      if (use_top_k && top_k < n_keep) {
+        n_keep = top_k;
+      }
+      float sum_k = 0.0f;
+      for (int32_t i = 0; i < n_keep; ++i) {
+        sum_k += probs[i];
+      }
+      if (use_top_p) {
+        const float base_sum = use_top_k ? sum_k : denom_full;
+        const float p_thresh = top_p * base_sum;
+        float cum_w = 0.0f;
+        int32_t cut = 0;
+        for (int32_t i = 0; i < n_keep; ++i) {
+          cum_w += probs[i];
+          cut = i + 1;
+          if (cum_w >= p_thresh) {
+            break;
+          }
+        }
+        n_keep = max(1, cut);
+        sum_k = cum_w;
+      }
+      const float inv_k = (sum_k > 1e-30f) ? (1.0f / sum_k) : 1.0f;
+      for (int32_t i = 0; i < n_keep; ++i) {
+        probs[i] *= inv_k;
+        p_sum += probs[i];
+      }
+    }
+
+    auto draw_from_weights = [&](const float *w_arr, int32_t count,
+                                 float total_w, float u) -> int32_t {
+      const float thr = u * total_w;
+      float cum = 0.0f;
+      int32_t picked = ids[0];
+      for (int32_t i = 0; i < count; ++i) {
+        cum += w_arr[i];
+        if (cum >= thr && ids[i] >= 0) {
+          picked = ids[i];
+          break;
+        }
+      }
+      return picked;
+    };
+
+    if (!is_verify_pos) {
+      // Bonus token at position K (or plain decode when K == 0).
+      accepted_out = true;
+      sampled_tok_out = draw_from_weights(probs, n_keep, p_sum, u_accept);
+      return;
+    }
+
+    // 4. Speculative rejection sampling at verify position `pos`.
+    float p_target = 0.0f;
+    for (int32_t i = 0; i < n_keep; ++i) {
+      if (ids[i] == draft_tok) {
+        p_target = probs[i];
         break;
       }
+    }
+
+    const int32_t *cand_row =
+        has_sparse_q ? (draft_cand_ids + static_cast<size_t>(pos) * draft_top_k)
+                     : nullptr;
+    const float *q_row =
+        has_sparse_q ? (draft_q_rows + static_cast<size_t>(pos) * draft_top_k)
+                     : nullptr;
+
+    float q_draft = draft_p;
+    if (has_sparse_q) {
+      q_draft = 0.0f;
+      for (int32_t c = 0; c < draft_top_k; ++c) {
+        if (cand_row[c] == draft_tok) {
+          q_draft = q_row[c];
+          break;
+        }
+      }
+    }
+
+    const float ratio =
+        (p_target > 0.0f)
+            ? ((q_draft > 1e-12f) ? fminf(1.0f, p_target / q_draft) : 1.0f)
+            : 0.0f;
+    if (p_target > 0.0f && u_accept < ratio) {
+      accepted_out = true;
+      sampled_tok_out = draft_tok;
+      return;
+    }
+
+    // Rejection: sample from exact residual distribution norm(max(0, p - q))
+    // using an independent uniform draw (or exact conditional rescaling if no
+    // separate resample uniform was provided).
+    accepted_out = false;
+    float res[2 * kTp2TopK];
+    float res_sum = 0.0f;
+    for (int32_t i = 0; i < n_keep; ++i) {
+      float q_i = 0.0f;
+      if (has_sparse_q) {
+        const int32_t tok_i = ids[i];
+        for (int32_t c = 0; c < draft_top_k; ++c) {
+          if (cand_row[c] == tok_i) {
+            q_i = q_row[c];
+            break;
+          }
+        }
+      } else if (ids[i] == draft_tok) {
+        q_i = q_draft;
+      }
+      const float r_i = fmaxf(0.0f, probs[i] - q_i);
+      res[i] = r_i;
+      res_sum += r_i;
+    }
+
+    float u_res = u_res_opt;
+    if (!has_u_res) {
+      const float span = fmaxf(1.0f - ratio, 1e-7f);
+      u_res = fminf(0.999999f, fmaxf(0.0f, (u_accept - ratio) / span));
+    }
+    if (res_sum > 1e-12f) {
+      sampled_tok_out = draw_from_weights(res, n_keep, res_sum, u_res);
+    } else {
+      sampled_tok_out = draw_from_weights(probs, n_keep, p_sum, u_res);
     }
   };
 
@@ -1047,8 +1173,10 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
     bool acc = false;
     int32_t tok = -1;
     const float u = (rand_u != nullptr) ? rand_u[j] : 0.5f;
+    const bool has_ur = (rand_u_resample != nullptr);
+    const float ur = has_ur ? rand_u_resample[j] : 0.5f;
     const float dp = (draft_probs != nullptr) ? draft_probs[j] : 1.0f;
-    sample_from_merged(j, draft_tokens[j], dp, u, true, acc, tok);
+    sample_from_merged(j, draft_tokens[j], dp, u, ur, has_ur, true, acc, tok);
     accepted_tokens[n_accept++] = tok;
     if (tok == eos_token_id) {
       hit_eos = 1u;
@@ -1065,7 +1193,8 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
     bool dummy = false;
     int32_t bonus_tok = -1;
     const float u = (rand_u != nullptr) ? rand_u[num_draft_k] : 0.5f;
-    sample_from_merged(num_draft_k, -1, 0.0f, u, false, dummy, bonus_tok);
+    sample_from_merged(num_draft_k, -1, 0.0f, u, 0.5f, false, false, dummy,
+                       bonus_tok);
     accepted_tokens[n_accept++] = bonus_tok;
     if (bonus_tok == eos_token_id) {
       hit_eos = 1u;
@@ -1225,13 +1354,29 @@ Status launch_tp2_merge_and_mtp_sample(
     const int32_t *draft_tokens, const float *draft_probs, const float *rand_u,
     int32_t num_draft_k, float temperature, int32_t eos_token_id,
     int32_t *accepted_tokens_out, int32_t *d_num_accept_out,
-    uint32_t *d_stop_flag_out, cudaStream_t stream) {
+    uint32_t *d_stop_flag_out, const Tp2MtpSampleOptions &opts,
+    cudaStream_t stream) {
   tp2_merge_and_mtp_sample_kernel<<<1, 32, 0, stream>>>(
-      pkt_rank0, pkt_rank1, draft_tokens, draft_probs, rand_u, num_draft_k,
-      temperature, eos_token_id, accepted_tokens_out, d_num_accept_out,
-      d_stop_flag_out);
+      pkt_rank0, pkt_rank1, draft_tokens, draft_probs, rand_u,
+      opts.rand_u_resample, opts.draft_cand_ids, opts.draft_q_rows,
+      opts.draft_top_k, num_draft_k, temperature, opts.top_p, opts.top_k,
+      opts.d_temperature, opts.d_top_p, opts.d_top_k, eos_token_id,
+      accepted_tokens_out, d_num_accept_out, d_stop_flag_out);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
+}
+
+Status launch_tp2_merge_and_mtp_sample(
+    const LocalTopKPacket *pkt_rank0, const LocalTopKPacket *pkt_rank1,
+    const int32_t *draft_tokens, const float *draft_probs, const float *rand_u,
+    int32_t num_draft_k, float temperature, int32_t eos_token_id,
+    int32_t *accepted_tokens_out, int32_t *d_num_accept_out,
+    uint32_t *d_stop_flag_out, cudaStream_t stream) {
+  Tp2MtpSampleOptions opts;
+  return launch_tp2_merge_and_mtp_sample(
+      pkt_rank0, pkt_rank1, draft_tokens, draft_probs, rand_u, num_draft_k,
+      temperature, eos_token_id, accepted_tokens_out, d_num_accept_out,
+      d_stop_flag_out, opts, stream);
 }
 
 } // namespace edgeng::kernels::sm86

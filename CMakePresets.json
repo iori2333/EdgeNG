@@ -16,6 +16,7 @@
         "EDGENG_CUDA_ARCHS": "86",
         "EDGENG_COMM_BACKENDS": "pcie_dual",
         "EDGENG_KERNEL_ARCHS": "sm86",
+        "EDGENG_MODELS": "qwen4_moe",
         "EDGENG_BUILD_TESTS": "ON",
         "EDGENG_BUILD_BENCHMARKS": "ON"
       }
@@ -30,6 +31,7 @@
         "EDGENG_CUDA_ARCHS": "86",
         "EDGENG_COMM_BACKENDS": "pcie_dual",
         "EDGENG_KERNEL_ARCHS": "sm86",
+        "EDGENG_MODELS": "qwen4_moe",
         "EDGENG_BUILD_TESTS": "ON",
         "EDGENG_BUILD_BENCHMARKS": "ON"
       }

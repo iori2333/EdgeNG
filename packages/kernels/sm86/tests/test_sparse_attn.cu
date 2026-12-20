@@ -350,9 +350,8 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
 }
 
 void test_indexer_topk(const char *label, int32_t num_blocks,
-                       bool shared_union = false) {
+                       bool shared_union = false, int32_t kT = 4) {
   SparseAttnConfig cfg{};
-  constexpr int32_t kT = 4;
   constexpr int32_t kTopK = 512;
   constexpr int32_t kLocalKeep = 32;
 
@@ -450,6 +449,8 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
 } // namespace
 
 int main() {
+  test_indexer_topk("Indexer Top-512 (2049 T=1)", 513, false, 1);
+  test_indexer_topk("Indexer Top-512 (2049 T=4)", 513, false, 4);
   test_indexer_topk("Indexer Top-512 (16K ctx)", 4096, false);
   test_indexer_topk("Indexer Top-512 (128K MultiSM)", 32768, false);
   test_indexer_topk("Indexer Top-512 (128K Shared)", 32768, true);

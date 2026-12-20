@@ -28,6 +28,12 @@ struct SparseAttnConfig {
   int32_t indexer_head_dim = 128;
   int32_t indexer_compress_ratio = 4;
   int32_t indexer_budget = 2048; // 512 compressed 4-token blocks
+
+  // Optional row strides (in elements) when Q/Gate/K/V live inside one fused
+  // projection buffer (e.g. [T, 4608]); 0 -> tightly packed default stride.
+  int32_t q_row_stride = 0;
+  int32_t kv_row_stride = 0;
+  int32_t gate_row_stride = 0;
 };
 
 // Paged Symmetric INT8 KV Cache view (per layer, per GPU).

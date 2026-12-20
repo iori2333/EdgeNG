@@ -90,6 +90,7 @@ public:
   void close();
 
   Status advise_willneed(size_t offset_from_data, size_t bytes) const;
+  void advise_dontneed() const;
 
   bool is_open() const { return mapped_ != nullptr; }
   const std::string &path() const { return path_; }
@@ -125,6 +126,7 @@ public:
   std::vector<std::string> tensor_names() const;
   size_t num_shards() const { return shards_.size(); }
   size_t num_tensors() const { return index_.size(); }
+  void advise_dontneed_all() const;
 
 private:
   std::vector<std::unique_ptr<SafetensorsFile>> shards_;

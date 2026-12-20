@@ -160,3 +160,27 @@ T=6 时统一展开因子曾导致约 0.12 µs 回退，恢复 Split-K 路径的
 | mHC 跨子层 Post+PreMix | M=1 / M=6 / M=8 | 18.36 / 18.43 / 19.77 | **15.95 / 16.26 / 17.51** | **1.13–1.15×** | `launch_mhc_post_inject_and_pre_mix` 融合 `PostInject(i)` 与 `NormQuantInject(i+1)`（ping-pong 5-CTA 与 in-place 单 CTA），单步 80 子层省去 80 次 `x_hc` 往返与 80 个 Graph 节点（与拆分版逐比特误差 `0.00`）；同时补齐 `M > 8` Prefill 路径（`M=512: 217.3 -> 206.3 us`） |
 | Sparse Verify 128K (10L, Per-Token) | T=6 | 551.6 (同频) | **408.1** | **1.35×** | 新增 `indexer_score_tc_kernel`（`mma.m16n8k32.s32.s8` + `cp.async.cg` + 2 次 shuffle 4-head 归约），打破标量 `__dp4a` 算力墙（`29.0 -> 15.3 us/L`, 0 spill） |
 | Sparse Verify 128K (10L, Shared Union) | T=6 | 551.6 (同频) | **350.5 (~312 boost)** | **1.57×** | `shared_across_tokens` Indexer 联合选块 + `int8_kv_flash_decode_tc_split_kernel<true, false, kMTiles>` 跨 6 个 Verify Token 单次加载 512 个稀疏 KV 块（保留逐 Token 精确因果掩码，128K 下 6 Token 仅 1.27× 单 Token Decode） |
+
+---
+
+## 7. Phase 2 真实权重端到端双卡实测（`Qwen4-35B-A3B-NVFP4` @ `2 × RTX 3080 20GB`）
+
+在真实模型 `/data/models/huggingface/hub/models--nvidia--Qwen4-35B-A3B-NVFP4`（40 层混合 30×GDN + 10×QSA FullAttn + Layer 1 20.48GB Host PLE + 256×NVFP4 路由专家 + 1 层 MTP）上，采用 Plan B（TP2 GDN/Attn/LMHead + EP2 Routed Experts + 零显存 Host PLE/Embed + `host_mapped_shm` 双卡无 NCCL 通信）实测结果如下：
+
+### 7.1 显存与加载
+
+- **每卡显存占用**：`10.33 GiB` 权重（9.06 GB NVFP4 专家 + 1.15 GB W8A8 非专家/MTP/LMHead + 0.13 GB INT4-G64 Draft LMHead）+ `0.41 GiB` Scratch/32K INT8 KV Cache = **`10.74 GiB / 19.60 GiB`**（每卡仍余 `~8.86 GiB` 显存，可扩展至 512K+ 上下文）。
+- **热缓存双卡加载 + 重排时间**：`3.89 s`（纯加载）。
+
+### 7.2 端到端实测吞吐与 `nsys` 瓶颈迭代
+
+| 阶段 / 配置 | 指标 / 单步耗时 | 吞吐（tok/s） | 关键优化与观测 |
+| --- | --- | --- | --- |
+| 初版（未 prefault + Eager） | K=0 `16.34 ms`，K=5 `49.94 ms` | `61.2` / `56.1` | `nsys` 暴露三大瓶颈：① 20.48GB Host PLE 未预热产生 `~35 ms` NVMe 缺页；② 1,289 次 Eager 启动产生 `8.9 ms` CPU gap；③ MTP W8A8 MoE 仅 4 CTA 占用 68 SM 耗时 `108 us` |
+| + Host PLE Prefault + 64-CTA MTP MoE + GDN 三联 CUDA Graph | K=0 `6.11 ms`，K=3 `9.72 ms` | `163.8` / `270.9` | GPU Active 占比达 98.6%；MTP 位置 0 实测接收率 `80–97%`；`FP32-GDN Verify` 仅比 `BF16-GDN` 慢 `0.10 ms` 且接收率略高（`36.1%` vs `34.5%`） |
+| **+ INT4-G64 Draft LMHead (`cos=0.9975`) + 全量 MoE/MTP/Verify 尾段 CUDA Graph** | **K=0 `5.83 ms`** | **`171.5 tok/s`** | 无 MTP 单卡等价 ~86 tok/s，99.3% GPU 利用率 |
+| **MTP K=3 推理（`<think>`，128 tok）** | **`8.99 ms/step`** (`draft=1.52, ple=0.02, verify=7.14, catchup=0.31`) | **`303.0 tok/s`** | `mean_tok/step=2.72`，`pos_acc%=[91, 53, 28]` |
+| **MTP K=3 C++20 代码生成（258 tok）** | **`9.66 ms/step`**（含 0.56ms 冷页；暖页 `9.12 ms`） | **`303.6 tok/s`**（暖页 `321`） | `mean_tok/step=2.93`，`pos_acc%=[98, 67, 28]` |
+| **Prefill 2048（暖页）** | **`360.9 ms`** | **`5,675.0 tok/s`** | Chunk-32 WY GDN + INT8 TC FA2 Prefill |
+| **长上下文 Sparse Decode（`P=4096` / `8192`，Top-512 激活）** | `verify=7.16 ms` (`4K`) / `7.39 ms` (`8K`) | **`350.2`** (`4K`) / **`230.0`** (`8K`) | 跨越 2048 稀疏阈值后单步 Verify 延迟几乎恒定（仅 `+0.25 ms`），并修复了非 4 倍数块数下 `indexer_score_kernel` 的 warp-shuffle 死锁与非 16B 对齐 `float4` 访存 Bug |
+

@@ -463,6 +463,15 @@ Status SafetensorsFile::advise_willneed(size_t offset_from_data,
   return Status::ok();
 }
 
+void SafetensorsFile::advise_dontneed() const {
+  if (mapped_ && file_size_ > 0) {
+    ::madvise(mapped_, file_size_, MADV_DONTNEED);
+  }
+  if (fd_ >= 0) {
+    ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+  }
+}
+
 const SafetensorInfo *SafetensorsFile::find(const std::string &name) const {
   auto it = tensors_.find(name);
   return (it == tensors_.end()) ? nullptr : &it->second;
@@ -546,6 +555,13 @@ std::vector<std::string> SafetensorsArchive::tensor_names() const {
   }
   std::sort(names.begin(), names.end());
   return names;
+}
+
+void SafetensorsArchive::advise_dontneed_all() const {
+  for (const auto &sh : shards_) {
+    if (sh)
+      sh->advise_dontneed();
+  }
 }
 
 } // namespace edgeng

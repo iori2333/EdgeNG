@@ -18,6 +18,10 @@ __device__ __forceinline__ float silu_f32(float x) {
   return x / (1.0f + __expf(-x));
 }
 
+__device__ __forceinline__ float sigmoid_f32(float x) {
+  return 1.0f / (1.0f + __expf(-x));
+}
+
 __device__ __forceinline__ float softplus_f32(float x) {
   return (x > 20.0f) ? x : log1pf(__expf(x));
 }
@@ -49,7 +53,8 @@ __global__ void gdn_conv_l2norm_gates_kernel(
     float *__restrict__ v_f32, float *__restrict__ alpha_f32,
     float *__restrict__ beta_f32, int32_t T, int32_t t_chunk_size,
     const int32_t *__restrict__ d_commit_steps, bool update_conv_state,
-    int32_t H_k, int32_t H_v, float l2_eps, float q_scale) {
+    int32_t H_k, int32_t H_v, int32_t qkv_stride, int32_t ab_stride,
+    float l2_eps, float q_scale) {
   constexpr int32_t kD = 128;
   if constexpr (kVerify) {
     H_k = 8;
@@ -65,7 +70,6 @@ __global__ void gdn_conv_l2norm_gates_kernel(
     return;
 
   const int32_t d = static_cast<int32_t>(threadIdx.x); // 0..127
-  const int32_t D_qkv = (2 * H_k + H_v) * kD;
   const int32_t c = head_global * kD + d;
 
   const bool is_q = (head_global < H_k);
@@ -93,7 +97,7 @@ __global__ void gdn_conv_l2norm_gates_kernel(
       return __bfloat162float(
           conv_state[static_cast<size_t>(c) * 3 + (3 + idx)]);
     }
-    return __bfloat162float(qkv_raw[static_cast<size_t>(idx) * D_qkv + c]);
+    return __bfloat162float(qkv_raw[static_cast<size_t>(idx) * qkv_stride + c]);
   };
   h1 = load_hist(t_begin - 3);
   h2 = load_hist(t_begin - 2);
@@ -114,7 +118,7 @@ __global__ void gdn_conv_l2norm_gates_kernel(
 
   for (int32_t t = t_begin; t < t_end; ++t) {
     const float x_cur =
-        __bfloat162float(qkv_raw[static_cast<size_t>(t) * D_qkv + c]);
+        __bfloat162float(qkv_raw[static_cast<size_t>(t) * qkv_stride + c]);
     const float h0 = h1;
     h1 = h2;
     h2 = h3;
@@ -127,10 +131,10 @@ __global__ void gdn_conv_l2norm_gates_kernel(
     if (is_v) {
       v_f32[(static_cast<size_t>(t) * H_v + local_h) * kD + d] = act;
       if (d == 0) {
-        const float a_v =
-            __bfloat162float(a_raw[static_cast<size_t>(t) * H_v + local_h]);
-        const float b_v =
-            __bfloat162float(b_raw[static_cast<size_t>(t) * H_v + local_h]);
+        const float a_v = __bfloat162float(
+            a_raw[static_cast<size_t>(t) * ab_stride + local_h]);
+        const float b_v = __bfloat162float(
+            b_raw[static_cast<size_t>(t) * ab_stride + local_h]);
         const float g = neg_exp_a * softplus_f32(a_v + dt_b);
         alpha_f32[static_cast<size_t>(t) * H_v + local_h] = __expf(g);
         beta_f32[static_cast<size_t>(t) * H_v + local_h] =
@@ -174,7 +178,8 @@ __global__ void
 gdn_commit_conv_state_kernel(const __nv_bfloat16 *__restrict__ qkv_raw,
                              __nv_bfloat16 *__restrict__ conv_state,
                              const int32_t *__restrict__ d_num_accept,
-                             int32_t static_steps, int32_t D_qkv) {
+                             int32_t static_steps, int32_t D_qkv,
+                             int32_t qkv_stride) {
   const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (c >= D_qkv)
     return;
@@ -194,7 +199,7 @@ gdn_commit_conv_state_kernel(const __nv_bfloat16 *__restrict__ qkv_raw,
       return old1;
     if (idx == -1)
       return old2;
-    return qkv_raw[static_cast<size_t>(idx) * D_qkv + c];
+    return qkv_raw[static_cast<size_t>(idx) * qkv_stride + c];
   };
 
   cs[0] = fetch(n - 3);
@@ -1321,12 +1326,12 @@ __global__ void __launch_bounds__(256, 1)
 //   - Each half-warp (16 lanes) owns 1 head (128 dims -> 8 elements/thread).
 //   - Zero intermediate BF16 round-trip between GDN Norm and W8A8 out_proj!
 // ============================================================================
-template <bool WriteInt8, bool WriteBf16>
+template <bool WriteInt8, bool WriteBf16, bool UseSigmoid = false>
 __global__ void gdn_rmsnorm_gated_quant_kernel(
     const float *__restrict__ o_f32, const __nv_bfloat16 *__restrict__ z_bf16,
     const __nv_bfloat16 *__restrict__ norm_weight, int8_t *__restrict__ out_q,
     float *__restrict__ out_scales, __nv_bfloat16 *__restrict__ out_bf16,
-    int32_t H_v, float eps) {
+    int32_t H_v, int32_t z_stride, float eps) {
   constexpr int32_t kD = 128;
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -1334,9 +1339,11 @@ __global__ void gdn_rmsnorm_gated_quant_kernel(
   const int32_t lane16 = tid & 15; // 0 .. 15 (each owns 8 contiguous elems)
 
   const size_t base = (static_cast<size_t>(tok) * H_v + h) * kD + (lane16 << 3);
+  const size_t z_base = static_cast<size_t>(tok) * z_stride +
+                        static_cast<size_t>(h) * kD + (lane16 << 3);
   const float4 o0 = *reinterpret_cast<const float4 *>(o_f32 + base);
   const float4 o1 = *reinterpret_cast<const float4 *>(o_f32 + base + 4);
-  const uint4 z_v = *reinterpret_cast<const uint4 *>(z_bf16 + base);
+  const uint4 z_v = *reinterpret_cast<const uint4 *>(z_bf16 + z_base);
   const uint4 w_v =
       *reinterpret_cast<const uint4 *>(norm_weight + (lane16 << 3));
 
@@ -1360,7 +1367,8 @@ __global__ void gdn_rmsnorm_gated_quant_kernel(
   for (int k = 0; k < 8; ++k) {
     const float w = __bfloat162float(wb[k]);
     const float zv = __bfloat162float(zb[k]);
-    const float y = (vals[k] * inv_rms * w) * silu_f32(zv);
+    const float g = UseSigmoid ? sigmoid_f32(zv) : silu_f32(zv);
+    const float y = (vals[k] * inv_rms * w) * g;
     vals[k] = y;
     if constexpr (WriteInt8) {
       local_max = fmaxf(local_max, fabsf(y));
@@ -1425,6 +1433,11 @@ Status launch_gdn_conv_l2norm_gates(
                          "GDN sm_86 kernel requires head_dim=128, conv_k=4");
   }
   const int32_t total_heads = 2 * cfg.num_k_heads + cfg.num_v_heads;
+  const int32_t D_qkv = total_heads * cfg.head_dim;
+  const int32_t qkv_stride =
+      (cfg.qkv_row_stride > 0) ? cfg.qkv_row_stride : D_qkv;
+  const int32_t ab_stride =
+      (cfg.ab_row_stride > 0) ? cfg.ab_row_stride : cfg.num_v_heads;
   // Read-only verification has no history write hazards. Parallelize
   // independent positions instead of serializing their block reductions.
   const int32_t t_chunk =
@@ -1441,21 +1454,20 @@ Status launch_gdn_conv_l2norm_gates(
         qkv_raw, a_raw, b_raw, conv_state, conv_w, conv_bias, A_log, dt_bias,
         ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, num_tokens,
         t_chunk, d_commit_steps, inplace_update, cfg.num_k_heads,
-        cfg.num_v_heads, cfg.l2_norm_eps, cfg.q_scale);
+        cfg.num_v_heads, qkv_stride, ab_stride, cfg.l2_norm_eps, cfg.q_scale);
   } else {
     gdn_conv_l2norm_gates_kernel<<<grid, 128, 0, stream>>>(
         qkv_raw, a_raw, b_raw, conv_state, conv_w, conv_bias, A_log, dt_bias,
         ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, num_tokens,
         t_chunk, d_commit_steps, inplace_update, cfg.num_k_heads,
-        cfg.num_v_heads, cfg.l2_norm_eps, cfg.q_scale);
+        cfg.num_v_heads, qkv_stride, ab_stride, cfg.l2_norm_eps, cfg.q_scale);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   if (update_conv_state && !inplace_update) {
-    const int32_t D_qkv = total_heads * cfg.head_dim;
     const int32_t blocks = (D_qkv + 255) / 256;
     gdn_commit_conv_state_kernel<<<blocks, 256, 0, stream>>>(
-        qkv_raw, conv_state, d_commit_steps, num_tokens, D_qkv);
+        qkv_raw, conv_state, d_commit_steps, num_tokens, D_qkv, qkv_stride);
     EDGENG_CUDA_CHECK(cudaGetLastError());
   }
   return Status::ok();
@@ -1466,9 +1478,11 @@ Status launch_gdn_commit_conv_state(const __nv_bfloat16 *qkv_raw,
                                     const int32_t *d_num_accept,
                                     const GdnConfig &cfg, cudaStream_t stream) {
   const int32_t D_qkv = (2 * cfg.num_k_heads + cfg.num_v_heads) * cfg.head_dim;
+  const int32_t qkv_stride =
+      (cfg.qkv_row_stride > 0) ? cfg.qkv_row_stride : D_qkv;
   const int32_t blocks = (D_qkv + 255) / 256;
   gdn_commit_conv_state_kernel<<<blocks, 256, 0, stream>>>(
-      qkv_raw, conv_state, d_num_accept, 0, D_qkv);
+      qkv_raw, conv_state, d_num_accept, 0, D_qkv, qkv_stride);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
@@ -1520,8 +1534,8 @@ Status launch_gdn_recurrence(const GdnWorkspace &ws, float *state_s,
         ws.q_f32, ws.k_f32, ws.v_f32, ws.alpha_f32, ws.beta_f32, state_s,
         ws.o_f32, num_tokens, d_num_steps, cfg.num_k_heads, cfg.num_v_heads);
   } else if (!write_state && write_output && !d_num_steps &&
-             cfg.num_v_heads == 16 && cfg.num_k_heads == 8 &&
-             (num_tokens == 6 || num_tokens == 8)) {
+             !cfg.force_fp32_verify && cfg.num_v_heads == 16 &&
+             cfg.num_k_heads == 8 && (num_tokens == 6 || num_tokens == 8)) {
     constexpr int kRows = 32;
     dim3 grid(128 / kRows, 16);
     if (num_tokens == 6)
@@ -1558,23 +1572,33 @@ Status launch_gdn_rmsnorm_gated_quant(const float *o_f32,
     return Status::error(-1, "GDN RMSNormGated requires head_dim=128");
   }
   const int32_t threads = cfg.num_v_heads * 16; // 256 (TP2) or 512 (full)
+  const int32_t z_stride = (cfg.z_row_stride > 0)
+                               ? cfg.z_row_stride
+                               : (cfg.num_v_heads * cfg.head_dim);
   const bool w_i8 = (out_int8 != nullptr);
   const bool w_bf16 = (out_bf16 != nullptr);
-  if (w_i8 && w_bf16) {
-    gdn_rmsnorm_gated_quant_kernel<true, true>
-        <<<num_tokens, threads, 0, stream>>>(o_f32, z_bf16, norm_weight,
-                                             out_int8, out_scales, out_bf16,
-                                             cfg.num_v_heads, cfg.rms_norm_eps);
-  } else if (w_i8) {
-    gdn_rmsnorm_gated_quant_kernel<true, false>
-        <<<num_tokens, threads, 0, stream>>>(o_f32, z_bf16, norm_weight,
-                                             out_int8, out_scales, nullptr,
-                                             cfg.num_v_heads, cfg.rms_norm_eps);
-  } else if (w_bf16) {
-    gdn_rmsnorm_gated_quant_kernel<false, true>
-        <<<num_tokens, threads, 0, stream>>>(o_f32, z_bf16, norm_weight,
-                                             nullptr, nullptr, out_bf16,
-                                             cfg.num_v_heads, cfg.rms_norm_eps);
+  auto dispatch = [&]<bool UseSig>() {
+    if (w_i8 && w_bf16) {
+      gdn_rmsnorm_gated_quant_kernel<true, true, UseSig>
+          <<<num_tokens, threads, 0, stream>>>(
+              o_f32, z_bf16, norm_weight, out_int8, out_scales, out_bf16,
+              cfg.num_v_heads, z_stride, cfg.rms_norm_eps);
+    } else if (w_i8) {
+      gdn_rmsnorm_gated_quant_kernel<true, false, UseSig>
+          <<<num_tokens, threads, 0, stream>>>(
+              o_f32, z_bf16, norm_weight, out_int8, out_scales, nullptr,
+              cfg.num_v_heads, z_stride, cfg.rms_norm_eps);
+    } else if (w_bf16) {
+      gdn_rmsnorm_gated_quant_kernel<false, true, UseSig>
+          <<<num_tokens, threads, 0, stream>>>(
+              o_f32, z_bf16, norm_weight, nullptr, nullptr, out_bf16,
+              cfg.num_v_heads, z_stride, cfg.rms_norm_eps);
+    }
+  };
+  if (cfg.output_gate_sigmoid) {
+    dispatch.template operator()<true>();
+  } else {
+    dispatch.template operator()<false>();
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();

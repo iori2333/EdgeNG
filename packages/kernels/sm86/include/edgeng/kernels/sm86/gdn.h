@@ -19,7 +19,12 @@ struct GdnConfig {
   int32_t conv_kernel_size = 4;
   float rms_norm_eps = 1e-6f;
   float l2_norm_eps = 1e-6f;
-  float q_scale = 0.0883883476f; // 1.0f / sqrt(128.0f)
+  float q_scale = 0.0883883476f;    // 1.0f / sqrt(128.0f)
+  bool output_gate_sigmoid = false; // true for Qwen4 (sigmoid), false for SiLU
+  bool force_fp32_verify = false;   // true to force FP32 recurrence in Verify
+  int32_t qkv_row_stride = 0;       // 0 -> tightly packed (2*H_k + H_v)*D
+  int32_t z_row_stride = 0;         // 0 -> tightly packed H_v*D
+  int32_t ab_row_stride = 0;        // 0 -> tightly packed H_v
 };
 
 // Device workspace for intermediate GDN tensors (static address, Graph-safe).

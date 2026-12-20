@@ -1,0 +1,153 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "edgeng/io/safetensors.h"
+#include "edgeng/kernels/sm86/gdn.h"
+#include "edgeng/kernels/sm86/int8_linear.h"
+#include "edgeng/kernels/sm86/mhc_router_sample.h"
+#include "edgeng/kernels/sm86/nvfp4_moe.h"
+#include "edgeng/kernels/sm86/sparse_attn.h"
+#include "edgeng/memory/arena.h"
+#include "edgeng/models/qwen4_moe/config.h"
+#include "edgeng/models/qwen4_moe/ple_host_table.h"
+#include "edgeng/models/qwen4_moe/qwen4_ops.h"
+#include "edgeng/models/qwen4_moe/weights.h"
+#include "edgeng/runtime/graph_pool.h"
+#include "edgeng/runtime/worker_group.h"
+#include "edgeng/spi/comm.h"
+#include "edgeng/spi/types.h"
+
+namespace edgeng::models::qwen4_moe {
+
+struct Qwen4EngineConfig {
+  std::string model_dir;
+  std::vector<int> device_ids = {0, 1};
+  int32_t max_seq_len = 65536;
+  int32_t max_chunk_tokens = 512;
+  int32_t max_mtp_k = 7;
+  size_t weight_arena_bytes = 12ULL * 1024 * 1024 * 1024; // 12 GiB / GPU
+  size_t scratch_arena_bytes = 2ULL * 1024 * 1024 * 1024; //  2 GiB / GPU
+  bool force_host_shm = false;
+  bool force_fp32_gdn_verify = false;
+  bool use_cuda_graph = false;
+  bool enable_mtp = true;
+  bool prefault_host_tables = true;
+  int32_t mtp_pos_offset = 0;
+};
+
+struct Qwen4StepStats {
+  int32_t tokens_emitted = 0;
+  int32_t draft_tokens_proposed = 0;
+  int32_t draft_tokens_accepted = 0;
+  bool hit_eos = false;
+  double elapsed_ms = 0.0;
+  double ple_host_ms = 0.0;
+  double draft_ms = 0.0;
+  double verify_ms = 0.0;
+  double catchup_ms = 0.0;
+};
+
+// Production Dual-GPU Plan-B Engine for Qwen4-35B-A3B-NVFP4:
+//   - TP2 for GDN (30L), Full Sparse Attention (10L + 1L MTP), and LMHead
+//   - EP2 for NVFP4 Routed Experts (40L x 128 local experts/GPU) + MTP W8A8 MoE
+//   - Zero-VRAM Host RAM mmap tables for embed_tokens (1.02 GB) + PLE (20.48
+//   GB)
+//   - Split-phase PCIe AllReduce overlapped with Shared Expert MLP
+//   - Read-only GDN Verify + Graph-safe Fast Commit for MTP K=1..7
+class Qwen4DualGpuEngine {
+public:
+  Qwen4DualGpuEngine();
+  ~Qwen4DualGpuEngine();
+
+  Qwen4DualGpuEngine(const Qwen4DualGpuEngine &) = delete;
+  Qwen4DualGpuEngine &operator=(const Qwen4DualGpuEngine &) = delete;
+
+  // Opens safetensors archive, binds host tables, starts GPU workers, loads and
+  // repacks all Plan-B weights across GPU 0 & GPU 1, and allocates all static
+  // runtime arenas.
+  Status init(const Qwen4EngineConfig &cfg);
+
+  // Resets all per-sequence recurrent, conv, PLE, and KV caches for a new
+  // request.
+  Status reset_sequence();
+
+  // Prefills a text prompt `token_ids[0..num_tokens-1]` (automatically chunked
+  // by `max_chunk_tokens`), populates both Main 40L and 1L MTP caches, and
+  // samples the first generated token `first_token_out`.
+  Status prefill(const int32_t *token_ids, int32_t num_tokens,
+                 float temperature, int32_t &first_token_out,
+                 Qwen4StepStats *stats_out = nullptr);
+
+  // Multimodal prefill accepting optional pre-computed BF16 embeddings
+  // `[num_tokens, hidden_size]` (nullable -> pure text lookup) and optional 3D
+  // MRoPE positions `[3, num_tokens]` (nullable -> 1D sequential positions).
+  Status prefill_with_embeds(const int32_t *token_ids,
+                             const uint16_t *override_embeds_bf16,
+                             const int32_t *pos_ids_3xT, int32_t num_tokens,
+                             float temperature, int32_t &first_token_out,
+                             Qwen4StepStats *stats_out = nullptr);
+
+  // Standard 1-token autoregressive decode step (K = 0). Consumes the engine's
+  // `pending_token` (or overrides if `override_input_token >= 0`), updates
+  // caches, and emits 1 new token.
+  Status decode_step(float temperature, int32_t &next_token_out,
+                     Qwen4StepStats *stats_out = nullptr);
+
+  // Speculative MTP step with `num_draft_k` (1..max_mtp_k):
+  //   1. Runs 1L MTP autoregressively for `num_draft_k` steps
+  //   2. Runs Main 40L Read-Only Verify on `W = K + 1` tokens in 1 batch
+  //   3. Runs device-side TP2 rejection sampling
+  //   4. Runs Fast Commit on PLE, 30L GDN, 10L FullAttn, and 1L MTP KV catch-up
+  // Appends 1..(K+1) accepted tokens to `accepted_out`.
+  Status mtp_step(int32_t num_draft_k, float temperature,
+                  std::vector<int32_t> &accepted_out,
+                  Qwen4StepStats *stats_out = nullptr);
+
+  // Runtime toggles for A/B profiling and benchmarking.
+  void set_force_fp32_gdn_verify(bool enable) {
+    eng_cfg_.force_fp32_gdn_verify = enable;
+  }
+  void set_use_cuda_graph(bool enable) { eng_cfg_.use_cuda_graph = enable; }
+  void set_mtp_pos_offset(int32_t offset) { eng_cfg_.mtp_pos_offset = offset; }
+  void set_rng_seed(uint64_t seed) {
+    rng_state_ = seed ? seed : 0x9E3779B97F4A7C15ULL;
+  }
+
+  const Qwen4Config &model_config() const { return model_cfg_; }
+  const Qwen4EngineConfig &engine_config() const { return eng_cfg_; }
+  int32_t seq_len() const { return main_kv_len_; }
+  int32_t pending_token() const { return pending_tok_; }
+  bool has_mtp() const { return has_mtp_; }
+  CommBackendKind comm_backend() const {
+    return comm_ ? comm_->active_kind() : CommBackendKind::Unknown;
+  }
+  size_t weight_bytes_used(int rank) const;
+  size_t scratch_bytes_used(int rank) const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+
+  Qwen4EngineConfig eng_cfg_;
+  Qwen4Config model_cfg_;
+  int32_t main_kv_len_ = 0;
+  int32_t mtp_kv_len_ = 0;
+  int32_t pending_tok_ = -1;
+  bool has_mtp_ = false;
+  std::array<int32_t, 2> ple_ctx_ = {248044, 248044};
+  uint64_t rng_state_ = 0x517CC1B727220A95ULL;
+  std::unique_ptr<ICommunicator> comm_;
+};
+
+// Registers the `"qwen4_moe"` plugin in `ModelFactoryRegistry`.
+void register_qwen4_moe_model();
+
+} // namespace edgeng::models::qwen4_moe

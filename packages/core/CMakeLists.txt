@@ -4,6 +4,7 @@ add_library(edgeng_core SHARED
   src/memory/arena.cu
   src/memory/state_pool.cu
   src/spi/registry.cpp
+  src/runtime/async_serving_engine.cpp
   src/runtime/graph_pool.cu
   src/runtime/scheduler.cpp
   src/runtime/worker_group.cpp
@@ -20,6 +21,7 @@ target_link_libraries(edgeng_core
   PUBLIC
     CUDA::cudart
     Threads::Threads
+    ${CMAKE_DL_LIBS}
 )
 
 target_compile_options(edgeng_core PRIVATE

@@ -1,17 +1,21 @@
 #include <cuda_runtime.h>
+#include <poll.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "edgeng/common/cuda_utils.h"
 #include "edgeng/io/safetensors.h"
 #include "edgeng/memory/arena.h"
 #include "edgeng/memory/state_pool.h"
+#include "edgeng/runtime/async_serving_engine.h"
 #include "edgeng/runtime/graph_pool.h"
 #include "edgeng/runtime/scheduler.h"
 #include "edgeng/runtime/worker_group.h"
@@ -365,6 +369,117 @@ void test_scheduler_and_mtp(int device_id) {
   std::printf("[PASS] SpeculativeScheduler + MtpController + Prefix Hit\n");
 }
 
+class MockServingBackend final : public edgeng::IServingBackend {
+public:
+  edgeng::Status init(const edgeng::ServingEngineConfig & /*cfg*/) override {
+    return edgeng::Status::ok();
+  }
+  edgeng::Status reset_sequence() override {
+    step_idx_ = 0;
+    forced_count_ = 0;
+    return edgeng::Status::ok();
+  }
+  edgeng::Status prefill(const std::vector<int32_t> & /*prompt_ids*/,
+                         const std::vector<edgeng::OwnedImageInput> & /*imgs*/,
+                         float /*temperature*/, uint64_t /*seed*/,
+                         edgeng::BackendStepOutput &out) override {
+    // Emit `<think>` (1000) as first token.
+    out.token_ids = {1000};
+    out.elapsed_ms = 0.5;
+    return edgeng::Status::ok();
+  }
+  edgeng::Status step(int32_t /*mtp_k*/, float /*temperature*/,
+                      edgeng::BackendStepOutput &out) override {
+    ++step_idx_;
+    if (forced_count_ > 0) {
+      // After forced `</think>`, emit answer token 500 then EOS 999.
+      out.token_ids = {500, 999};
+    } else {
+      out.token_ids = {10 + step_idx_, 20 + step_idx_};
+      out.draft_proposed = 1;
+      out.draft_accepted = 1;
+    }
+    out.elapsed_ms = 1.0;
+    return edgeng::Status::ok();
+  }
+  edgeng::Status force_tokens(const std::vector<int32_t> & /*tokens*/,
+                              float /*temperature*/,
+                              edgeng::BackendStepOutput &out) override {
+    ++forced_count_;
+    out.token_ids = {400};
+    return edgeng::Status::ok();
+  }
+  int32_t eos_token_id() const override { return 999; }
+  int32_t think_open_token_id() const override { return 1000; }
+  int32_t think_close_token_id() const override { return 1001; }
+  int32_t default_mtp_k() const override { return 2; }
+  bool has_mtp() const override { return true; }
+  bool has_vision() const override { return false; }
+  size_t weight_bytes(int /*rank*/) const override { return 0; }
+
+private:
+  int32_t step_idx_ = 0;
+  int32_t forced_count_ = 0;
+};
+
+void test_async_serving_engine() {
+  edgeng::ServingBackendRegistry::instance().register_backend(
+      "mock_test_backend", [](std::unique_ptr<edgeng::IServingBackend> &out) {
+        out = std::make_unique<MockServingBackend>();
+        return edgeng::Status::ok();
+      });
+
+  edgeng::AsyncServingEngine engine;
+  edgeng::ServingEngineConfig cfg;
+  cfg.model_type = "mock_test_backend";
+  check(engine.start(cfg).is_ok(), "AsyncServingEngine start");
+  check(engine.event_fd() >= 0, "event_fd invalid");
+
+  // Submit request with thinking_budget=3 -> should force `</think>` (1001)
+  // then emit 400, 500 and finish on EOS 999!
+  edgeng::SamplingParams sp;
+  sp.max_tokens = 32;
+  sp.thinking_budget = 3;
+  const uint64_t req_id = engine.submit({1, 2, 3, 4}, {}, sp);
+
+  std::vector<int32_t> all_toks;
+  edgeng::FinishReason final_reason = edgeng::FinishReason::None;
+  for (int iter = 0; iter < 50 && final_reason == edgeng::FinishReason::None;
+       ++iter) {
+    struct pollfd pfd{};
+    pfd.fd = engine.event_fd();
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, 500);
+    check(pr > 0, "eventfd poll timeout");
+    auto evs = engine.drain_events();
+    for (const auto &ev : evs) {
+      if (ev.req_id != req_id)
+        continue;
+      for (int32_t t : ev.token_ids)
+        all_toks.push_back(t);
+      if (ev.finish_reason != edgeng::FinishReason::None) {
+        final_reason = ev.finish_reason;
+      }
+    }
+  }
+  check(final_reason == edgeng::FinishReason::StopToken,
+        "Expected StopToken after thinking_budget close");
+  bool saw_close = false;
+  for (int32_t t : all_toks) {
+    if (t == 1001)
+      saw_close = true;
+  }
+  check(saw_close && all_toks.back() == 500,
+        "Expected forced </think> (1001) and final answer token 500");
+
+  auto m = engine.metrics();
+  check(m.requests_completed == 1 && m.total_prompt_tokens == 4,
+        "ServingMetrics mismatch");
+
+  engine.stop();
+  std::printf("[PASS] AsyncServingEngine (eventfd + thinking_budget + SPI)\n");
+}
+
 } // namespace
 
 int main() {
@@ -427,6 +542,7 @@ int main() {
   test_unified_state_pool(devs[0].device_id);
   test_cuda_graph_pool_while(devs[0].device_id);
   test_scheduler_and_mtp(devs[0].device_id);
+  test_async_serving_engine();
 
   std::printf("test_core ALL PASSED\n");
   return 0;

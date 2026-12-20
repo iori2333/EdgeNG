@@ -276,9 +276,10 @@ struct RankSeqSlot {
   __nv_bfloat16 *ple_conv_state = nullptr;        // [8192, 9] BF16
   __nv_bfloat16 *last_hc = nullptr;               // [1, 8192] BF16
   __nv_bfloat16 *mtp_hc_save = nullptr;           // [1, 8192] BF16
-  std::vector<FullAttnCacheSlot> attn_kv;         // 10 main full-attn layers
-  FullAttnCacheSlot mtp_kv;                       // 1 MTP full-attn layer
+  std::vector<FullAttnCacheSlot> attn_kv;         // shared KV + per-slot rings
+  FullAttnCacheSlot mtp_kv;                       // shared KV + per-slot ring
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf; // 30 layers x max_W
+  int32_t *d_page_table = nullptr;                // [max_logical_pages]
 };
 
 struct RankRuntime {
@@ -303,7 +304,7 @@ struct RankRuntime {
   std::vector<FullAttnCacheSlot> attn_kv;
   FullAttnCacheSlot mtp_kv;
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf;
-  int32_t *page_table = nullptr; // [max_pages] identity mapping
+  int32_t *page_table = nullptr; // alias to active slot's d_page_table
 
   // Main activations & hidden states (static addresses for Graph safety).
   __nv_bfloat16 *embed_dev = nullptr;   // [max_chunk, 2048]
@@ -324,6 +325,7 @@ struct RankRuntime {
     attn_kv = sl.attn_kv;
     mtp_kv = sl.mtp_kv;
     gdn_verify_buf = sl.gdn_verify_buf;
+    page_table = sl.d_page_table;
   }
   __nv_bfloat16 *sub_in_bf16 = nullptr;     // [max_chunk, 2048]
   int8_t *sub_in_i8 = nullptr;              // [max_chunk, 2048]
@@ -440,29 +442,36 @@ template <typename T> T *arena_alloc(StaticArena &arena, size_t count) {
   return static_cast<T *>(arena.allocate(count * sizeof(T)));
 }
 
-Status alloc_attn_cache_slot(StaticArena &arena, int32_t num_pages,
-                             int32_t h_kv_l, int32_t head_dim,
-                             int32_t max_comp_blocks, FullAttnCacheSlot &out) {
+// Allocates ONE shared physical KV + compressed-key layer buffer in `arena`.
+Status alloc_shared_attn_kv_layer(StaticArena &arena, int32_t total_phys_pages,
+                                  int32_t h_kv_l, int32_t head_dim,
+                                  FullAttnCacheSlot &out) {
   const size_t kv_elems =
-      static_cast<size_t>(num_pages) * h_kv_l * kKvPageSize * head_dim;
-  const size_t sc_elems = static_cast<size_t>(num_pages) * h_kv_l * kKvPageSize;
-  out.kv.num_pages = num_pages;
+      static_cast<size_t>(total_phys_pages) * h_kv_l * kKvPageSize * head_dim;
+  const size_t sc_elems =
+      static_cast<size_t>(total_phys_pages) * h_kv_l * kKvPageSize;
+  const size_t total_comp_blocks = static_cast<size_t>(total_phys_pages) * 4;
+  out.kv.num_pages = total_phys_pages;
   out.kv.k_cache = arena_alloc<int8_t>(arena, kv_elems);
   out.kv.k_scales = arena_alloc<float>(arena, sc_elems);
   out.kv.v_cache = arena_alloc<int8_t>(arena, kv_elems);
   out.kv.v_scales = arena_alloc<float>(arena, sc_elems);
-  out.k_comp_i8 =
-      arena_alloc<int8_t>(arena, static_cast<size_t>(max_comp_blocks) * 128);
-  out.k_comp_scale =
-      arena_alloc<float>(arena, static_cast<size_t>(max_comp_blocks));
-  out.k_raw_ring =
-      arena_alloc<float>(arena, static_cast<size_t>(kRawIndexerRing) * 128);
-  out.k_pos_ring =
-      arena_alloc<int32_t>(arena, static_cast<size_t>(kRawIndexerRing) * 3);
+  out.k_comp_i8 = arena_alloc<int8_t>(arena, total_comp_blocks * 128);
+  out.k_comp_scale = arena_alloc<float>(arena, total_comp_blocks);
   if (!out.kv.k_cache || !out.kv.k_scales || !out.kv.v_cache ||
-      !out.kv.v_scales || !out.k_comp_i8 || !out.k_comp_scale ||
-      !out.k_raw_ring || !out.k_pos_ring) {
-    return Status::error(-1, "Scratch arena OOM allocating FullAttn KV slot");
+      !out.kv.v_scales || !out.k_comp_i8 || !out.k_comp_scale) {
+    return Status::error(-1, "KV arena OOM allocating unified FullAttn KV");
+  }
+  return Status::ok();
+}
+
+Status alloc_slot_indexer_rings(StaticArena &arena, FullAttnCacheSlot &slot) {
+  slot.k_raw_ring =
+      arena_alloc<float>(arena, static_cast<size_t>(kRawIndexerRing) * 128);
+  slot.k_pos_ring =
+      arena_alloc<int32_t>(arena, static_cast<size_t>(kRawIndexerRing) * 3);
+  if (!slot.k_raw_ring || !slot.k_pos_ring) {
+    return Status::error(-1, "KV arena OOM allocating indexer ring");
   }
   return Status::ok();
 }
@@ -827,11 +836,13 @@ struct Qwen4DualGpuEngine::Impl {
     return Status::ok();
   }
 
-  // Phase 2: Pre-allocate per-slot KV Cache Pool, recurrent states, page table,
-  // and indexer score buffers sized from exact `effective_max_seq_len`.
+  // Phase 2: Pre-allocate ONE unified shared physical KV Cache Pool across all
+  // batch slots + per-slot recurrent states, per-slot page tables, and indexer
+  // score workspace.
   Status init_rank_kv_pool(RankRuntime &rt, const Qwen4Config &cfg,
                            const Qwen4EngineConfig &ecfg,
-                           int32_t effective_max_seq_len, bool has_mtp) {
+                           int32_t total_phys_pages, int32_t max_logical_pages,
+                           bool has_mtp) {
     CudaDeviceGuard guard(rt.device_id);
     const int32_t world = static_cast<int32_t>(ecfg.device_ids.size());
     const int32_t hc_dim = cfg.hc_hidden_size();
@@ -843,10 +854,7 @@ struct Qwen4DualGpuEngine::Impl {
     const int32_t hv_l = cfg.linear_num_value_heads / world;
     const int32_t dqkv_l = (2 * hk_l + hv_l) * cfg.linear_key_head_dim;
     const int32_t hkv_l = cfg.num_key_value_heads / world;
-
-    const int32_t num_pages =
-        (effective_max_seq_len + kKvPageSize - 1) / kKvPageSize;
-    const int32_t max_comp_blocks = num_pages * 4;
+    const int32_t max_comp_blocks = max_logical_pages * 4;
 
     int32_t num_gdn = 0, num_attn = 0;
     for (auto lt : cfg.layer_types) {
@@ -868,21 +876,25 @@ struct Qwen4DualGpuEngine::Impl {
         static_cast<size_t>(hc_dim) * (cfg.ple_conv_state_len() + 2) *
             sizeof(__nv_bfloat16);
 
-    const size_t kv_per_layer =
-        static_cast<size_t>(num_pages) * hkv_l * kKvPageSize * cfg.head_dim *
-            2 +
-        static_cast<size_t>(num_pages) * hkv_l * kKvPageSize * 2 *
-            sizeof(float) +
-        static_cast<size_t>(max_comp_blocks) * (128 + sizeof(float)) +
-        static_cast<size_t>(kRawIndexerRing) *
-            (128 * sizeof(float) + 3 * sizeof(int32_t)) +
+    const size_t ring_per_slot =
+        static_cast<size_t>(total_kv_layers) *
+        (static_cast<size_t>(kRawIndexerRing) *
+             (128 * sizeof(float) + 3 * sizeof(int32_t)) +
+         1024ULL);
+
+    const size_t shared_kv_per_layer =
+        static_cast<size_t>(total_phys_pages) *
+            (static_cast<size_t>(hkv_l) * kKvPageSize *
+                 (2ULL * cfg.head_dim + 2ULL * sizeof(float)) +
+             4ULL * (128ULL + sizeof(float))) +
         4096ULL;
 
     const size_t needed_kv_arena =
+        static_cast<size_t>(total_kv_layers) * shared_kv_per_layer +
         static_cast<size_t>(num_slots) *
-            (gdn_per_slot +
-             static_cast<size_t>(total_kv_layers) * kv_per_layer) +
-        static_cast<size_t>(num_pages) * sizeof(int32_t) +
+            (gdn_per_slot + ring_per_slot +
+             static_cast<size_t>(max_logical_pages) * sizeof(int32_t) +
+             4096ULL) +
         static_cast<size_t>(max_W) * max_comp_blocks * sizeof(float) +
         8ULL * 1024 * 1024;
 
@@ -891,6 +903,25 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
 
+    // 1. Allocate ONE unified physical KV pool shared across ALL slots & prefix
+    //    cache on this GPU rank.
+    std::vector<FullAttnCacheSlot> shared_attn(static_cast<size_t>(num_attn));
+    for (int32_t i = 0; i < num_attn; ++i) {
+      st = alloc_shared_attn_kv_layer(a, total_phys_pages, hkv_l, cfg.head_dim,
+                                      shared_attn[static_cast<size_t>(i)]);
+      if (!st.is_ok())
+        return st;
+    }
+    FullAttnCacheSlot shared_mtp;
+    if (has_mtp) {
+      st = alloc_shared_attn_kv_layer(a, total_phys_pages, hkv_l, cfg.head_dim,
+                                      shared_mtp);
+      if (!st.is_ok())
+        return st;
+    }
+
+    // 2. Allocate per-slot recurrent states, per-slot tiny indexer rings, and
+    //    fixed-address per-slot device page tables (Graph-safe!).
     rt.slots.resize(static_cast<size_t>(num_slots));
     for (int32_t s = 0; s < num_slots; ++s) {
       auto &sl = rt.slots[static_cast<size_t>(s)];
@@ -919,35 +950,35 @@ struct Qwen4DualGpuEngine::Impl {
       sl.last_hc = arena_alloc<__nv_bfloat16>(a, static_cast<size_t>(hc_dim));
       sl.mtp_hc_save =
           arena_alloc<__nv_bfloat16>(a, static_cast<size_t>(hc_dim));
-      sl.attn_kv.resize(static_cast<size_t>(num_attn));
+      sl.d_page_table =
+          arena_alloc<int32_t>(a, static_cast<size_t>(max_logical_pages));
+      if (!sl.d_page_table) {
+        return Status::error(-1, "KV arena OOM allocating slot page_table");
+      }
+      EDGENG_CUDA_CHECK(cudaMemsetAsync(
+          sl.d_page_table, 0,
+          static_cast<size_t>(max_logical_pages) * sizeof(int32_t), rt.stream));
+
+      sl.attn_kv = shared_attn;
       for (int32_t i = 0; i < num_attn; ++i) {
-        st = alloc_attn_cache_slot(a, num_pages, hkv_l, cfg.head_dim,
-                                   max_comp_blocks, sl.attn_kv[i]);
+        st = alloc_slot_indexer_rings(a, sl.attn_kv[static_cast<size_t>(i)]);
         if (!st.is_ok())
           return st;
       }
       if (has_mtp) {
-        st = alloc_attn_cache_slot(a, num_pages, hkv_l, cfg.head_dim,
-                                   max_comp_blocks, sl.mtp_kv);
+        sl.mtp_kv = shared_mtp;
+        st = alloc_slot_indexer_rings(a, sl.mtp_kv);
         if (!st.is_ok())
           return st;
       }
     }
     rt.bind_slot(0);
 
-    rt.page_table = arena_alloc<int32_t>(a, static_cast<size_t>(num_pages));
-    std::vector<int32_t> h_pt(static_cast<size_t>(num_pages));
-    for (int32_t p = 0; p < num_pages; ++p)
-      h_pt[p] = p;
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.page_table, h_pt.data(),
-                                      h_pt.size() * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice, rt.stream));
-
     rt.attn_ws.max_comp_blocks = max_comp_blocks;
     rt.attn_ws.idx_scores =
         arena_alloc<float>(a, static_cast<size_t>(max_W) * max_comp_blocks);
-    if (!rt.page_table || !rt.attn_ws.idx_scores) {
-      return Status::error(-1, "KV pool arena OOM allocating page/indexer buf");
+    if (!rt.attn_ws.idx_scores) {
+      return Status::error(-1, "KV pool arena OOM allocating indexer buf");
     }
 
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(rt.stream));
@@ -978,10 +1009,11 @@ struct Qwen4DualGpuEngine::Impl {
         bkt.is_sparse[b] = true;
         sparse_mask |= (1 << b);
         const int32_t comp = (total_kv + 3) / 4;
-        // Logarithmic buckets (4K, 8K, 16K, 32K, 64K, 128K, 256K) -> 3 bits!
+        // Logarithmic buckets (4K, 8K, 16K, 32K, 64K, 128K, 256K, 512K, 1M)
+        // -> 4 bits (codes 1..9)!
         int32_t code = 1;
         int32_t cap = 1024;
-        while (cap < comp && code < 7) {
+        while (cap < comp && code < 9) {
           cap <<= 1;
           ++code;
         }
@@ -1002,7 +1034,7 @@ struct Qwen4DualGpuEngine::Impl {
       }
     }
     const int32_t dense_code = max_dense / 256;
-    if (dense_code > 8 || sparse_code > 7) {
+    if (dense_code > 8 || sparse_code > 9) {
       bkt.active = false;
       return bkt;
     }
@@ -1052,7 +1084,7 @@ struct Qwen4DualGpuEngine::Impl {
         cfg.rope_theta, cfg.mrope_section[0], cfg.mrope_section[1],
         cfg.mrope_section[2], rt.idx_qk_scratch, rt.q_idx_i8, rt.q_idx_sc,
         cache.k_raw_ring, cache.k_pos_ring, cache.k_comp_i8, cache.k_comp_scale,
-        &rt.lin_ws, stream, d_kv_ptr);
+        &rt.lin_ws, stream, d_kv_ptr, rt.page_table);
     if (!st.is_ok())
       return st;
 
@@ -1081,7 +1113,7 @@ struct Qwen4DualGpuEngine::Impl {
       st = launch_indexer_topk_blocks(
           rt.q_idx_i8, rt.q_idx_sc, nullptr, cache.k_comp_i8,
           cache.k_comp_scale, T, num_comp_blocks, top_k_blocks, local_keep,
-          rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_ptr);
+          rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_ptr, rt.page_table);
       if (!st.is_ok())
         return st;
       st = launch_int8_kv_flash_decode(
@@ -1747,8 +1779,8 @@ struct Qwen4DualGpuEngine::Impl {
           aw.idx_k_ln_w, pos_b, kv_before, w_b, cfg.rms_norm_eps,
           cfg.rope_theta, cfg.mrope_section[0], cfg.mrope_section[1],
           cfg.mrope_section[2], rt.q_idx_i8, rt.q_idx_sc, cache.k_raw_ring,
-          cache.k_pos_ring, cache.k_comp_i8, cache.k_comp_scale, stream,
-          d_kv_b);
+          cache.k_pos_ring, cache.k_comp_i8, cache.k_comp_scale, stream, d_kv_b,
+          sl.d_page_table);
       if (!st.is_ok())
         return st;
 
@@ -1762,7 +1794,7 @@ struct Qwen4DualGpuEngine::Impl {
       if (!slot_sparse) {
         const int32_t kv_arg = use_dev ? dev_bkt->dense_kv_bucket : total_kv;
         st = launch_int8_kv_flash_decode(
-            q_i8_b, q_sc_b, p_b + gate_off, cache.kv, rt.page_table, kv_arg,
+            q_i8_b, q_sc_b, p_b + gate_off, cache.kv, sl.d_page_table, kv_arg,
             nullptr, 0, w_b, ao_bf, ao_i8, ao_sc, rt.attn_ws, rt.attn_cfg,
             stream, false, d_kv_b);
       } else {
@@ -1776,11 +1808,11 @@ struct Qwen4DualGpuEngine::Impl {
         st = launch_indexer_topk_blocks(
             rt.q_idx_i8, rt.q_idx_sc, nullptr, cache.k_comp_i8,
             cache.k_comp_scale, w_b, num_comp_blocks, top_k_blocks, local_keep,
-            rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_b);
+            rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_b, sl.d_page_table);
         if (!st.is_ok())
           return st;
         st = launch_int8_kv_flash_decode(
-            q_i8_b, q_sc_b, p_b + gate_off, cache.kv, rt.page_table, kv_arg,
+            q_i8_b, q_sc_b, p_b + gate_off, cache.kv, sl.d_page_table, kv_arg,
             rt.attn_ws.selected_blocks, top_k_blocks, w_b, ao_bf, ao_i8, ao_sc,
             rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_b);
       }
@@ -2570,113 +2602,16 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
       static_cast<size_t>(total_kv_layers) *
       (static_cast<size_t>(kRawIndexerRing) *
            (128 * sizeof(float) + 3 * sizeof(int32_t)) +
-       4096ULL);
+       1024ULL);
 
-  const size_t kv_bytes_per_page_per_slot =
+  // One physical 16-token KV page across all `total_kv_layers` (shared by ALL
+  // active batch slots and GPU prefix cache!).
+  const size_t shared_kv_bytes_per_page =
       static_cast<size_t>(total_kv_layers) *
       (static_cast<size_t>(hkv_l) * kKvPageSize *
            (2ULL * model_cfg_.head_dim + 2ULL * sizeof(float)) +
        4ULL * (128ULL + sizeof(float)));
-  const size_t shared_bytes_per_page =
-      sizeof(int32_t) +
-      static_cast<size_t>(kMaxExchangeTokens) * 4ULL * sizeof(float);
 
-  const size_t active_fixed_bytes =
-      static_cast<size_t>(num_slots) * (gdn_per_slot + fixed_ring_per_slot) +
-      8ULL * 1024 * 1024;
-  const size_t bytes_per_seq_page_all_slots =
-      static_cast<size_t>(num_slots) * kv_bytes_per_page_per_slot +
-      shared_bytes_per_page;
-  const size_t prefix_overhead_slack =
-      eng_cfg_.enable_prefix_cache ? (4ULL * 1024 * 1024) : 0;
-
-  if (gpu_kv_budget <= active_fixed_bytes + prefix_overhead_slack +
-                           16ULL * bytes_per_seq_page_all_slots) {
-    char msg[320];
-    std::snprintf(
-        msg, sizeof(msg),
-        "Available GPU KV budget (%.2f GiB/GPU) cannot hold recurrent states "
-        "for max_batch_size=%d (%.2f GiB) plus minimum 256-token KV cache. "
-        "Raise --max-vram or reduce --max-batch-size.",
-        static_cast<double>(gpu_kv_budget) / (1024.0 * 1024.0 * 1024.0),
-        num_slots,
-        static_cast<double>(active_fixed_bytes) / (1024.0 * 1024.0 * 1024.0));
-    return Status::error(-1, msg);
-  }
-
-  const size_t variable_gpu_budget =
-      gpu_kv_budget - active_fixed_bytes - prefix_overhead_slack;
-  const bool auto_max_seq = (eng_cfg_.max_seq_len <= 0);
-  int32_t effective_max_seq = 0;
-
-  if (!auto_max_seq) {
-    if (eng_cfg_.max_seq_len > model_cfg_.max_position_embeddings) {
-      char msg[256];
-      std::snprintf(
-          msg, sizeof(msg),
-          "Requested --max-seq-len=%d exceeds model max_position_embeddings=%d",
-          eng_cfg_.max_seq_len, model_cfg_.max_position_embeddings);
-      return Status::error(-1, msg);
-    }
-    const int32_t req_pages =
-        (eng_cfg_.max_seq_len + kKvPageSize - 1) / kKvPageSize;
-    const size_t req_active_kv =
-        static_cast<size_t>(req_pages) * bytes_per_seq_page_all_slots;
-    if (req_active_kv > variable_gpu_budget) {
-      const int32_t max_pages = static_cast<int32_t>(
-          variable_gpu_budget / bytes_per_seq_page_all_slots);
-      const int32_t max_toks = ((max_pages * kKvPageSize) / 256) * 256;
-      const double needed_gib =
-          static_cast<double>(max_fixed_used + runtime_headroom +
-                              active_fixed_bytes + prefix_overhead_slack +
-                              req_active_kv) /
-          (1024.0 * 1024.0 * 1024.0);
-      char msg[384];
-      std::snprintf(
-          msg, sizeof(msg),
-          "Requested max_seq_len=%d with max_batch_size=%d requires %.2f "
-          "GiB/GPU KV pool (available: %.2f GiB/GPU). Reduce --max-seq-len <= "
-          "%d, use --max-seq-len auto, or raise --max-vram >= %.2f GiB.",
-          eng_cfg_.max_seq_len, num_slots,
-          static_cast<double>(active_fixed_bytes + req_active_kv) /
-              (1024.0 * 1024.0 * 1024.0),
-          static_cast<double>(gpu_kv_budget) / (1024.0 * 1024.0 * 1024.0),
-          max_toks, needed_gib);
-      return Status::error(-1, msg);
-    }
-    effective_max_seq = eng_cfg_.max_seq_len;
-  } else {
-    const float p_ratio =
-        eng_cfg_.enable_prefix_cache
-            ? std::clamp(eng_cfg_.prefix_cache_gpu_kv_ratio, 0.0f, 0.75f)
-            : 0.0f;
-    const size_t active_budget = static_cast<size_t>(
-        static_cast<double>(variable_gpu_budget) * (1.0 - p_ratio));
-    int32_t max_pages =
-        static_cast<int32_t>(active_budget / bytes_per_seq_page_all_slots);
-    int32_t derived = ((max_pages * kKvPageSize) / 256) * 256;
-    if (derived < 256) {
-      max_pages = static_cast<int32_t>(variable_gpu_budget /
-                                       bytes_per_seq_page_all_slots);
-      derived = ((max_pages * kKvPageSize) / 256) * 256;
-    }
-    derived = std::min(derived, model_cfg_.max_position_embeddings);
-    if (derived < 256) {
-      return Status::error(
-          -1, "Insufficient GPU VRAM budget to derive effective max_seq_len");
-    }
-    effective_max_seq = derived;
-  }
-
-  eng_cfg_.max_seq_len = effective_max_seq;
-  const int32_t eff_pages = (effective_max_seq + kKvPageSize - 1) / kKvPageSize;
-  const size_t active_kv_used =
-      static_cast<size_t>(eff_pages) * bytes_per_seq_page_all_slots;
-  const size_t prefix_gpu_budget = (variable_gpu_budget > active_kv_used)
-                                       ? (variable_gpu_budget - active_kv_used)
-                                       : 0;
-
-  // Prefix Cache per-page & per-snapshot sizing (matching `prefix_cache.cu`).
   const size_t raw_layer_page =
       static_cast<size_t>(hkv_l) * kKvPageSize *
           (2ULL * model_cfg_.head_dim + 2ULL * sizeof(float)) +
@@ -2685,6 +2620,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   const size_t prefix_kv_page_bytes =
       static_cast<size_t>(total_kv_layers) * layer_page_aligned;
 
+  // Per-snapshot GDN recurrent + conv + PLE + last_hc + rings + 1 tail page.
   const size_t raw_rec_snap =
       static_cast<size_t>(num_gdn) *
           (static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float) +
@@ -2692,39 +2628,13 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
       (2ULL * 4 * 2048 * 2) + (4ULL * 2048 * 2) +
       static_cast<size_t>(total_kv_layers) * 3ULL *
           (128ULL * sizeof(float) + 3ULL * sizeof(int32_t)) +
-      2ULL * prefix_kv_page_bytes;
+      prefix_kv_page_bytes;
   const size_t prefix_rec_snap_bytes = (raw_rec_snap + 255ULL) & ~255ULL;
 
-  int32_t plan_gpu_snaps = 0;
-  int32_t plan_gpu_prefix_pages = 0;
+  // Tier-2 Pinned Host RAM KV Pool sizing (independent of GPU max_seq_len!).
   int32_t plan_host_snaps = 0;
   int32_t plan_host_kv_pages = 0;
-
-  if (eng_cfg_.enable_prefix_cache &&
-      prefix_gpu_budget >= prefix_rec_snap_bytes) {
-    const int32_t max_fit_snaps =
-        static_cast<int32_t>(prefix_gpu_budget / prefix_rec_snap_bytes);
-    if (eng_cfg_.prefix_cache_gpu_entries > 0) {
-      plan_gpu_snaps =
-          std::min(eng_cfg_.prefix_cache_gpu_entries, max_fit_snaps);
-    } else {
-      const int32_t target_snaps =
-          static_cast<int32_t>((prefix_gpu_budget / 4) / prefix_rec_snap_bytes);
-      plan_gpu_snaps = std::clamp(target_snaps, 1, std::min(24, max_fit_snaps));
-    }
-    const size_t rem_gpu_pages_b =
-        prefix_gpu_budget -
-        static_cast<size_t>(plan_gpu_snaps) * prefix_rec_snap_bytes;
-    const int32_t max_fit_gpu_pages =
-        static_cast<int32_t>(rem_gpu_pages_b / prefix_kv_page_bytes);
-    if (eng_cfg_.prefix_cache_kv_pages > 0) {
-      plan_gpu_prefix_pages =
-          std::min(eng_cfg_.prefix_cache_kv_pages, max_fit_gpu_pages);
-    } else {
-      plan_gpu_prefix_pages = max_fit_gpu_pages;
-    }
-
-    // Tier-2 Pinned Host RAM KV Pool sizing.
+  if (eng_cfg_.enable_prefix_cache) {
     size_t host_budget_total = 0;
     const size_t avail_host = read_host_mem_available_bytes();
     if (eng_cfg_.host_kv_cache_bytes == 0) {
@@ -2780,19 +2690,132 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     }
   }
 
-  // 6. Phase 2: Pre-allocate active GPU KV Pool arenas on all ranks.
+  // Per-slot page tables & shared indexer score workspace sized for the model's
+  // full logical context window (e.g. 1M tokens -> 1 MiB page tables + 8 MiB).
+  const int32_t max_logical_pages =
+      (model_cfg_.max_position_embeddings + kKvPageSize - 1) / kKvPageSize;
+  const size_t active_fixed_bytes =
+      static_cast<size_t>(num_slots) *
+          (gdn_per_slot + fixed_ring_per_slot +
+           static_cast<size_t>(max_logical_pages) * sizeof(int32_t) + 4096ULL) +
+      static_cast<size_t>(kMaxExchangeTokens) *
+          static_cast<size_t>(max_logical_pages) * 4ULL * sizeof(float) +
+      static_cast<size_t>(total_kv_layers) * 4096ULL + 8ULL * 1024 * 1024;
+
+  // Small fixed GPU GDN snapshot reservation (default 8 snapshots ~= 247 MiB;
+  // GPU KV pages themselves are 100% unified with active requests!).
+  const size_t host_stage_gpu_bytes =
+      (plan_host_kv_pages > 0) ? (64ULL * prefix_kv_page_bytes + 4096ULL) : 0;
+  int32_t plan_gpu_snaps = 0;
+  size_t gpu_snap_reserved = 0;
+  if (eng_cfg_.enable_prefix_cache &&
+      gpu_kv_budget > active_fixed_bytes + host_stage_gpu_bytes +
+                          prefix_rec_snap_bytes + 2ULL * 1024 * 1024) {
+    const size_t spare_for_snaps = gpu_kv_budget - active_fixed_bytes -
+                                   host_stage_gpu_bytes - 2ULL * 1024 * 1024;
+    const int32_t max_fit_snaps =
+        static_cast<int32_t>(spare_for_snaps / prefix_rec_snap_bytes);
+    if (eng_cfg_.prefix_cache_gpu_entries > 0) {
+      plan_gpu_snaps =
+          std::min(eng_cfg_.prefix_cache_gpu_entries, max_fit_snaps);
+    } else {
+      // Reserve up to 8 hot GDN snapshots (~247 MiB), or ~6% of KV budget if
+      // VRAM is tight, leaving ~94%+ of VRAM for the unified physical KV pool.
+      const int32_t auto_snaps =
+          static_cast<int32_t>((spare_for_snaps / 16) / prefix_rec_snap_bytes);
+      plan_gpu_snaps = std::clamp(auto_snaps, 1, std::min(8, max_fit_snaps));
+    }
+    gpu_snap_reserved =
+        static_cast<size_t>(plan_gpu_snaps) * prefix_rec_snap_bytes +
+        host_stage_gpu_bytes + 2ULL * 1024 * 1024;
+  }
+
+  if (gpu_kv_budget <= active_fixed_bytes + gpu_snap_reserved +
+                           16ULL * shared_kv_bytes_per_page) {
+    char msg[320];
+    std::snprintf(
+        msg, sizeof(msg),
+        "Available GPU KV budget (%.2f GiB/GPU) cannot hold per-slot GDN "
+        "states for max_batch_size=%d (%.2f GiB) plus minimum 256-token KV "
+        "pool. Raise --max-vram or reduce --max-batch-size.",
+        static_cast<double>(gpu_kv_budget) / (1024.0 * 1024.0 * 1024.0),
+        num_slots,
+        static_cast<double>(active_fixed_bytes + gpu_snap_reserved) /
+            (1024.0 * 1024.0 * 1024.0));
+    return Status::error(-1, msg);
+  }
+
+  // 100% of remaining GPU VRAM becomes ONE unified physical KV page pool shared
+  // across ALL active batch slots and cached prefixes!
+  const size_t avail_for_kv_pages =
+      gpu_kv_budget - active_fixed_bytes - gpu_snap_reserved;
+  const int32_t total_gpu_pages =
+      static_cast<int32_t>(avail_for_kv_pages / shared_kv_bytes_per_page);
+  const int32_t max_supported_tokens =
+      std::min(model_cfg_.max_position_embeddings,
+               ((total_gpu_pages * kKvPageSize) / 256) * 256);
+
+  const bool auto_max_seq = (eng_cfg_.max_seq_len <= 0);
+  int32_t effective_max_seq = 0;
+
+  if (!auto_max_seq) {
+    if (eng_cfg_.max_seq_len > model_cfg_.max_position_embeddings) {
+      char msg[256];
+      std::snprintf(
+          msg, sizeof(msg),
+          "Requested --max-seq-len=%d exceeds model max_position_embeddings=%d",
+          eng_cfg_.max_seq_len, model_cfg_.max_position_embeddings);
+      return Status::error(-1, msg);
+    }
+    const int32_t req_pages =
+        (eng_cfg_.max_seq_len + kKvPageSize - 1) / kKvPageSize;
+    if (req_pages > total_gpu_pages) {
+      const size_t req_kv_bytes =
+          static_cast<size_t>(req_pages) * shared_kv_bytes_per_page;
+      const double needed_gib =
+          static_cast<double>(max_fixed_used + runtime_headroom +
+                              active_fixed_bytes + gpu_snap_reserved +
+                              req_kv_bytes) /
+          (1024.0 * 1024.0 * 1024.0);
+      char msg[384];
+      std::snprintf(
+          msg, sizeof(msg),
+          "Requested max_seq_len=%d requires %d KV pages (%.2f GiB/GPU), but "
+          "unified GPU KV pool has %d pages (%.2f GiB/GPU). Reduce "
+          "--max-seq-len <= %d, use --max-seq-len auto, or raise --max-vram "
+          ">= %.2f GiB.",
+          eng_cfg_.max_seq_len, req_pages,
+          static_cast<double>(req_kv_bytes) / (1024.0 * 1024.0 * 1024.0),
+          total_gpu_pages,
+          static_cast<double>(avail_for_kv_pages) / (1024.0 * 1024.0 * 1024.0),
+          max_supported_tokens, needed_gib);
+      return Status::error(-1, msg);
+    }
+    effective_max_seq = eng_cfg_.max_seq_len;
+  } else {
+    if (max_supported_tokens < 256) {
+      return Status::error(
+          -1, "Insufficient GPU VRAM budget to derive effective max_seq_len");
+    }
+    effective_max_seq = max_supported_tokens;
+  }
+
+  eng_cfg_.max_seq_len = effective_max_seq;
+
+  // 6. Phase 2: Pre-allocate ONE unified physical GPU KV pool + per-slot GDN
+  //    states & page tables on all ranks.
   st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
     CudaDeviceGuard guard(dev_id);
     auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
-    return impl_->init_rank_kv_pool(rt, model_cfg_, eng_cfg_, effective_max_seq,
-                                    has_mtp_);
+    return impl_->init_rank_kv_pool(rt, model_cfg_, eng_cfg_, total_gpu_pages,
+                                    max_logical_pages, has_mtp_);
   });
   if (!st.is_ok())
     return st;
 
-  // 7. Phase 2b: Pre-allocate Two-Tier GPU + Pinned Host Prefix Cache pools.
-  has_prefix_cache_ = false;
-  if (eng_cfg_.enable_prefix_cache && plan_gpu_snaps > 0) {
+  // 7. Phase 2b: Bind unified physical GPU KV pool manager & optional Two-Tier
+  //    Prefix Cache snapshots + Pinned Host KV spill pool.
+  {
     std::vector<std::vector<RankStatePointers>> rptrs(
         static_cast<size_t>(world_size));
     for (int r = 0; r < world_size; ++r) {
@@ -2810,7 +2833,6 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
             rt.gdn_cfg.head_dim;
         p.attn_hkv_local = rt.attn_cfg.num_kv_heads;
         p.attn_head_dim = model_cfg_.head_dim;
-        p.max_seq_pages = eff_pages;
         p.has_mtp = has_mtp_;
         p.gdn_states = sl.gdn_states;
         p.gdn_convs = sl.gdn_convs;
@@ -2841,15 +2863,17 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
       }
     }
     Qwen4PrefixCacheConfig pccfg;
-    pccfg.enabled = true;
+    pccfg.prefix_caching_enabled =
+        eng_cfg_.enable_prefix_cache && (plan_gpu_snaps > 0);
+    pccfg.total_gpu_kv_pages = total_gpu_pages;
     pccfg.max_gpu_entries = plan_gpu_snaps;
-    pccfg.max_host_entries = plan_host_snaps;
-    pccfg.max_gpu_kv_pages = plan_gpu_prefix_pages;
-    pccfg.max_host_kv_pages = plan_host_kv_pages;
+    pccfg.max_host_entries = pccfg.prefix_caching_enabled ? plan_host_snaps : 0;
+    pccfg.max_host_kv_pages =
+        pccfg.prefix_caching_enabled ? plan_host_kv_pages : 0;
     st = impl_->prefix_cache.init_multi_slot(pccfg, rptrs);
     if (!st.is_ok())
       return st;
-    has_prefix_cache_ = impl_->prefix_cache.enabled();
+    has_prefix_cache_ = impl_->prefix_cache.prefix_caching_enabled();
   }
 
   // Record finalized memory plan & emit concise startup summary.
@@ -2860,10 +2884,10 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   mem_plan_.gpu_target_bytes_min = min_target_vram;
   mem_plan_.gpu_fixed_used_max = max_fixed_used;
   mem_plan_.gpu_kv_pool_bytes_per_rank =
-      impl_->ranks[0]->kv_arena.used_bytes() + pc_stats.gpu_bytes_per_rank;
-  mem_plan_.gpu_active_kv_pages_total = num_slots * eff_pages;
-  mem_plan_.gpu_prefix_kv_pages = pc_stats.max_gpu_kv_pages;
-  mem_plan_.gpu_prefix_snapshots = plan_gpu_snaps;
+      impl_->ranks[0]->kv_arena.used_bytes() +
+      pc_stats.gpu_snapshot_bytes_per_rank;
+  mem_plan_.gpu_total_kv_pages = total_gpu_pages;
+  mem_plan_.gpu_prefix_snapshots = has_prefix_cache_ ? plan_gpu_snaps : 0;
   mem_plan_.host_kv_pool_bytes_total = pc_stats.host_bytes_total;
   mem_plan_.host_prefix_snapshots = pc_stats.max_host_entries;
   mem_plan_.host_prefix_kv_pages = pc_stats.max_host_kv_pages;
@@ -2872,8 +2896,8 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   std::fprintf(
       stderr,
       "[EdgeNG] Qwen4 Memory Plan (%d GPU%s, target=%.2f/%.2f GiB, "
-      "fixed=%.2f GiB): effective_max_seq_len=%d (%s) x batch=%d | "
-      "GPU KV Pool=%.2f GiB/GPU (active=%d pages, prefix=%d pages / %d "
+      "fixed=%.2f GiB): effective_max_seq_len=%d (%s) | max_batch=%d | "
+      "Unified GPU KV Pool=%.2f GiB/GPU (%d pages / %dK tok shared, %d GDN "
       "snapshots) | Host KV Pool=%.2f GiB (%d snapshots, %d pages / %dK tok)\n",
       world_size, (world_size > 1 ? "s" : ""),
       static_cast<double>(mem_plan_.gpu_target_bytes_min) / kGiB,
@@ -2882,7 +2906,8 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
       mem_plan_.effective_max_seq_len,
       (mem_plan_.max_seq_len_auto ? "auto" : "explicit"), num_slots,
       static_cast<double>(mem_plan_.gpu_kv_pool_bytes_per_rank) / kGiB,
-      mem_plan_.gpu_active_kv_pages_total, mem_plan_.gpu_prefix_kv_pages,
+      mem_plan_.gpu_total_kv_pages,
+      (mem_plan_.gpu_total_kv_pages * kKvPageSize) / 1000,
       mem_plan_.gpu_prefix_snapshots,
       static_cast<double>(mem_plan_.host_kv_pool_bytes_total) / kGiB,
       mem_plan_.host_prefix_snapshots, mem_plan_.host_prefix_kv_pages,
@@ -2890,7 +2915,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
 
   if (eng_cfg_.prefault_host_tables) {
     // Release GPU-resident weight shards from OS page cache while preserving
-    // the Host PLE + embed_tokens shard so it stays permanently hot in RAM.
+    // the Host PLE + embed_tokens shard so it stays hot in RAM.
     impl_->archive.advise_dontneed_except({"ple_embedding", "embed_tokens"});
     impl_->host_tables.prefault_tables(8);
   }
@@ -2902,13 +2927,49 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   return Status::ok();
 }
 
+int32_t Qwen4DualGpuEngine::available_kv_pages() const {
+  return impl_ ? impl_->prefix_cache.available_gpu_pages() : 0;
+}
+
+Status Qwen4DualGpuEngine::upload_slot_page_table_range(int32_t slot_id,
+                                                        int32_t start_lp,
+                                                        int32_t count) {
+  if (count <= 0)
+    return Status::ok();
+  const auto &sl = slots_[static_cast<size_t>(slot_id)];
+  const int32_t *src = sl.page_table.data() + start_lp;
+  const size_t bytes = static_cast<size_t>(count) * sizeof(int32_t);
+  return impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+    CudaDeviceGuard guard(dev_id);
+    auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+    int32_t *dst =
+        rt.slots[static_cast<size_t>(slot_id)].d_page_table + start_lp;
+    EDGENG_CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+    return Status::ok();
+  });
+}
+
+Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
+                                             int32_t needed_pages) {
+  auto &sl = slots_[static_cast<size_t>(slot_id)];
+  const int32_t cur = static_cast<int32_t>(sl.page_table.size());
+  if (needed_pages <= cur)
+    return Status::ok();
+  const int32_t add = needed_pages - cur;
+  std::vector<int32_t> new_phys;
+  auto st = impl_->prefix_cache.allocate_pages(add, new_phys);
+  if (!st.is_ok())
+    return st;
+  sl.page_table.insert(sl.page_table.end(), new_phys.begin(), new_phys.end());
+  return upload_slot_page_table_range(slot_id, cur, add);
+}
+
 Status Qwen4DualGpuEngine::acquire_slot(int32_t &slot_id_out) {
   for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
     if (!slots_[static_cast<size_t>(s)].in_use) {
       slots_[static_cast<size_t>(s)].in_use = true;
       slot_id_out = s;
-      return has_prefix_cache_ ? prepare_next_request_lazy(s)
-                               : reset_sequence(s);
+      return reset_sequence(s);
     }
   }
   return Status::error(-1, "No free batch slot available");
@@ -2923,9 +2984,19 @@ Status Qwen4DualGpuEngine::release_slot(int32_t slot_id) {
       static_cast<int32_t>(sl.active_tokens.size()) == sl.main_kv_len) {
     (void)save_prefix_checkpoint(slot_id);
   }
+  // Release physical KV pages immediately back to the unified pool (indexed
+  // full pages remain hot in GPU VRAM as evictable prefix cache!).
+  if (impl_ && !sl.page_table.empty()) {
+    impl_->prefix_cache.release_pages(sl.page_table);
+    sl.page_table.clear();
+  }
   sl.in_use = false;
-  sl.lazy_reset_pending = true;
+  sl.lazy_reset_pending = false;
+  sl.main_kv_len = 0;
+  sl.mtp_kv_len = 0;
   sl.pending_tok = -1;
+  sl.active_tokens.clear();
+  sl.active_img_sigs.clear();
   return Status::ok();
 }
 
@@ -2934,6 +3005,10 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
     return Status::error(-1, "Invalid slot_id in reset_sequence");
   }
   auto &sl = slots_[static_cast<size_t>(slot_id)];
+  if (impl_ && !sl.page_table.empty()) {
+    impl_->prefix_cache.release_pages(sl.page_table);
+    sl.page_table.clear();
+  }
   sl.main_kv_len = 0;
   sl.mtp_kv_len = 0;
   sl.next_text_pos = 0;
@@ -2965,23 +3040,6 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
         static_cast<size_t>(model_cfg_.hc_hidden_size()) *
             model_cfg_.ple_conv_state_len() * sizeof(__nv_bfloat16),
         rt.stream));
-    // Zero compressed indexer keys so trailing incomplete block is clean.
-    const size_t comp_bytes =
-        static_cast<size_t>(rt.attn_ws.max_comp_blocks) * 128;
-    const size_t comp_sc_bytes =
-        static_cast<size_t>(rt.attn_ws.max_comp_blocks) * sizeof(float);
-    for (auto &slot : rt.attn_kv) {
-      EDGENG_CUDA_CHECK(
-          cudaMemsetAsync(slot.k_comp_i8, 0, comp_bytes, rt.stream));
-      EDGENG_CUDA_CHECK(
-          cudaMemsetAsync(slot.k_comp_scale, 0, comp_sc_bytes, rt.stream));
-    }
-    if (rt.weights.mtp.present) {
-      EDGENG_CUDA_CHECK(
-          cudaMemsetAsync(rt.mtp_kv.k_comp_i8, 0, comp_bytes, rt.stream));
-      EDGENG_CUDA_CHECK(
-          cudaMemsetAsync(rt.mtp_kv.k_comp_scale, 0, comp_sc_bytes, rt.stream));
-    }
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(rt.stream));
     return Status::ok();
   });
@@ -2995,9 +3053,7 @@ Status Qwen4DualGpuEngine::prepare_next_request_lazy(int32_t slot_id) {
     if (!st.is_ok())
       return st;
   }
-  sl.lazy_reset_pending = true;
-  sl.pending_tok = -1;
-  return Status::ok();
+  return reset_sequence(slot_id);
 }
 
 Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
@@ -3009,9 +3065,9 @@ Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
   if (has_mtp_ && sl.mtp_kv_len != sl.main_kv_len - 1) {
     return Status::ok();
   }
-  const int32_t eid = impl_->prefix_cache.begin_save(
+  const int32_t eid = impl_->prefix_cache.begin_save_paged(
       sl.active_tokens.data(), sl.main_kv_len, sl.active_img_sigs,
-      sl.next_text_pos, sl.mrope_pos_delta, sl.ple_ctx);
+      sl.page_table, sl.next_text_pos, sl.mrope_pos_delta, sl.ple_ctx);
   if (eid < 0)
     return Status::ok();
 
@@ -3084,14 +3140,20 @@ Status Qwen4DualGpuEngine::prefill_multimodal(
         PrefixImageSig{img->image_hash, img->token_offset, img->num_tokens});
   }
 
-  // 1. Prefix cache lookup when starting a new request.
+  // 1. Zero-copy prefix cache lookup when starting a new request.
   int32_t cached_tokens = 0;
   double restore_ms = 0.0;
   const bool fresh_request = (sl.main_kv_len == 0 || sl.lazy_reset_pending);
   if (fresh_request && has_prefix_cache_ && num_tokens > 1) {
+    if (!sl.page_table.empty()) {
+      impl_->prefix_cache.release_pages(sl.page_table);
+      sl.page_table.clear();
+    }
     const auto tr0 = std::chrono::steady_clock::now();
-    PrefixMatchResult match =
-        impl_->prefix_cache.lookup(token_ids, num_tokens, img_sigs);
+    std::vector<int32_t> pinned_full;
+    int32_t tail_phys = -1;
+    PrefixMatchResult match = impl_->prefix_cache.lookup_and_pin(
+        token_ids, num_tokens, img_sigs, pinned_full, tail_phys);
     if (match.hit && match.matched_tokens > 0 &&
         match.matched_tokens < num_tokens) {
       const int32_t L = match.matched_tokens;
@@ -3101,24 +3163,19 @@ Status Qwen4DualGpuEngine::prefill_multimodal(
           prefix_imgs.push_back(s);
       }
 
-      // Check zero-copy active-KV hit on this slot!
-      bool skip_full_kv = false;
-      if (static_cast<int32_t>(sl.active_tokens.size()) >= L &&
-          std::memcmp(sl.active_tokens.data(), token_ids,
-                      static_cast<size_t>(L) * sizeof(int32_t)) == 0) {
-        std::vector<PrefixImageSig> act_prefix_imgs;
-        for (const auto &s : sl.active_img_sigs) {
-          if (s.token_offset < L)
-            act_prefix_imgs.push_back(s);
-        }
-        skip_full_kv = (act_prefix_imgs == prefix_imgs);
-      }
+      // Bind zero-copy full pages + COW private tail page to this slot!
+      sl.page_table = std::move(pinned_full);
+      sl.page_table.push_back(tail_phys);
+      auto ust = upload_slot_page_table_range(
+          slot_id, 0, static_cast<int32_t>(sl.page_table.size()));
+      if (!ust.is_ok())
+        return ust;
 
       auto rst = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
         CudaDeviceGuard guard(dev_id);
         auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
         auto r_st = impl_->prefix_cache.restore_rank(
-            rank, match.entry_id, skip_full_kv, rt.stream, slot_id);
+            rank, match.entry_id, tail_phys, rt.stream, slot_id);
         if (!r_st.is_ok())
           return r_st;
         EDGENG_CUDA_CHECK(cudaStreamSynchronize(rt.stream));
@@ -3348,6 +3405,11 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
         has_mtp_ && (kv_before == 0 || sl.mtp_kv_len == kv_before - 1);
     const float u_rand = Impl::next_uniform(rng_state_);
 
+    auto page_st = ensure_slot_pages(
+        slot_id, (kv_before + c_len + kKvPageSize - 1) / kKvPageSize);
+    if (!page_st.is_ok())
+      return page_st;
+
     auto &r0 = *impl_->ranks[0];
     if (override_embeds_bf16 != nullptr) {
       std::memcpy(r0.h_embed_pin,
@@ -3362,7 +3424,10 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
     }
     int32_t chunk_max_pos = pos_before - 1;
     for (int32_t i = 0; i < c_len; ++i) {
-      r0.h_slot_pin[i] = kv_before + i;
+      const int32_t lpos = kv_before + i;
+      r0.h_slot_pin[i] =
+          sl.page_table[static_cast<size_t>(lpos >> 4)] * kKvPageSize +
+          (lpos & 15);
       if (pos_ids_3xT != nullptr) {
         const int32_t p0 = pos_ids_3xT[0 * num_tokens + c0 + i];
         const int32_t p1 = pos_ids_3xT[1 * num_tokens + c0 + i];
@@ -3415,7 +3480,9 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
       if (mtp_synced) {
         if (kv_before > 0) {
           const int32_t b_slot = sl.mtp_kv_len;
-          rt.h_mtp_slot_pin[0] = b_slot;
+          rt.h_mtp_slot_pin[0] =
+              sl.page_table[static_cast<size_t>(b_slot >> 4)] * kKvPageSize +
+              (b_slot & 15);
           if (pos_ids_3xT != nullptr && c0 > 0) {
             rt.h_mtp_pos_pin[0] =
                 pos_ids_3xT[0 * num_tokens + c0 - 1] + eng_cfg_.mtp_pos_offset;
@@ -3448,7 +3515,10 @@ Status Qwen4DualGpuEngine::prefill_with_embeds(
           const int32_t m_len = c_len - 1;
           const int32_t m_before = sl.mtp_kv_len + ((kv_before > 0) ? 1 : 0);
           for (int32_t i = 0; i < m_len; ++i) {
-            rt.h_mtp_slot_pin[i] = m_before + i;
+            const int32_t mpos_l = m_before + i;
+            rt.h_mtp_slot_pin[i] =
+                sl.page_table[static_cast<size_t>(mpos_l >> 4)] * kKvPageSize +
+                (mpos_l & 15);
             if (pos_ids_3xT != nullptr) {
               rt.h_mtp_pos_pin[0 * m_len + i] =
                   pos_ids_3xT[0 * num_tokens + c0 + i] +
@@ -3564,6 +3634,11 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
   const int32_t kv_before = sl.main_kv_len;
   const float u_rand = Impl::next_uniform(rng_state_);
 
+  auto page_st = ensure_slot_pages(slot_id, (kv_before + 1 + kKvPageSize - 1) /
+                                                kKvPageSize);
+  if (!page_st.is_ok())
+    return page_st;
+
   auto &r0 = *impl_->ranks[0];
   const auto t_ple0 = std::chrono::steady_clock::now();
   impl_->host_tables.lookup_embed(&tok, 1, r0.h_embed_pin);
@@ -3571,7 +3646,9 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
     impl_->host_tables.lookup_ple_ngram(&tok, 1, sl.ple_ctx, r0.h_ple_pin);
   }
   const auto t_ple1 = std::chrono::steady_clock::now();
-  r0.h_slot_pin[0] = kv_before;
+  r0.h_slot_pin[0] =
+      sl.page_table[static_cast<size_t>(kv_before >> 4)] * kKvPageSize +
+      (kv_before & 15);
   r0.h_pos_pin[0] = sl.next_text_pos;
   r0.h_pos_pin[1] = sl.next_text_pos;
   r0.h_pos_pin[2] = sl.next_text_pos;
@@ -3730,6 +3807,10 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   if (sl.main_kv_len + W > eng_cfg_.max_seq_len) {
     return Status::error(-1, "Sequence approaching max_seq_len");
   }
+  auto page_st = ensure_slot_pages(
+      slot_id, (sl.main_kv_len + W + kKvPageSize - 1) / kKvPageSize);
+  if (!page_st.is_ok())
+    return page_st;
 
   const auto t0 = std::chrono::steady_clock::now();
   const int32_t H = model_cfg_.hidden_size;
@@ -3746,7 +3827,9 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
     const float u_d = Impl::next_uniform(rng_state_);
 
     impl_->host_tables.lookup_embed(&cur_tok, 1, r0.h_embed_pin);
-    r0.h_slot_pin[0] = m_kv_before;
+    r0.h_slot_pin[0] =
+        sl.page_table[static_cast<size_t>(m_kv_before >> 4)] * kKvPageSize +
+        (m_kv_before & 15);
     r0.h_pos_pin[0] = m_pos;
     r0.h_pos_pin[1] = m_pos;
     r0.h_pos_pin[2] = m_pos;
@@ -3810,7 +3893,10 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   const auto t_after_ple = std::chrono::steady_clock::now();
   const int32_t kv_before = sl.main_kv_len;
   for (int32_t i = 0; i < W; ++i) {
-    r0.h_slot_pin[i] = kv_before + i;
+    const int32_t lpos = kv_before + i;
+    r0.h_slot_pin[i] =
+        sl.page_table[static_cast<size_t>(lpos >> 4)] * kKvPageSize +
+        (lpos & 15);
     r0.h_pos_pin[0 * W + i] = sl.next_text_pos + i;
     r0.h_pos_pin[1 * W + i] = sl.next_text_pos + i;
     r0.h_pos_pin[2 * W + i] = sl.next_text_pos + i;
@@ -3955,7 +4041,10 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
     const int32_t catch_n = n_accept - 1;
     const int32_t m_before = sl.mtp_kv_len + 1;
     for (int32_t i = 0; i < catch_n; ++i) {
-      r0.h_slot_pin[i] = m_before + i;
+      const int32_t lpos = m_before + i;
+      r0.h_slot_pin[i] =
+          sl.page_table[static_cast<size_t>(lpos >> 4)] * kKvPageSize +
+          (lpos & 15);
       const int32_t p =
           m_before + i + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
       r0.h_pos_pin[0 * catch_n + i] = p;
@@ -4076,6 +4165,10 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
     if (sl.main_kv_len + W > eng_cfg_.max_seq_len) {
       return Status::error(-1, "Sequence reached max_seq_len in step_batch");
     }
+    auto page_st = ensure_slot_pages(
+        sid, (sl.main_kv_len + W + kKvPageSize - 1) / kKvPageSize);
+    if (!page_st.is_ok())
+      return page_st;
     slot_ids[static_cast<size_t>(b)] = sid;
     kv_lens[static_cast<size_t>(b)] = sl.main_kv_len;
     mtp_kv_lens[static_cast<size_t>(b)] = sl.mtp_kv_len;
@@ -4103,7 +4196,9 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
         const int32_t mkv = sl.mtp_kv_len + s;
         const int32_t mpos = mkv + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
         m_kv_cur[static_cast<size_t>(b)] = mkv;
-        r0.h_slot_pin[b] = mkv;
+        r0.h_slot_pin[b] =
+            sl.page_table[static_cast<size_t>(mkv >> 4)] * kKvPageSize +
+            (mkv & 15);
         r0.h_kv_lens_pin[b] = mkv;
         // Slot-major [B, 3, 1] layout matches d_pos_ids + tok_off * 3!
         r0.h_pos_pin[b * 3 + 0] = mpos;
@@ -4183,7 +4278,10 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
           r0.h_ple_pin + static_cast<size_t>(tok_off) * H);
     }
     for (int32_t i = 0; i < W; ++i) {
-      r0.h_slot_pin[tok_off + i] = sl.main_kv_len + i;
+      const int32_t lpos = sl.main_kv_len + i;
+      r0.h_slot_pin[tok_off + i] =
+          sl.page_table[static_cast<size_t>(lpos >> 4)] * kKvPageSize +
+          (lpos & 15);
       const int32_t p = sl.next_text_pos + i;
       // Slot-major [B, 3, W] so slot b sits cleanly at d_pos_ids + b*3*W!
       r0.h_pos_pin[tok_off * 3 + 0 * W + i] = p;
@@ -4425,7 +4523,10 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
       for (int32_t j = 0; j < cn; ++j) {
         catch_toks.push_back(
             verify_tokens[static_cast<size_t>(b)][static_cast<size_t>(j + 1)]);
-        r0.h_slot_pin[c_off + j] = mb + j;
+        const int32_t lpos = mb + j;
+        r0.h_slot_pin[c_off + j] =
+            sl.page_table[static_cast<size_t>(lpos >> 4)] * kKvPageSize +
+            (lpos & 15);
         const int32_t p = mb + j + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
         r0.h_pos_pin[c_off * 3 + 0 * cn + j] = p;
         r0.h_pos_pin[c_off * 3 + 1 * cn + j] = p;
@@ -4581,20 +4682,6 @@ public:
                                "'gpu_snapshots': " +
                                    v);
         }
-      } else if (k == "prefix_kv_ratio") {
-        try {
-          const float r = std::stof(v);
-          if (r < 0.0f || r > 0.75f) {
-            return Status::error(-1,
-                                 "qwen4 option 'prefix_kv_ratio' must be in "
-                                 "[0.0, 0.75]");
-          }
-          qcfg.prefix_cache_gpu_kv_ratio = r;
-        } catch (...) {
-          return Status::error(-1, "Invalid float for qwen4 option "
-                                   "'prefix_kv_ratio': " +
-                                       v);
-        }
       } else {
         return Status::error(-1, "Unknown qwen4_moe model_option: '" + k + "'");
       }
@@ -4702,8 +4789,7 @@ public:
     return engine_.memory_plan().gpu_kv_pool_bytes_per_rank;
   }
   int32_t kv_pool_gpu_pages() const override {
-    const auto &p = engine_.memory_plan();
-    return p.gpu_active_kv_pages_total + p.gpu_prefix_kv_pages;
+    return engine_.memory_plan().gpu_total_kv_pages;
   }
   int32_t kv_pool_gpu_tokens() const override {
     return kv_pool_gpu_pages() * kKvPageSize;
@@ -4716,6 +4802,9 @@ public:
   }
   int32_t kv_pool_host_pages() const override {
     return engine_.memory_plan().host_prefix_kv_pages;
+  }
+  int32_t available_kv_pages() const override {
+    return engine_.available_kv_pages();
   }
 
 private:

@@ -385,7 +385,8 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
 }
 
 void test_indexer_topk(const char *label, int32_t num_blocks,
-                       bool shared_union = false, int32_t kT = 4) {
+                       bool shared_union = false, int32_t kT = 4,
+                       bool paged_non_identity = false) {
   SparseAttnConfig cfg{};
   constexpr int32_t kTopK = 512;
   constexpr int32_t kLocalKeep = 32;
@@ -393,8 +394,17 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
   std::mt19937 rng(2026 + num_blocks + (shared_union ? 99 : 0));
   std::uniform_int_distribution<int> i8_dist(-64, 64);
 
-  std::vector<int8_t> h_q(kT * 4 * 128), h_k(num_blocks * 128);
-  std::vector<float> h_qs(kT * 4, 0.02f), h_ks(num_blocks, 0.02f),
+  const int32_t num_pages = (num_blocks + 3) / 4;
+  std::vector<int32_t> h_pt(num_pages);
+  for (int32_t p = 0; p < num_pages; ++p)
+    h_pt[p] = p;
+  if (paged_non_identity) {
+    std::shuffle(h_pt.begin(), h_pt.end(), rng);
+  }
+  const int32_t phys_blocks = num_pages * 4;
+
+  std::vector<int8_t> h_q(kT * 4 * 128), h_k(phys_blocks * 128);
+  std::vector<float> h_qs(kT * 4, 0.02f), h_ks(phys_blocks, 0.02f),
       h_qw(kT * 4, 1.0f);
   for (auto &v : h_q)
     v = static_cast<int8_t>(i8_dist(rng));
@@ -407,15 +417,17 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
   for (int i = 0; i < 100; ++i) {
     int32_t b = 17 + i * stride;
     needles.insert(b);
+    const int32_t pb = paged_non_identity ? (h_pt[b >> 2] * 4 + (b & 3)) : b;
     const int32_t src_tok = (shared_union && (i & 1)) ? 3 : 0;
     for (int d = 0; d < 128; ++d) {
-      h_k[b * 128 + d] = h_q[src_tok * 512 + d];
+      h_k[pb * 128 + d] = h_q[src_tok * 512 + d];
     }
-    h_ks[b] = 0.25f;
+    h_ks[pb] = 0.25f;
   }
 
   int8_t *d_q, *d_k;
   float *d_qs, *d_ks, *d_qw;
+  int32_t *d_pt = nullptr;
   SparseAttnWorkspace ws{};
   ws.max_comp_blocks = num_blocks;
   EDGENG_CUDA_ABORT(cudaMalloc(&d_q, h_q.size()));
@@ -423,6 +435,11 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
   EDGENG_CUDA_ABORT(cudaMalloc(&d_qs, h_qs.size() * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_ks, h_ks.size() * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&d_qw, h_qw.size() * 4));
+  if (paged_non_identity) {
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_pt, h_pt.size() * 4));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * 4, cudaMemcpyHostToDevice));
+  }
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scores, kT * num_blocks * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.selected_blocks, kT * kTopK * 4));
   EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scratch, kT * 272 * 4));
@@ -443,7 +460,7 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
   for (int rep = 0; rep < 2; ++rep) {
     check(launch_indexer_topk_blocks(d_q, d_qs, d_qw, d_k, d_ks, kT, num_blocks,
                                      kTopK, kLocalKeep, ws, cfg, nullptr,
-                                     shared_union)
+                                     shared_union, nullptr, d_pt)
               .is_ok(),
           "indexer topk");
   }
@@ -471,6 +488,8 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
   check(static_cast<int32_t>(got_set.size()) == kTopK,
         "Indexer returned duplicate blocks!");
 
+  if (d_pt)
+    cudaFree(d_pt);
   cudaFree(d_q);
   cudaFree(d_k);
   cudaFree(d_qs);
@@ -486,6 +505,8 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
 int main() {
   test_indexer_topk("Indexer Top-512 (2049 T=1)", 513, false, 1);
   test_indexer_topk("Indexer Top-512 (2049 T=4)", 513, false, 4);
+  test_indexer_topk("Indexer Paged   (4096 T=1)", 4096, false, 1, true);
+  test_indexer_topk("Indexer PagedTC (4096 T=4)", 4096, true, 4, true);
   test_indexer_topk("Indexer Top-512 (16K ctx)", 4096, false);
   test_indexer_topk("Indexer Top-512 (128K MultiSM)", 32768, false);
   test_indexer_topk("Indexer Top-512 (128K Shared)", 32768, true);

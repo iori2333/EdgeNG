@@ -451,8 +451,9 @@ def _run_serve(argv: list[str]) -> int:
     print(
         f"[EdgeNG] Engine ready! GPU0={m['weight_bytes_gpu0']/_GIB:.2f} GiB "
         f"GPU1={m['weight_bytes_gpu1']/_GIB:.2f} GiB | "
-        f"effective_max_seq_len={m['effective_max_seq_len']} x batch={m['max_batch_size']} | "
-        f"GPU_KV={m['kv_pool_gpu_bytes']/_GIB:.2f} GiB/GPU ({m['kv_pool_gpu_tokens']:,} tok) | "
+        f"effective_max_seq_len={m['effective_max_seq_len']} | batch={m['max_batch_size']} | "
+        f"Unified_GPU_KV={m['kv_pool_gpu_bytes']/_GIB:.2f} GiB/GPU "
+        f"({m['kv_pool_gpu_pages']:,} shared pages / {m['kv_pool_gpu_tokens']:,} tok) | "
         f"Host_KV={m['kv_pool_host_bytes']/_GIB:.2f} GiB ({m['kv_pool_host_entries']} snaps, "
         f"{m['kv_pool_host_pages']} pages) | "
         f"MTP={m['mtp_enabled']} Vision={m['vision_enabled']}",
@@ -559,13 +560,12 @@ def _run_inspect(argv: list[str]) -> int:
     )
     print(
         f"    Effective Context   : {plan['effective_max_seq_len']:,} tokens ({mode_str}) "
-        f"x {plan['max_batch_size']} batch slots"
+        f"| max_batch_size={plan['max_batch_size']}"
     )
     print(
-        f"    GPU KV Pool / GPU   : {plan['gpu_kv_pool_bytes_per_rank']/_GIB:.2f} GiB "
-        f"(active={plan['gpu_active_kv_pages_total']:,} pages, "
-        f"prefix={plan['gpu_prefix_kv_pages']:,} pages / "
-        f"{plan['gpu_prefix_kv_tokens']:,} tok, {plan['gpu_prefix_snapshots']} snapshots)"
+        f"    Unified GPU KV Pool : {plan['gpu_kv_pool_bytes_per_rank']/_GIB:.2f} GiB/GPU "
+        f"({plan['gpu_total_kv_pages']:,} shared pages / "
+        f"{plan['gpu_total_kv_tokens']:,} tok, {plan['gpu_prefix_snapshots']} GDN snapshots)"
     )
     print(
         f"    Host KV Pool (Tier2): {plan['host_kv_pool_bytes_total']/_GIB:.2f} GiB pinned "

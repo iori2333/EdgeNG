@@ -9,7 +9,7 @@
 `packages/core/include/edgeng/spi/` 定义共享层与扩展层之间的接口：
 
 - **`IServingBackend` & `ServingBackendRegistry`**（`spi/serving_engine.h`）：
-  - 提供 `init(ServingEngineConfig)`、`acquire_slot` / `release_slot`、`prefill_slot`、`step_batch`、`force_tokens_slot`，以及容量查询接口（`effective_max_seq_len()`、`kv_pool_gpu_*()`、`kv_pool_host_*()`）。
+  - 提供 `init(ServingEngineConfig)`、`acquire_slot` / `release_slot`、`prefill_slot`、`step_batch`、`force_tokens_slot`，以及容量与水位查询接口（`effective_max_seq_len()`、`kv_pool_gpu_*()`、`kv_pool_host_*()`、`available_kv_pages()`）。
   - `ServingEngineConfig` 仅包含通用字段（设备列表、显存与主机内存预算、最大批大小、MTP/Vision/PrefixCache/CUDA Graph 开关）；模型专有参数通过 `std::unordered_map<std::string, std::string> model_options` 传入，由具体后端解析与校验。
   - 支持编译期注册和运行期 `dlopen("libedgeng_model_<type>.so")` 动态加载。
 - **`IModelRunner` & `ModelFactoryRegistry`**（`spi/model_runner.h`）：定义显存估算、权重绑定与单步前向接口。
@@ -36,9 +36,10 @@ Memory Planner
   - 扣除运行期与 CUDA Graph 余量（启用 Graph 时 512 MiB，否则 192 MiB），并与物理 free_b 取小值
   - 跨卡取最小值作为对称的每卡 gpu_kv_budget
   - 上下文长度决策:
-      * max_seq_len == 0 (auto): 按单页字节成本与 max_batch_size 推导最大可行 effective_max_seq_len
-        （向下对齐至 256 tokens 且不超过 max_position_embeddings），剩余预算分配给 GPU prefix cache
-      * max_seq_len > 0 (explicit): 校验是否满足预算；超限时 fail-fast，返回最大支持长度与所需显存
+      * 扣除每槽固定循环/卷积状态、页表与少量 GPU 状态快照预留后，剩余显存全部作为统一物理 KV 页池（所有活跃槽位与 GPU prefix cache 共享）
+      * max_seq_len == 0 (auto): 按统一物理 KV 页池容量推导最大可行 effective_max_seq_len
+        （向下对齐至 256 tokens 且不超过 max_position_embeddings），单请求上下文上限不随 max_batch_size 或 prefix cache 呈比例切分
+      * max_seq_len > 0 (explicit): 校验是否满足统一物理 KV 页池预算；超限时 fail-fast，返回最大支持长度与所需显存
   - 主机侧 KV Pool 预算（host_kv_cache_bytes）:
       * 0: 禁用 Tier-2 主机内存 KV 池
       * >0: 读取 /proc/meminfo MemAvailable，确认保留 >= 2 GiB OS 余量后按指定大小预分配 pinned host memory
@@ -46,35 +47,33 @@ Memory Planner
         |
         v
 Phase 2: 静态池预分配
-  1. 在每张 GPU 预分配 active KV pool + 状态槽（kv_arena）与 Tier-1 GPU prefix cache
-  2. 在主机内存预分配 Tier-2 pinned host KV pool（断点快照与去重 KV 页）
+  1. 在每张 GPU 预分配统一物理 KV 页池（全槽位与 prefix cache 共享）、每槽独立循环状态与页表，以及小规模 GPU 状态快照池
+  2. 在主机内存预分配 Tier-2 pinned host KV pool（冷状态快照与溢出 KV 页）
   3. 回填 effective_max_seq_len 及 GPU/Host KV Pool 指标至 ServingMetrics
 ```
 
 运行期约束：
-- `AsyncServingEngine` 在请求入队时按 `effective_max_seq_len` 校验 prompt 长度并裁剪 `max_tokens`。
+- `AsyncServingEngine` 在请求入队时按 `effective_max_seq_len` 校验 prompt 长度并裁剪 `max_tokens`；存在活跃请求时通过 `available_kv_pages()` 执行页级准入背压（page-level admission backpressure），避免并发总长度超出统一物理页池容量。
 - `ServingMetrics` 通过 `/metrics` 暴露 `effective_max_seq_len`、`max_batch_size`、`kv_pool_gpu_bytes/pages/tokens` 与 `kv_pool_host_bytes/entries/pages`。
 
 ---
 
-## 3. 多级状态池与 Offloading
+## 3. 统一物理 KV 页池与分层 Offloading
 
-`packages/core/include/edgeng/memory/state_pool.h` 与模型后端协同维护三级状态存储：
+`packages/core/include/edgeng/memory/state_pool.h` 与模型后端协同维护统一物理页池与两层状态存储：
 
 ```text
-Tier 0 (Active GPU KV Pool):
-  - 活跃槽位（0 .. max_batch_size-1）的 paged KV cache 与循环/卷积状态
-  - 支持 lazy reset：连续单流请求命中当前槽位前缀时可直接复用活跃 KV，省去拷贝
-        ▲
-        ▼
-Tier 1 (GPU Prefix Cache Pool):
-  - 按 16-token 链式哈希（含多模态 image_hash 签名）引用计数去重的 KV 页池
-  - 断点快照池：保存混合架构中无法按页拼接的循环/卷积状态断点
+Tier 1 (Unified GPU Physical Paged KV Pool + Hot Recurrent Snapshots):
+  - 所有活跃槽位（0 .. max_batch_size-1）与 GPU prefix cache 共享同一块物理 16-token KV 页池
+  - 每个槽位持有固定地址的设备端页表 d_page_table（兼容 CUDA Graph）
+  - 完整满页（full page）按 16-token 链式哈希（含多模态 image_hash 签名）原地索引并引用计数（active_ref），保存与 GPU 命中均为零拷贝（zero D2D copy）
+  - 未被活跃请求引用的缓存页（active_ref == 0）滞留显存并进入 LRU 淘汰队列；活跃请求需要物理页时自动回收或溢出至 Tier 2
+  - 断点快照池：保存混合架构中无法按页拼接的循环/卷积状态与 1 个边界尾页（恢复时分配私有 COW 页）
         ▲  (D2H spill / H2D promote，使用预分配内存池，热路径无动态分配)
         ▼
 Tier 2 (Pinned Host RAM KV Pool):
   - 启动期按 --host-kv-cache-size 预分配的 pinned host memory
-  - 承接从 GPU 降级的冷断点快照与去重 KV 页；命中时自动晋升回 GPU（晋升期间保护目标条目不被淘汰）
+  - 承接从 GPU 淘汰的冷断点快照与去重 KV 页；命中时自动晋升回 GPU（晋升前先锁定当前命中所需的全部 GPU/Host 页，避免自淘汰）
 ```
 
 ---
@@ -100,5 +99,5 @@ Tier 2 (Pinned Host RAM KV Pool):
 `packages/core/include/edgeng/runtime/graph_pool.h` 按 `(StepKind, batch_size, num_tokens, variant_id)` 缓存并复放 CUDA Graph：
 
 - **Whole-Step Single CUDA Graph**：支持将完整 decode / MTP verify 步骤（前向、卡间通信、采样、状态提交）捕获为单张 Graph，降低 kernel launch 开销与主机同步频次。
-- **设备端长度与分桶网格**：对依赖当前序列长度的注意力/索引算子，通过设备端 `d_kv_lens` 与对数分桶编码（`variant_id`）维持静态图网格，覆盖 `4K..256K` 上下文区间。
+- **设备端长度与分桶网格**：对依赖当前序列长度的注意力/索引算子，通过设备端 `d_kv_lens` 与对数分桶编码（`variant_id`）维持静态图网格，覆盖 `4K..1M` 上下文区间。
 - **CUDA 13.5 `WHILE` Conditional Graph**：提供 `cudaGraphCondTypeWhile` 封装，支持将 MTP 自回归 draft 循环及早停条件置于设备端执行。

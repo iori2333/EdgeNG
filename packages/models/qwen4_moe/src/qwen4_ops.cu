@@ -776,7 +776,9 @@ __global__ void qwen4_indexer_q_and_kraw_kernel(
     float eps, float rope_theta, int32_t sec0, int32_t sec1, int32_t sec2,
     int8_t *__restrict__ q_idx_i8, float *__restrict__ q_idx_scales,
     float *__restrict__ k_raw_cache, int32_t *__restrict__ k_pos_cache,
-    const int32_t *__restrict__ d_kv_len_before = nullptr) {
+    const int32_t *__restrict__ d_kv_len_before = nullptr,
+    float *__restrict__ k_comp_scale = nullptr,
+    const int32_t *__restrict__ page_table = nullptr) {
   constexpr int32_t kD = 128;
   constexpr int32_t kRot = 64;
   if (d_kv_len_before != nullptr) {
@@ -792,11 +794,19 @@ __global__ void qwen4_indexer_q_and_kraw_kernel(
       __bfloat162float(qk_bf16[static_cast<size_t>(tok) * 640 + h * kD + d]);
 
   if (h == 4) {
-    const int32_t ring_idx = (kv_len_before + tok) & 1023;
+    const int32_t pos = kv_len_before + tok;
+    const int32_t ring_idx = pos & 1023;
     k_raw_cache[static_cast<size_t>(ring_idx) * kD + d] = raw;
     if (d < 3) {
       k_pos_cache[static_cast<size_t>(ring_idx) * 3 + d] =
           pos_ids[static_cast<size_t>(d) * T + tok];
+    }
+    if (d == 0 && (pos & 3) == 0 && k_comp_scale != nullptr) {
+      const int32_t blk = pos >> 2;
+      const int32_t phys_blk = (page_table != nullptr)
+                                   ? (page_table[blk >> 2] * 4 + (blk & 3))
+                                   : blk;
+      k_comp_scale[phys_blk] = 0.0f;
     }
     return;
   }
@@ -859,7 +869,7 @@ __global__ void qwen4_indexer_k_compress_kernel(
     float rope_theta, int32_t sec0, int32_t sec1, int32_t sec2,
     int8_t *__restrict__ k_comp_i8, float *__restrict__ k_comp_scale,
     const int32_t *__restrict__ d_kv_len_before = nullptr,
-    int32_t num_tokens = 0) {
+    int32_t num_tokens = 0, const int32_t *__restrict__ page_table = nullptr) {
   constexpr int32_t kD = 128;
   constexpr int32_t kRot = 64;
   if (d_kv_len_before != nullptr) {
@@ -921,10 +931,12 @@ __global__ void qwen4_indexer_k_compress_kernel(
       fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
   const float scale = (gmax > 1e-8f) ? (gmax / 127.0f) : 1.0f;
   const float inv_s = (gmax > 1e-8f) ? (127.0f / gmax) : 0.0f;
+  const int32_t phys_blk =
+      (page_table != nullptr) ? (page_table[blk >> 2] * 4 + (blk & 3)) : blk;
   if (d == 0)
-    k_comp_scale[blk] = scale;
+    k_comp_scale[phys_blk] = scale;
   int qi = __float2int_rn(val * inv_s);
-  k_comp_i8[static_cast<size_t>(blk) * kD + d] =
+  k_comp_i8[static_cast<size_t>(phys_blk) * kD + d] =
       static_cast<int8_t>(max(-127, min(127, qi)));
 }
 
@@ -1545,7 +1557,7 @@ Status launch_qwen4_indexer_prep_from_proj(
     int32_t mrope_sec1, int32_t mrope_sec2, int8_t *q_idx_i8,
     float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
     int8_t *k_comp_i8, float *k_comp_scale, cudaStream_t stream,
-    const int32_t *d_kv_len_before) {
+    const int32_t *d_kv_len_before, const int32_t *page_table) {
   if (num_tokens <= 0)
     return Status::ok();
 
@@ -1553,7 +1565,7 @@ Status launch_qwen4_indexer_prep_from_proj(
   qwen4_indexer_q_and_kraw_kernel<<<qgrid, 128, 0, stream>>>(
       qk_proj_bf16, q_ln_w, pos_ids, kv_len_before, num_tokens, eps, rope_theta,
       mrope_sec0, mrope_sec1, mrope_sec2, q_idx_i8, q_idx_scales, k_raw_cache,
-      k_pos_cache, d_kv_len_before);
+      k_pos_cache, d_kv_len_before, k_comp_scale, page_table);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   if (d_kv_len_before != nullptr) {
@@ -1561,7 +1573,7 @@ Status launch_qwen4_indexer_prep_from_proj(
     qwen4_indexer_k_compress_kernel<<<max_new_blks, 128, 0, stream>>>(
         k_raw_cache, k_pos_cache, k_ln_w, 0, eps, rope_theta, mrope_sec0,
         mrope_sec1, mrope_sec2, k_comp_i8, k_comp_scale, d_kv_len_before,
-        num_tokens);
+        num_tokens, page_table);
     EDGENG_CUDA_CHECK(cudaGetLastError());
   } else {
     const int32_t blk_begin = kv_len_before / 4;
@@ -1569,7 +1581,8 @@ Status launch_qwen4_indexer_prep_from_proj(
     if (blk_end > blk_begin) {
       qwen4_indexer_k_compress_kernel<<<blk_end - blk_begin, 128, 0, stream>>>(
           k_raw_cache, k_pos_cache, k_ln_w, blk_begin, eps, rope_theta,
-          mrope_sec0, mrope_sec1, mrope_sec2, k_comp_i8, k_comp_scale);
+          mrope_sec0, mrope_sec1, mrope_sec2, k_comp_i8, k_comp_scale, nullptr,
+          0, page_table);
       EDGENG_CUDA_CHECK(cudaGetLastError());
     }
   }
@@ -1586,7 +1599,7 @@ Status launch_qwen4_indexer_prep(
     float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
     int8_t *k_comp_i8, float *k_comp_scale,
     const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream,
-    const int32_t *d_kv_len_before) {
+    const int32_t *d_kv_len_before, const int32_t *page_table) {
   if (num_tokens <= 0)
     return Status::ok();
 
@@ -1600,7 +1613,7 @@ Status launch_qwen4_indexer_prep(
       qk_scratch, q_ln_w, k_ln_w, pos_ids, kv_len_before, num_tokens, eps,
       rope_theta, mrope_sec0, mrope_sec1, mrope_sec2, q_idx_i8, q_idx_scales,
       k_raw_cache, k_pos_cache, k_comp_i8, k_comp_scale, stream,
-      d_kv_len_before);
+      d_kv_len_before, page_table);
 }
 
 Status launch_qwen4_mtp_input_fuse(

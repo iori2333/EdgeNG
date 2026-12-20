@@ -36,9 +36,8 @@ struct Qwen4MemoryPlan {
   size_t gpu_total_bytes_min = 0;
   size_t gpu_target_bytes_min = 0;
   size_t gpu_fixed_used_max = 0;
-  size_t gpu_kv_pool_bytes_per_rank = 0; // Active KV + recurrent + Prefix GPU
-  int32_t gpu_active_kv_pages_total = 0; // num_slots * pages_per_slot
-  int32_t gpu_prefix_kv_pages = 0;
+  size_t gpu_kv_pool_bytes_per_rank = 0; // Unified physical KV + GDN + snaps
+  int32_t gpu_total_kv_pages = 0; // Unified physical 16-tok pages (shared)
   int32_t gpu_prefix_snapshots = 0;
   size_t host_kv_pool_bytes_total = 0;
   int32_t host_prefix_snapshots = 0;
@@ -48,7 +47,7 @@ struct Qwen4MemoryPlan {
 struct Qwen4EngineConfig {
   std::string model_dir;
   std::vector<int> device_ids = {0, 1};
-  int32_t max_seq_len = 0; // 0 = auto-derive from GPU KV Pool budget
+  int32_t max_seq_len = 0; // 0 = auto-derive from unified GPU KV Pool
   int32_t max_batch_slots = 1;
   int32_t max_chunk_tokens = 512;
   int32_t max_mtp_k = 7;
@@ -57,16 +56,14 @@ struct Qwen4EngineConfig {
   std::vector<size_t> max_vram_bytes_per_gpu;
   float gpu_memory_utilization = 0.90f;
   int64_t host_kv_cache_bytes = -1; // -1 = auto, 0 = disabled, >0 = explicit
-  float prefix_cache_gpu_kv_ratio = 0.35f; // Prefix share when max_seq_len==0
   bool force_host_shm = false;
   bool force_fp32_gdn_verify = false;
   bool use_cuda_graph = false;
   bool enable_mtp = true;
   bool enable_vision = true;
   bool enable_prefix_cache = true;
-  int32_t prefix_cache_gpu_entries = 0; // 0 = auto-size from budget
+  int32_t prefix_cache_gpu_entries = 0; // 0 = auto (default 8 GDN snapshots)
   int32_t prefix_cache_host_entries = 0;
-  int32_t prefix_cache_kv_pages = 0;
   int32_t prefix_cache_host_kv_pages = 0;
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
@@ -201,6 +198,7 @@ public:
   int32_t effective_max_seq_len() const {
     return mem_plan_.effective_max_seq_len;
   }
+  int32_t available_kv_pages() const;
   Qwen4PrefixCacheStats prefix_cache_stats() const;
   CommBackendKind comm_backend() const {
     return comm_ ? comm_->active_kind() : CommBackendKind::Unknown;
@@ -224,7 +222,12 @@ private:
     std::array<int32_t, 2> ple_ctx = {248044, 248044};
     std::vector<int32_t> active_tokens;
     std::vector<PrefixImageSig> active_img_sigs;
+    std::vector<int32_t> page_table; // logical page -> unified physical page
   };
+
+  Status ensure_slot_pages(int32_t slot_id, int32_t needed_pages);
+  Status upload_slot_page_table_range(int32_t slot_id, int32_t start_lp,
+                                      int32_t count);
 
   Qwen4EngineConfig eng_cfg_;
   Qwen4MemoryPlan mem_plan_;

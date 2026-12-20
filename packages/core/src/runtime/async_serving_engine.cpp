@@ -337,6 +337,12 @@ void AsyncServingEngine::worker_main() {
         std::lock_guard<std::mutex> lock(req_mu_);
         if (req_queue_.empty())
           break;
+        const int32_t front_len =
+            static_cast<int32_t>(req_queue_.front().prompt_ids.size());
+        const int32_t est_pages = (front_len + 15) / 16 + 16;
+        if (!active.empty() && backend_->available_kv_pages() < est_pages) {
+          break;
+        }
         req = std::move(req_queue_.front());
         req_queue_.pop_front();
       }

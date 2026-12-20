@@ -50,26 +50,27 @@
 3. **30 层 GDN 递推状态（TP2 下 `16 × 128 × 128 FP32 = 1 MiB/L`，30 层共 `30 MiB/slot`）**：
    - 采用 **Read-Only Verify + Fast Commit**：verify 阶段只读稳定状态 $S_t$ 推进 $W = K+1$ 步产出输出，将中间 $(q, k, v, \alpha, \beta)$ 与 `qkv_raw` 暂存于 per-slot verify buffer；rejection sampling 确定接受长度 $n_{\text{accept}} \in [1, W]$ 后，由 batched Fast Commit 核按 `n_accept` 步提交卷积与状态矩阵 $S$，避免为每条序列维护 $K$ 份 30 MiB 状态副本。
 
-### 4.1 双层 GPU + Pinned Host Prefix Cache（`packages/models/qwen4_moe/src/prefix_cache.cu`）
-因 GDN 递推状态无法按 KV 页任意拼接，前缀缓存由 **16-token 引用计数去重 KV 页池** 与 **断点循环状态快照池** 组成：
-- **Tier-1 GPU 池**：
-  - **去重 KV 页池**：对 11 层完整 16-token 页按 `链式 token 哈希 + PrefixImageSig(image_hash, offset, num_tokens)` 索引并引用计数，跨请求共享相同前缀页且隔离不同图像。
-  - **断点快照池**：单槽约 `30.95 MiB/GPU`（含 30 层 GDN 状态/卷积、PLE 卷积、`last_hc`、最多 2 个非对齐边界 KV 尾页、最多 3 行环表尾行），支持任意非 16/4 对齐长度的比特级恢复，并在恢复后清零尾部 `k_comp` 以避免稀疏索引残留。
+### 4.1 统一物理页池与双层零拷贝 Prefix Cache（`packages/models/qwen4_moe/src/prefix_cache.cu`）
+所有活跃槽位与 GPU prefix cache 共享同一块物理 16-token KV 页池（包含 11 层 `k_cache/v_cache`、`k_scales/v_scales` 以及 `k_comp_i8/k_comp_scale`），每个槽位持有独立的固定地址设备端页表 `d_page_table`：
+- **零拷贝物理页共享（Tier-1 GPU）**：
+  - 任意长度 $L$ 的断点包含 $\lfloor(L-1)/16\rfloor$ 个完全填满的不可变物理页（10 层主模型与 1 层 MTP 均已写满），按 `链式 token 哈希 + PrefixImageSig(image_hash, offset, num_tokens)` 原地建立索引并维护 `active_ref` 引用计数，保存与 GPU 命中均无 D2D KV 拷贝。
+  - 请求结束释放槽位后，满页转为 `active_ref == 0` 滞留显存等待跨请求/跨槽位零拷贝复用；当活跃请求需要新物理页时，按 LRU 自动回收（若配置了 Tier-2 Host 池则先批量 D2H 溢出）。
+  - **断点状态快照池**：仅保留少量热槽（默认最多 8 槽，每槽约 `30.86 MiB/GPU`），存储 30 层 GDN 状态/卷积、PLE 卷积、`last_hc`、最多 3 行环表尾行以及 **1 个非对齐边界尾页**；命中恢复时为该尾页分配 1 个私有 COW 物理页并清零未写入的 `k_comp_scale` 子块，保证任意非 16/4 对齐长度的比特级恢复与写时隔离。
 - **Tier-2 Pinned Host RAM 池**：
   - 启动期按 `--host-kv-cache-size` 一次性 `cudaHostAlloc` 预分配，运行期不动态分配。
-  - 当 GPU 快照槽或 GPU KV 页池满时，LRU 淘汰条目的快照与 KV 页 D2H 溢出至 Tier-2 Host 池（保留页级去重）；再次命中时自动 H2D 晋升回 GPU，晋升过程中保护目标条目不被淘汰。
-- **Lazy Reset**：单流连续请求命中当前槽位活跃前缀时直接复用活跃 KV，跳过拷贝。
+  - 承接从 GPU 淘汰的冷断点快照与物理 KV 页（保留页级去重）；再次命中时先锁定全部命中的 GPU 页与 Host 页，再按 64 页分批 H2D 晋升回 GPU，避免晋升过程中发生自淘汰。
 
 ---
 
 ## 5. 双阶段 KV Pool 内存模型与 Qwen4 CLI 选项
 
-`Qwen4DualGpuEngine::init()` 与 `Qwen4ModelCodec.estimate_memory_plan()`（供 `edgeng inspect` 使用）共享同一套内存计算模型：
+`Qwen4DualGpuEngine::init()` 与 `Qwen4ModelCodec.estimate_memory_plan()`（供 `edgeng inspect` 使用）共享同一套统一物理页池内存模型：
 - **Phase 1 固定占用**：TP2 权重 Arena 默认 `10.75 GiB/GPU`（单卡 `21.5 GiB`）、fixed scratch `384 MiB/GPU`、GPU 0 ViT 约 `0.89 GiB`、CUDA Graph/运行期余量（`512 MiB` 开启 Graph / `192 MiB` 关闭）。
-- **Phase 2 活跃 KV 与 Prefix Cache 分配**：
-  - 每活跃槽固定状态（30 层 GDN + verify buffer + PLE/HC + indexer ring）：约 `38.4 MiB/slot`；
-  - 每 16-token 上下文页（全槽位合计 + 页表 + indexer 打分缓冲）：`num_slots × 97,328 B + 132 B`；
-  - `--max-seq-len auto`（`0`）时，扣除固定状态后的可用 GPU 预算按 `1 - prefix_kv_ratio`（默认 `0.65`）计算 `effective_max_seq_len`（向下对齐 256 tokens，上限为 `max_position_embeddings = 262,144`），余量分配给 GPU prefix cache（约 25% 快照槽、75% 去重 KV 页）；
+- **Phase 2 统一物理 KV 池分配**：
+  - 每活跃槽固定状态（30 层 GDN + verify buffer + PLE/HC + indexer ring + 1M 页表 `256 KiB`）：约 `38.6 MiB/slot`；
+  - 少量 GPU GDN 快照预留（开启 prefix cache 时默认最多 8 槽 ≈ `247 MiB/GPU`，加 64 页 Host 交互 staging 缓冲 `~6 MiB`）；
+  - **剩余全部 GPU 显存**一次性预分配为统一物理 16-token KV 页池（单页 11 层共 `97,328 B/GPU` = `5.94 KiB/token`），供所有并发槽位与 GPU prefix cache 动态共享；
+  - `--max-seq-len auto`（`0`）时，直接按统一物理页池总页数推导 `effective_max_seq_len`（向下对齐 256 tokens，上限为模型原生 `max_position_embeddings = 1,048,576`），因此单请求上下文上限几乎不受 `max_batch_size` 与 prefix cache 影响（`B=1` 与 `B=4` 仅相差 3 份 GDN 固定状态约 `116 MiB`）；
   - Tier-2 Host 池在 `--host-kv-cache-size auto` 下读取 `/proc/meminfo MemAvailable`，扣留 `30 GiB`（22 GiB Host PLE/embed + 8 GiB OS 余量）后取余量的 25%（默认上限 `8 GiB`，显式传参可超过该上限），在各 rank 均分并按约 25% 快照 / 75% Host KV 页预分配。
 
 ### Qwen4 专属 CLI 选项（由 `Qwen4ModelCodec` 注册）
@@ -79,8 +80,7 @@
 | `--qwen4-fp32-gdn-verify` | `force_fp32_gdn_verify=true` | `false` | MTP verify 阶段使用 FP32 GDN 递推 |
 | `--qwen4-force-host-shm` | `force_host_shm=true` | `false` | 强制使用 host-mapped SHM 通信路径 |
 | `--qwen4-mtp-pos-offset N` | `mtp_pos_offset` | `0` | 设置 MTP 层的 RoPE 位置偏移 |
-| `--qwen4-gpu-snapshots N` | `gpu_snapshots` | `0` (auto) | 覆盖 GPU prefix cache 快照槽数量 |
-| `--qwen4-prefix-kv-ratio R` | `prefix_kv_ratio` | `0.35` | `--max-seq-len auto` 下 GPU prefix cache 预算占比（`0.0..0.75`） |
+| `--qwen4-gpu-snapshots N` | `gpu_snapshots` | `0` (auto) | 覆盖 GPU prefix GDN 快照槽数量（默认自动上限 8） |
 
 ---
 

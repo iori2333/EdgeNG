@@ -104,8 +104,8 @@ Status launch_indexer_topk_blocks(
     const int8_t *k_comp_i8, const float *k_comp_scale, int32_t num_tokens,
     int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
     SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
-    bool shared_across_tokens = false,
-    const int32_t *d_kv_len_before = nullptr);
+    bool shared_across_tokens = false, const int32_t *d_kv_len_before = nullptr,
+    const int32_t *page_table = nullptr);
 
 // Stage 3A (Decode T=1 & MTP Verify T=2..8): Split-KV Dual-INT8 TC
 // FlashDecoding with GQA 8:1 KV-share + Fused Sigmoid Output Gate + Optional

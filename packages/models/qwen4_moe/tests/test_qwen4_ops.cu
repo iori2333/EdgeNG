@@ -954,8 +954,9 @@ bool test_vision_encoder(std::mt19937 &rng) {
 }
 
 // ============================================================================
-// Test 7: Qwen4PrefixCache (Page Deduplication + Non-Aligned Bit-Exact
-//         Save/Restore + Tier-2 Host Demotion/Promotion + Image Hash Isolation)
+// Test 7: Qwen4PrefixCache (Unified Physical Paged GPU KV Pool + Zero-Copy
+//         Cross-Slot Hit + Non-Aligned COW Tail Restore + Tier-2 Host Spill &
+//         Promotion + Image Hash Isolation)
 // ============================================================================
 bool test_prefix_cache(std::mt19937 &rng) {
   constexpr int32_t kNumGdn = 4;
@@ -964,67 +965,112 @@ bool test_prefix_cache(std::mt19937 &rng) {
   constexpr int32_t kDqkv = 256;
   constexpr int32_t kHkv = 1;
   constexpr int32_t kHd = 256;
-  constexpr int32_t kMaxPages = 16; // 256 tokens
-  constexpr int32_t kMaxComp = kMaxPages * 4;
-
-  RankStatePointers rp;
-  rp.rank = 0;
-  rp.device_id = 0;
-  rp.num_gdn_layers = kNumGdn;
-  rp.gdn_hv_local = kHv;
-  rp.gdn_dqkv_local = kDqkv;
-  rp.num_attn_layers = kNumAttn;
-  rp.attn_hkv_local = kHkv;
-  rp.attn_head_dim = kHd;
-  rp.max_seq_pages = kMaxPages;
-  rp.has_mtp = true;
+  constexpr int32_t kTotalGpuPages = 10; // Shared unified pool across 2 slots!
+  constexpr int32_t kTotalComp = kTotalGpuPages * 4;
 
   const size_t gdn_st_elems = static_cast<size_t>(kHv) * 128 * 128;
   const size_t gdn_cv_elems = static_cast<size_t>(kDqkv) * 3;
-  const size_t kv_elems = static_cast<size_t>(kMaxPages) * kHkv * 16 * kHd;
-  const size_t sc_elems = static_cast<size_t>(kMaxPages) * kHkv * 16;
+  const size_t kv_page_elems = static_cast<size_t>(kHkv) * 16 * kHd;
+  const size_t kv_elems = static_cast<size_t>(kTotalGpuPages) * kv_page_elems;
+  const size_t sc_elems = static_cast<size_t>(kTotalGpuPages) * kHkv * 16;
 
-  for (int i = 0; i < kNumGdn; ++i) {
-    rp.gdn_states.push_back(gpu_alloc<float>(gdn_st_elems));
-    rp.gdn_convs.push_back(gpu_alloc<__nv_bfloat16>(gdn_cv_elems));
-  }
-  rp.ple_conv_state = gpu_alloc<__nv_bfloat16>(8192 * 9);
-  rp.last_hc = gpu_alloc<__nv_bfloat16>(8192);
+  // Shared physical KV arrays across both slots on rank 0.
+  std::vector<int8_t *> shared_k(kNumAttn), shared_v(kNumAttn),
+      shared_k_comp_i8(kNumAttn);
+  std::vector<float *> shared_ks(kNumAttn), shared_vs(kNumAttn),
+      shared_k_comp_sc(kNumAttn);
   for (int i = 0; i < kNumAttn; ++i) {
-    rp.k_cache.push_back(gpu_alloc<int8_t>(kv_elems));
-    rp.v_cache.push_back(gpu_alloc<int8_t>(kv_elems));
-    rp.k_scales.push_back(gpu_alloc<float>(sc_elems));
-    rp.v_scales.push_back(gpu_alloc<float>(sc_elems));
-    rp.k_comp_i8.push_back(
-        gpu_alloc<int8_t>(static_cast<size_t>(kMaxComp) * 128));
-    rp.k_comp_scale.push_back(gpu_alloc<float>(kMaxComp));
-    rp.k_raw_ring.push_back(gpu_alloc<float>(1024 * 128));
-    rp.k_pos_ring.push_back(gpu_alloc<int32_t>(1024 * 3));
+    shared_k[i] = gpu_alloc<int8_t>(kv_elems);
+    shared_v[i] = gpu_alloc<int8_t>(kv_elems);
+    shared_ks[i] = gpu_alloc<float>(sc_elems);
+    shared_vs[i] = gpu_alloc<float>(sc_elems);
+    shared_k_comp_i8[i] =
+        gpu_alloc<int8_t>(static_cast<size_t>(kTotalComp) * 128);
+    shared_k_comp_sc[i] = gpu_alloc<float>(kTotalComp);
   }
+
+  std::vector<RankStatePointers> slot_ptrs(2);
+  for (int s = 0; s < 2; ++s) {
+    auto &rp = slot_ptrs[static_cast<size_t>(s)];
+    rp.rank = 0;
+    rp.device_id = 0;
+    rp.num_gdn_layers = kNumGdn;
+    rp.gdn_hv_local = kHv;
+    rp.gdn_dqkv_local = kDqkv;
+    rp.num_attn_layers = kNumAttn;
+    rp.attn_hkv_local = kHkv;
+    rp.attn_head_dim = kHd;
+    rp.has_mtp = true;
+    for (int i = 0; i < kNumGdn; ++i) {
+      rp.gdn_states.push_back(gpu_alloc<float>(gdn_st_elems));
+      rp.gdn_convs.push_back(gpu_alloc<__nv_bfloat16>(gdn_cv_elems));
+    }
+    rp.ple_conv_state = gpu_alloc<__nv_bfloat16>(8192 * 9);
+    rp.last_hc = gpu_alloc<__nv_bfloat16>(8192);
+    for (int i = 0; i < kNumAttn; ++i) {
+      rp.k_cache.push_back(shared_k[i]);
+      rp.v_cache.push_back(shared_v[i]);
+      rp.k_scales.push_back(shared_ks[i]);
+      rp.v_scales.push_back(shared_vs[i]);
+      rp.k_comp_i8.push_back(shared_k_comp_i8[i]);
+      rp.k_comp_scale.push_back(shared_k_comp_sc[i]);
+      rp.k_raw_ring.push_back(gpu_alloc<float>(1024 * 128));
+      rp.k_pos_ring.push_back(gpu_alloc<int32_t>(1024 * 3));
+    }
+  }
+
+  auto cleanup = [&]() {
+    for (int s = 0; s < 2; ++s) {
+      auto &rp = slot_ptrs[static_cast<size_t>(s)];
+      for (int i = 0; i < kNumGdn; ++i) {
+        cudaFree(rp.gdn_states[i]);
+        cudaFree(rp.gdn_convs[i]);
+      }
+      cudaFree(rp.ple_conv_state);
+      cudaFree(rp.last_hc);
+      for (int i = 0; i < kNumAttn; ++i) {
+        cudaFree(rp.k_raw_ring[i]);
+        cudaFree(rp.k_pos_ring[i]);
+      }
+    }
+    for (int i = 0; i < kNumAttn; ++i) {
+      cudaFree(shared_k[i]);
+      cudaFree(shared_v[i]);
+      cudaFree(shared_ks[i]);
+      cudaFree(shared_vs[i]);
+      cudaFree(shared_k_comp_i8[i]);
+      cudaFree(shared_k_comp_sc[i]);
+    }
+  };
 
   Qwen4PrefixCacheConfig cfg;
-  cfg.enabled = true;
-  cfg.max_gpu_entries = 2; // Force Tier-2 Pinned Host snapshot demotion!
+  cfg.prefix_caching_enabled = true;
+  cfg.total_gpu_kv_pages = kTotalGpuPages;
+  cfg.max_gpu_entries = 2;
   cfg.max_host_entries = 4;
-  cfg.max_gpu_kv_pages = 8;   // Tight GPU KV page pool to force D2H spill!
-  cfg.max_host_kv_pages = 16; // Tier-2 Pinned Host KV page pool!
+  cfg.max_host_kv_pages = 16;
   cfg.min_prefix_tokens = 32;
 
   Qwen4PrefixCache cache;
-  auto st = cache.init(cfg, {rp});
+  auto st = cache.init_multi_slot(cfg, {slot_ptrs});
   if (!st.is_ok()) {
     std::fprintf(stderr, "PrefixCache init failed: %s\n", st.message.c_str());
+    cleanup();
     return false;
   }
 
-  // Fill deterministic patterns for snapshot A (len=73 -> non-multiple of 16 &
-  // 4!)
+  // Deterministic patterns for slot 0 prefix A (len=73: 4 full pages + 1
+  // partial tail page covering tokens 64..72; 2 valid 4-tok comp sub-blocks in
+  // the tail page!).
   std::vector<float> h_gdn_a(gdn_st_elems);
   for (size_t i = 0; i < h_gdn_a.size(); ++i)
     h_gdn_a[i] = static_cast<float>((i * 17 + 3) % 97) * 0.01f;
-  std::vector<int8_t> h_k_a(kv_elems);
-  for (size_t i = 0; i < h_k_a.size(); ++i)
-    h_k_a[i] = static_cast<int8_t>((i * 31 + 7) % 127);
+  std::vector<std::vector<int8_t>> h_k_logical(
+      8, std::vector<int8_t>(kv_page_elems));
+  for (int p = 0; p < 8; ++p) {
+    for (size_t i = 0; i < kv_page_elems; ++i)
+      h_k_logical[p][i] = static_cast<int8_t>(((p * 131 + i * 31 + 7) % 127));
+  }
   std::vector<float> h_ring_a(1024 * 128);
   for (size_t i = 0; i < h_ring_a.size(); ++i)
     h_ring_a[i] = static_cast<float>(i % 251) * 0.125f;
@@ -1034,190 +1080,261 @@ bool test_prefix_cache(std::mt19937 &rng) {
   auto h_hc_a = rand_bf16(8192, 0.5f, rng);
   auto h_ple_a = rand_bf16(8192 * 9, 0.5f, rng);
 
-  for (int i = 0; i < kNumGdn; ++i) {
-    cudaMemcpy(rp.gdn_states[i], h_gdn_a.data(), gdn_st_elems * 4,
-               cudaMemcpyHostToDevice);
-    cudaMemset(rp.gdn_convs[i], 0x22 + i, gdn_cv_elems * 2);
+  // Allocate 5 pages for slot 0 (A, len=73).
+  std::vector<int32_t> slot0_pt;
+  st = cache.allocate_pages(5, slot0_pt);
+  if (!st.is_ok() || slot0_pt.size() != 5) {
+    std::fprintf(stderr, "allocate_pages(5) failed: %s\n", st.message.c_str());
+    cleanup();
+    return false;
   }
-  cudaMemcpy(rp.ple_conv_state, h_ple_a.data(), 8192 * 9 * 2,
-             cudaMemcpyHostToDevice);
-  cudaMemcpy(rp.last_hc, h_hc_a.data(), 8192 * 2, cudaMemcpyHostToDevice);
-  for (int i = 0; i < kNumAttn; ++i) {
-    cudaMemcpy(rp.k_cache[i], h_k_a.data(), kv_elems, cudaMemcpyHostToDevice);
-    cudaMemset(rp.v_cache[i], 0x33 + i, kv_elems);
-    cudaMemset(rp.k_scales[i], 0x3F, sc_elems * 4);
-    cudaMemset(rp.v_scales[i], 0x3E, sc_elems * 4);
-    cudaMemset(rp.k_comp_i8[i], 0x11 + i, static_cast<size_t>(kMaxComp) * 128);
-    cudaMemset(rp.k_comp_scale[i], 0x3D, static_cast<size_t>(kMaxComp) * 4);
-    cudaMemcpy(rp.k_raw_ring[i], h_ring_a.data(), 1024 * 128 * 4,
+
+  auto &rp0 = slot_ptrs[0];
+  for (int i = 0; i < kNumGdn; ++i) {
+    cudaMemcpy(rp0.gdn_states[i], h_gdn_a.data(), gdn_st_elems * 4,
                cudaMemcpyHostToDevice);
-    cudaMemcpy(rp.k_pos_ring[i], h_pos_a.data(), 1024 * 3 * 4,
+    cudaMemset(rp0.gdn_convs[i], 0x22 + i, gdn_cv_elems * 2);
+  }
+  cudaMemcpy(rp0.ple_conv_state, h_ple_a.data(), 8192 * 9 * 2,
+             cudaMemcpyHostToDevice);
+  cudaMemcpy(rp0.last_hc, h_hc_a.data(), 8192 * 2, cudaMemcpyHostToDevice);
+  std::array<float, 4> nonzero_sc = {1.5f, 2.5f, 3.5f, 4.5f};
+  for (int i = 0; i < kNumAttn; ++i) {
+    for (int lp = 0; lp < 5; ++lp) {
+      const int32_t pp = slot0_pt[static_cast<size_t>(lp)];
+      cudaMemcpy(shared_k[i] + static_cast<size_t>(pp) * kv_page_elems,
+                 h_k_logical[lp].data(), kv_page_elems, cudaMemcpyHostToDevice);
+      cudaMemset(shared_v[i] + static_cast<size_t>(pp) * kv_page_elems,
+                 0x33 + lp, kv_page_elems);
+      cudaMemset(shared_ks[i] + static_cast<size_t>(pp) * kHkv * 16, 0x3F,
+                 kHkv * 16 * sizeof(float));
+      cudaMemset(shared_vs[i] + static_cast<size_t>(pp) * kHkv * 16, 0x3E,
+                 kHkv * 16 * sizeof(float));
+      cudaMemset(shared_k_comp_i8[i] + static_cast<size_t>(pp) * 4 * 128,
+                 0x11 + lp, 4 * 128);
+      cudaMemcpy(shared_k_comp_sc[i] + static_cast<size_t>(pp) * 4,
+                 nonzero_sc.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
+    }
+    cudaMemcpy(rp0.k_raw_ring[i], h_ring_a.data(), 1024 * 128 * 4,
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(rp0.k_pos_ring[i], h_pos_a.data(), 1024 * 3 * 4,
                cudaMemcpyHostToDevice);
   }
 
-  // Save A (len=73, with 1 image sig), B (len=115 extending A -> shares 4 full
-  // pages!), and C (len=64 disjoint -> triggers Tier-2 Host demotion of A!).
+  // Save A (len=73, with 1 image sig) in-place (zero KV copy!).
   std::vector<int32_t> tok_b(115);
   for (int i = 0; i < 115; ++i)
     tok_b[i] = 1000 + i;
   std::vector<PrefixImageSig> imgs_a = {PrefixImageSig{0xCAFEBABEULL, 10, 16}};
 
-  int32_t eid_a =
-      cache.begin_save(tok_b.data(), 73, imgs_a, 61, -12, {1071, 1072});
-  if (eid_a < 0 || !cache.save_rank(0, eid_a, nullptr).is_ok())
+  int32_t eid_a = cache.begin_save_paged(tok_b.data(), 73, imgs_a, slot0_pt, 61,
+                                         -12, {1071, 1072});
+  if (eid_a < 0 || !cache.save_rank(0, eid_a, nullptr, 0).is_ok()) {
+    cleanup();
     return false;
+  }
   cudaDeviceSynchronize();
   cache.commit_save(eid_a);
 
-  int32_t eid_b =
-      cache.begin_save(tok_b.data(), 115, imgs_a, 103, -12, {1113, 1114});
-  if (eid_b < 0 || !cache.save_rank(0, eid_b, nullptr).is_ok())
+  // Extend slot 0 to 115 tokens (allocate 3 more pages -> 8 total: 7 full + 1
+  // tail) and save B -> shares A's 4 physical full pages zero-copy!
+  std::vector<int32_t> extra_pt;
+  st = cache.allocate_pages(3, extra_pt);
+  if (!st.is_ok()) {
+    cleanup();
     return false;
+  }
+  slot0_pt.insert(slot0_pt.end(), extra_pt.begin(), extra_pt.end());
+  for (int i = 0; i < kNumAttn; ++i) {
+    for (int lp = 5; lp < 8; ++lp) {
+      const int32_t pp = slot0_pt[static_cast<size_t>(lp)];
+      cudaMemcpy(shared_k[i] + static_cast<size_t>(pp) * kv_page_elems,
+                 h_k_logical[lp].data(), kv_page_elems, cudaMemcpyHostToDevice);
+    }
+  }
+  int32_t eid_b = cache.begin_save_paged(tok_b.data(), 115, imgs_a, slot0_pt,
+                                         103, -12, {1113, 1114});
+  if (eid_b < 0 || !cache.save_rank(0, eid_b, nullptr, 0).is_ok()) {
+    cleanup();
+    return false;
+  }
   cudaDeviceSynchronize();
   cache.commit_save(eid_b);
 
-  // Deduplication check: A used 4 full pages, B used 7 full pages sharing A's 4
-  // -> total used_kv_pages MUST be 7 (NOT 11)!
-  auto st_dedup = cache.stats();
-  if (st_dedup.used_kv_pages != 7) {
-    std::fprintf(stderr, "PrefixCache dedup failed: expected 7 pages, got %d\n",
-                 st_dedup.used_kv_pages);
-    return false;
-  }
-
-  // Save C (len=64, 4 pages) + D (len=64, 4 pages): with max_gpu_kv_pages=8,
-  // saving C+D forces BOTH A and B to spill their recurrent snapshots AND
-  // deduplicated KV pages D2H into the Tier-2 Pinned Host KV Pool!
-  std::vector<int32_t> tok_c(64);
-  for (int i = 0; i < 64; ++i)
-    tok_c[i] = 9000 + i;
-  int32_t eid_c = cache.begin_save(tok_c.data(), 64, {}, 64, 0, {9062, 9063});
-  if (eid_c < 0 || !cache.save_rank(0, eid_c, nullptr).is_ok())
-    return false;
-  cudaDeviceSynchronize();
-  cache.commit_save(eid_c);
-
-  std::vector<int32_t> tok_d(64);
-  for (int i = 0; i < 64; ++i)
-    tok_d[i] = 12000 + i;
-  int32_t eid_d = cache.begin_save(tok_d.data(), 64, {}, 64, 0, {12062, 12063});
-  if (eid_d < 0 || !cache.save_rank(0, eid_d, nullptr).is_ok())
-    return false;
-  cudaDeviceSynchronize();
-  cache.commit_save(eid_d);
-
-  // Verify A & B spilled 7 deduplicated KV pages to Tier-2 Host KV Pool while
-  // C (3 full pages) & D (3 full pages) occupy 6 GPU KV pages!
-  auto st_spill = cache.stats();
-  if (st_spill.used_kv_pages != 6 || st_spill.used_host_kv_pages != 7 ||
-      st_spill.active_entries != 4) {
+  // Release slot 0: all 7 full cached pages remain hot in VRAM (`active=0`,
+  // `cached=7`, `free=3`), and ALL 10 pages remain available for new requests!
+  std::vector<int32_t> orig_a_full(slot0_pt.begin(), slot0_pt.begin() + 4);
+  cache.release_pages(slot0_pt);
+  auto st_rel = cache.stats();
+  if (st_rel.active_gpu_kv_pages != 0 || st_rel.cached_gpu_kv_pages != 7 ||
+      st_rel.free_gpu_kv_pages != 3 ||
+      cache.available_gpu_pages() != kTotalGpuPages) {
     std::fprintf(stderr,
-                 "PrefixCache Tier-2 Host KV spill mismatch: gpu_pg=%d "
-                 "host_pg=%d active_entries=%d\n",
-                 st_spill.used_kv_pages, st_spill.used_host_kv_pages,
-                 st_spill.active_entries);
+                 "PrefixCache release accounting mismatch: active=%d cached=%d "
+                 "free=%d avail=%d\n",
+                 st_rel.active_gpu_kv_pages, st_rel.cached_gpu_kv_pages,
+                 st_rel.free_gpu_kv_pages, cache.available_gpu_pages());
+    cleanup();
     return false;
   }
 
-  // Image hash isolation: same tokens as A + suffix, DIFFERENT image_hash ->
-  // MISS!
+  // 1) Cross-slot ZERO-COPY GPU hit on slot 1 for A (len=73 < query len=90):
+  // MUST return the EXACT SAME 4 physical page IDs + 1 fresh COW tail page!
   std::vector<int32_t> q_a(tok_b.begin(), tok_b.begin() + 90);
-  auto miss_img =
-      cache.lookup(q_a.data(), 90, {PrefixImageSig{0xDEADBEEFULL, 10, 16}});
+  std::vector<int32_t> hit1_full;
+  int32_t hit1_tail = -1;
+  auto hit1 =
+      cache.lookup_and_pin(q_a.data(), 90, imgs_a, hit1_full, hit1_tail);
+  if (!hit1.hit || hit1.from_host_tier || hit1.matched_tokens != 73 ||
+      hit1_full != orig_a_full || hit1_tail < 0) {
+    std::fprintf(stderr,
+                 "PrefixCache zero-copy GPU hit mismatch: hit=%d host=%d "
+                 "len=%d same_phys=%d tail=%d\n",
+                 hit1.hit, hit1.from_host_tier, hit1.matched_tokens,
+                 (hit1_full == orig_a_full) ? 1 : 0, hit1_tail);
+    cleanup();
+    return false;
+  }
+  // Poison trailing k_comp_scale in hit1_tail before restore to verify zeroing.
+  cudaMemcpy(shared_k_comp_sc[0] + static_cast<size_t>(hit1_tail) * 4,
+             nonzero_sc.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
+  st = cache.restore_rank(0, hit1.entry_id, hit1_tail, nullptr, 1);
+  cudaDeviceSynchronize();
+  if (!st.is_ok()) {
+    cleanup();
+    return false;
+  }
+  std::array<float, 4> tail_sc{};
+  cudaMemcpy(tail_sc.data(),
+             shared_k_comp_sc[0] + static_cast<size_t>(hit1_tail) * 4,
+             4 * sizeof(float), cudaMemcpyDeviceToHost);
+  // 73 % 16 = 9 -> sub-blocks 0 & 1 valid, sub-blocks 2 & 3 MUST be 0.0f!
+  const bool ok_tail_sc = (tail_sc[0] == 1.5f && tail_sc[1] == 2.5f &&
+                           tail_sc[2] == 0.0f && tail_sc[3] == 0.0f);
+  std::vector<int32_t> slot1_pt = hit1_full;
+  slot1_pt.push_back(hit1_tail);
+  cache.release_pages(slot1_pt);
+
+  // 2) Active request pressure forces D2H spill of cached pages to Tier-2 Host:
+  // Allocating 9 private pages out of 10 MUST evict & spill 6 cached pages!
+  std::vector<int32_t> pressure_pt;
+  st = cache.allocate_pages(9, pressure_pt);
+  if (!st.is_ok()) {
+    std::fprintf(stderr,
+                 "allocate_pages(9) under eviction pressure failed: %s\n",
+                 st.message.c_str());
+    cleanup();
+    return false;
+  }
+  // Overwrite all 9 allocated private pages in GPU VRAM so subsequent hit
+  // MUST come back cleanly from Tier-2 Pinned Host KV Pool!
+  for (int pp : pressure_pt) {
+    cudaMemset(shared_k[0] + static_cast<size_t>(pp) * kv_page_elems, 0x5A,
+               kv_page_elems);
+  }
+  cudaDeviceSynchronize();
+  auto st_spill = cache.stats();
+  if (st_spill.active_gpu_kv_pages != 9 || st_spill.used_host_kv_pages < 6) {
+    std::fprintf(stderr,
+                 "PrefixCache Tier-2 Host KV spill mismatch: active=%d "
+                 "host_pg=%d\n",
+                 st_spill.active_gpu_kv_pages, st_spill.used_host_kv_pages);
+    cleanup();
+    return false;
+  }
+  cache.release_pages(pressure_pt);
+
+  // 3) Image hash isolation: same tokens + different image_hash -> MISS!
+  std::vector<int32_t> miss_full;
+  int32_t miss_tail = -1;
+  auto miss_img = cache.lookup_and_pin(q_a.data(), 90,
+                                       {PrefixImageSig{0xDEADBEEFULL, 10, 16}},
+                                       miss_full, miss_tail);
   if (miss_img.hit) {
     std::fprintf(stderr,
                  "PrefixCache false hit across different image_hash!\n");
+    cleanup();
     return false;
   }
 
-  // Clobber all GPU active tensors before restoring A (now in Tier-2 Host
-  // RAM!).
+  // 4) Clobber slot 1 recurrent state, lookup A -> MUST promote spilled full
+  // pages H2D from Tier-2 Host RAM and restore BIT-EXACTLY into slot 1!
+  auto &rp1 = slot_ptrs[1];
   for (int i = 0; i < kNumGdn; ++i) {
-    cudaMemset(rp.gdn_states[i], 0x5A, gdn_st_elems * 4);
-    cudaMemset(rp.gdn_convs[i], 0x5A, gdn_cv_elems * 2);
+    cudaMemset(rp1.gdn_states[i], 0x5A, gdn_st_elems * 4);
+    cudaMemset(rp1.gdn_convs[i], 0x5A, gdn_cv_elems * 2);
   }
-  cudaMemset(rp.ple_conv_state, 0x5A, 8192 * 9 * 2);
-  cudaMemset(rp.last_hc, 0x5A, 8192 * 2);
+  cudaMemset(rp1.ple_conv_state, 0x5A, 8192 * 9 * 2);
+  cudaMemset(rp1.last_hc, 0x5A, 8192 * 2);
   for (int i = 0; i < kNumAttn; ++i) {
-    cudaMemset(rp.k_cache[i], 0x5A, kv_elems);
-    cudaMemset(rp.k_raw_ring[i], 0x5A, 1024 * 128 * 4);
-    cudaMemset(rp.k_pos_ring[i], 0x5A, 1024 * 3 * 4);
+    cudaMemset(rp1.k_raw_ring[i], 0x5A, 1024 * 128 * 4);
+    cudaMemset(rp1.k_pos_ring[i], 0x5A, 1024 * 3 * 4);
   }
   cudaDeviceSynchronize();
 
-  // Lookup A (len=73 < query len=90) -> MUST hit Tier-2 Host, auto-promote, and
-  // restore BIT-EXACTLY!
-  auto hit_a = cache.lookup(q_a.data(), 90, imgs_a);
-  if (!hit_a.hit || !hit_a.from_host_tier || hit_a.matched_tokens != 73 ||
-      hit_a.next_text_pos != 61 || hit_a.mrope_pos_delta != -12) {
+  std::vector<int32_t> hit2_full;
+  int32_t hit2_tail = -1;
+  auto hit2 =
+      cache.lookup_and_pin(q_a.data(), 90, imgs_a, hit2_full, hit2_tail);
+  if (!hit2.hit || !hit2.from_host_tier || hit2.matched_tokens != 73 ||
+      hit2.next_text_pos != 61 || hit2.mrope_pos_delta != -12 ||
+      hit2_full.size() != 4 || hit2_tail < 0) {
     std::fprintf(stderr,
-                 "PrefixCache Tier-2 lookup mismatch: hit=%d host=%d len=%d\n",
-                 hit_a.hit, hit_a.from_host_tier, hit_a.matched_tokens);
+                 "PrefixCache Tier-2 promote mismatch: hit=%d host=%d len=%d "
+                 "full=%zu tail=%d\n",
+                 hit2.hit, hit2.from_host_tier, hit2.matched_tokens,
+                 hit2_full.size(), hit2_tail);
+    cleanup();
     return false;
   }
-  // Promoting A (4 pages) while C(3)+D(3)=6 GPU pages are used exceeds cap=8,
-  // so C's 3 pages spill D2H to Host (7 + 3 = 10 host pages) while A+D = 7 GPU!
-  auto st_prom = cache.stats();
-  if (st_prom.used_kv_pages != 7 || st_prom.used_host_kv_pages != 10) {
-    std::fprintf(stderr,
-                 "PrefixCache Tier-2 promote spill mismatch: gpu_pg=%d "
-                 "host_pg=%d\n",
-                 st_prom.used_kv_pages, st_prom.used_host_kv_pages);
-    return false;
-  }
-  st = cache.restore_rank(0, hit_a.entry_id, false, nullptr);
+  st = cache.restore_rank(0, hit2.entry_id, hit2_tail, nullptr, 1);
   cudaDeviceSynchronize();
   if (!st.is_ok()) {
     std::fprintf(stderr, "PrefixCache restore_rank failed: %s\n",
                  st.message.c_str());
+    cleanup();
     return false;
   }
 
-  // Verify bit-exact restoration of GDN, last_hc, KV pages [0..72], AND ring
-  // tail!
   std::vector<float> got_gdn(gdn_st_elems);
-  cudaMemcpy(got_gdn.data(), rp.gdn_states[0], gdn_st_elems * 4,
+  cudaMemcpy(got_gdn.data(), rp1.gdn_states[0], gdn_st_elems * 4,
              cudaMemcpyDeviceToHost);
   std::vector<__nv_bfloat16> got_hc(8192);
-  cudaMemcpy(got_hc.data(), rp.last_hc, 8192 * 2, cudaMemcpyDeviceToHost);
-  std::vector<int8_t> got_k(kv_elems);
-  cudaMemcpy(got_k.data(), rp.k_cache[0], kv_elems, cudaMemcpyDeviceToHost);
+  cudaMemcpy(got_hc.data(), rp1.last_hc, 8192 * 2, cudaMemcpyDeviceToHost);
   std::vector<float> got_ring(1024 * 128);
-  cudaMemcpy(got_ring.data(), rp.k_raw_ring[0], 1024 * 128 * 4,
+  cudaMemcpy(got_ring.data(), rp1.k_raw_ring[0], 1024 * 128 * 4,
              cudaMemcpyDeviceToHost);
 
   const bool ok_gdn =
       (std::memcmp(got_gdn.data(), h_gdn_a.data(), gdn_st_elems * 4) == 0);
   const bool ok_hc = (std::memcmp(got_hc.data(), h_hc_a.data(), 8192 * 2) == 0);
-  // 5 pages cover tokens 0..79 (including partial page 4 with tokens 64..72!).
-  const bool ok_kv =
-      (std::memcmp(got_k.data(), h_k_a.data(), 5ULL * 16 * kHd) == 0);
-  // Ring tail for len=73 (rem=1 -> slot 72) MUST match bit-for-bit!
+  bool ok_kv = true;
+  std::vector<int8_t> got_pg(kv_page_elems);
+  std::vector<int32_t> check_pt = hit2_full;
+  check_pt.push_back(hit2_tail);
+  for (int lp = 0; lp < 5; ++lp) {
+    const int32_t pp = check_pt[static_cast<size_t>(lp)];
+    cudaMemcpy(got_pg.data(),
+               shared_k[0] + static_cast<size_t>(pp) * kv_page_elems,
+               kv_page_elems, cudaMemcpyDeviceToHost);
+    if (std::memcmp(got_pg.data(), h_k_logical[lp].data(), kv_page_elems) != 0)
+      ok_kv = false;
+  }
   const bool ok_ring = (std::memcmp(got_ring.data() + 72 * 128,
                                     h_ring_a.data() + 72 * 128, 128 * 4) == 0);
 
-  std::printf(
-      "[Test 7] Qwen4PrefixCache (dedup=7pg, Tier2HostKV spill=7pg->GPU, "
-      "bit-exact gdn=%d hc=%d kv=%d ring=%d)\n",
-      ok_gdn, ok_hc, ok_kv, ok_ring);
+  cache.release_pages(check_pt);
+  cache.clear();
+  const bool ok_clear = (cache.stats().free_gpu_kv_pages == kTotalGpuPages);
 
-  for (int i = 0; i < kNumGdn; ++i) {
-    cudaFree(rp.gdn_states[i]);
-    cudaFree(rp.gdn_convs[i]);
-  }
-  cudaFree(rp.ple_conv_state);
-  cudaFree(rp.last_hc);
-  for (int i = 0; i < kNumAttn; ++i) {
-    cudaFree(rp.k_cache[i]);
-    cudaFree(rp.v_cache[i]);
-    cudaFree(rp.k_scales[i]);
-    cudaFree(rp.v_scales[i]);
-    cudaFree(rp.k_comp_i8[i]);
-    cudaFree(rp.k_comp_scale[i]);
-    cudaFree(rp.k_raw_ring[i]);
-    cudaFree(rp.k_pos_ring[i]);
-  }
-  return ok_gdn && ok_hc && ok_kv && ok_ring;
+  std::printf("[Test 7] Qwen4PrefixCache (unified pool, zero-copy GPU hit, "
+              "Tier2Host spill=%dpg->promote, bit-exact gdn=%d hc=%d kv=%d "
+              "ring=%d tail_sc=%d clear=%d)\n",
+              st_spill.used_host_kv_pages, ok_gdn, ok_hc, ok_kv, ok_ring,
+              ok_tail_sc, ok_clear);
+
+  cleanup();
+  return ok_gdn && ok_hc && ok_kv && ok_ring && ok_tail_sc && ok_clear;
 }
 
 } // namespace

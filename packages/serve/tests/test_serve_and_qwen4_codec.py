@@ -524,8 +524,6 @@ def test_cli_size_parsers_and_plugin_options():
             "--qwen4-fp32-gdn-verify",
             "--qwen4-gpu-snapshots",
             "12",
-            "--qwen4-prefix-kv-ratio",
-            "0.25",
             "--model-opt",
             "mtp_pos_offset=2",
         ]
@@ -537,7 +535,6 @@ def test_cli_size_parsers_and_plugin_options():
         "prefault_host_tables": "false",
         "force_fp32_gdn_verify": "true",
         "gpu_snapshots": "12",
-        "prefix_kv_ratio": "0.2500",
         "mtp_pos_offset": "2",
     }
 
@@ -545,7 +542,7 @@ def test_cli_size_parsers_and_plugin_options():
 def test_cli_inspect_memory_plan_and_fail_fast(capsys):
     from edgeng_serve.cli import _run_inspect
 
-    rc_ok = _run_inspect(
+    rc_b4 = _run_inspect(
         [
             "--model-dir",
             MODEL_DIR,
@@ -558,16 +555,53 @@ def test_cli_inspect_memory_plan_and_fail_fast(capsys):
             "--json",
         ]
     )
-    assert rc_ok == 0
-    rep = json.loads(capsys.readouterr().out)
-    assert rep["model_type"] == "qwen4_moe"
-    plan = rep["plan"]
-    assert plan is not None and plan["ok"] is True
-    assert plan["max_seq_len_auto"] is True
-    assert plan["effective_max_seq_len"] >= 65536
-    assert plan["gpu_prefix_kv_pages"] > 0
-    assert plan["host_prefix_kv_pages"] > 0
-    assert abs(plan["host_kv_pool_bytes_total"] / (1024**3) - 8.0) < 0.2
+    assert rc_b4 == 0
+    rep4 = json.loads(capsys.readouterr().out)
+    assert rep4["model_type"] == "qwen4_moe"
+    plan4 = rep4["plan"]
+    assert plan4 is not None and plan4["ok"] is True
+    assert plan4["max_seq_len_auto"] is True
+    assert plan4["effective_max_seq_len"] >= 700000
+    assert plan4["gpu_total_kv_pages"] >= 45000
+    assert plan4["host_prefix_kv_pages"] > 0
+    assert abs(plan4["host_kv_pool_bytes_total"] / (1024**3) - 8.0) < 0.2
+
+    # Unified KV pool invariant: B=1 vs B=4 differs only by GDN recurrent states (~3%),
+    # NOT by a 4x division of effective_max_seq_len!
+    rc_b1 = _run_inspect(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--max-vram",
+            "18G",
+            "--host-kv-cache-size",
+            "8G",
+            "--max-batch-size",
+            "1",
+            "--json",
+        ]
+    )
+    assert rc_b1 == 0
+    plan1 = json.loads(capsys.readouterr().out)["plan"]
+    assert plan1["effective_max_seq_len"] >= plan4["effective_max_seq_len"]
+    assert plan4["effective_max_seq_len"] >= int(plan1["effective_max_seq_len"] * 0.94)
+
+    # Disabling prefix cache no longer alters KV page ratio; only frees GDN snapshots (~250 MiB).
+    rc_nopfx = _run_inspect(
+        [
+            "--model-dir",
+            MODEL_DIR,
+            "--max-vram",
+            "18G",
+            "--max-batch-size",
+            "4",
+            "--no-prefix-cache",
+            "--json",
+        ]
+    )
+    assert rc_nopfx == 0
+    plan_nopfx = json.loads(capsys.readouterr().out)["plan"]
+    assert plan4["effective_max_seq_len"] >= int(plan_nopfx["effective_max_seq_len"] * 0.90)
 
     rc_fail = _run_inspect(
         [
@@ -576,7 +610,7 @@ def test_cli_inspect_memory_plan_and_fail_fast(capsys):
             "--max-vram",
             "14G",
             "--max-seq-len",
-            "262144",
+            "1048576",
             "--max-batch-size",
             "4",
             "--json",

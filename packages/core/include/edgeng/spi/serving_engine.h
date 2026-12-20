@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -195,6 +196,7 @@ public:
   virtual size_t kv_pool_host_bytes() const { return 0; }
   virtual int32_t kv_pool_host_entries() const { return 0; }
   virtual int32_t kv_pool_host_pages() const { return 0; }
+  virtual int32_t available_kv_pages() const { return INT32_MAX; }
 };
 
 using ServingBackendFactoryFn =

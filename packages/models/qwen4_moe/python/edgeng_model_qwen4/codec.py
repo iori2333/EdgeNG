@@ -85,13 +85,7 @@ class Qwen4ModelCodec(BaseModelCodec):
             "--qwen4-gpu-snapshots",
             type=int,
             default=0,
-            help="Override GPU prefix recurrent snapshot count (0 = auto-size from VRAM budget)",
-        )
-        group.add_argument(
-            "--qwen4-prefix-kv-ratio",
-            type=float,
-            default=0.35,
-            help="GPU KV budget share reserved for prefix cache when --max-seq-len auto (0.0-0.75, default: 0.35)",
+            help="Override GPU prefix GDN snapshot count (0 = auto-size, default up to 8)",
         )
 
     @classmethod
@@ -110,9 +104,6 @@ class Qwen4ModelCodec(BaseModelCodec):
         gpu_snapshots = int(getattr(args, "qwen4_gpu_snapshots", 0) or 0)
         if gpu_snapshots > 0:
             opts["gpu_snapshots"] = str(gpu_snapshots)
-        prefix_ratio = getattr(args, "qwen4_prefix_kv_ratio", 0.35)
-        if prefix_ratio is not None and abs(float(prefix_ratio) - 0.35) > 1e-6:
-            opts["prefix_kv_ratio"] = f"{float(prefix_ratio):.4f}"
         return opts
 
     @classmethod
@@ -134,7 +125,7 @@ class Qwen4ModelCodec(BaseModelCodec):
         use_cuda_graph: bool,
         model_options: dict[str, str],
     ) -> dict[str, Any] | None:
-        """Analytical Qwen4-MoE memory plan matching C++ `Qwen4DualGpuEngine::init()`."""
+        """Analytical Qwen4-MoE unified paged KV memory plan matching `Qwen4DualGpuEngine::init()`."""
         cfg_path = Path(model_dir) / "config.json"
         if not cfg_path.is_file() or not gpu_total_bytes:
             return None
@@ -148,7 +139,7 @@ class Qwen4ModelCodec(BaseModelCodec):
         ple_conv_len = int(tc.get("ple_conv_kernel_size", 4)) * int(
             tc.get("ple_conv_dilation", 3)
         ) - int(tc.get("ple_conv_dilation", 3))
-        max_pos = int(tc.get("max_position_embeddings", 262144))
+        max_pos = int(tc.get("max_position_embeddings", 1048576))
 
         layer_types = tc.get("layer_types") or []
         num_gdn = sum(1 for lt in layer_types if lt == "linear_attention")
@@ -215,67 +206,11 @@ class Qwen4ModelCodec(BaseModelCodec):
             + hc_dim * (ple_conv_len + 2) * 2
         )
         fixed_ring_per_slot = total_kv_layers * (
-            _RAW_INDEXER_RING * (128 * 4 + 3 * 4) + 4096
+            _RAW_INDEXER_RING * (128 * 4 + 3 * 4) + 1024
         )
-        kv_bytes_per_page_per_slot = total_kv_layers * (
+        shared_kv_bytes_per_page = total_kv_layers * (
             hkv_l * _KV_PAGE_SIZE * (2 * head_dim + 8) + 4 * (128 + 4)
         )
-        shared_bytes_per_page = 4 + _MAX_EXCHANGE_TOKENS * 4 * 4
-        active_fixed = num_slots * (gdn_per_slot + fixed_ring_per_slot) + 8 * _MIB
-        bytes_per_seq_page_all = num_slots * kv_bytes_per_page_per_slot + shared_bytes_per_page
-        prefix_slack = (4 * _MIB) if enable_prefix_cache else 0
-
-        if gpu_kv_budget <= active_fixed + prefix_slack + 16 * bytes_per_seq_page_all:
-            return {
-                "ok": False,
-                "error": (
-                    f"Available GPU KV budget ({gpu_kv_budget/_GIB:.2f} GiB/GPU) cannot hold "
-                    f"recurrent states for max_batch_size={num_slots} "
-                    f"({active_fixed/_GIB:.2f} GiB) + minimum 256-token KV cache."
-                ),
-            }
-
-        variable_gpu = gpu_kv_budget - active_fixed - prefix_slack
-        prefix_ratio = float(model_options.get("prefix_kv_ratio", "0.35"))
-        prefix_ratio = max(0.0, min(0.75, prefix_ratio))
-        gpu_snaps_override = int(model_options.get("gpu_snapshots", "0") or 0)
-
-        auto_mode = max_seq_len <= 0
-        if not auto_mode:
-            if max_seq_len > max_pos:
-                return {
-                    "ok": False,
-                    "error": f"Requested max_seq_len={max_seq_len} exceeds model limit {max_pos}.",
-                }
-            req_pages = (max_seq_len + _KV_PAGE_SIZE - 1) // _KV_PAGE_SIZE
-            req_active_kv = req_pages * bytes_per_seq_page_all
-            if req_active_kv > variable_gpu:
-                max_pages = variable_gpu // bytes_per_seq_page_all
-                max_toks = ((max_pages * _KV_PAGE_SIZE) // 256) * 256
-                needed_gib = (
-                    max_fixed + runtime_headroom + active_fixed + prefix_slack + req_active_kv
-                ) / _GIB
-                return {
-                    "ok": False,
-                    "error": (
-                        f"Requested max_seq_len={max_seq_len} x batch={num_slots} exceeds "
-                        f"GPU KV budget ({gpu_kv_budget/_GIB:.2f} GiB/GPU). "
-                        f"Max supported: {max_toks} tokens (or raise --max-vram >= {needed_gib:.2f} GiB)."
-                    ),
-                }
-            eff_seq = max_seq_len
-        else:
-            p_r = prefix_ratio if enable_prefix_cache else 0.0
-            active_budget = int(variable_gpu * (1.0 - p_r))
-            eff_seq = ((active_budget // bytes_per_seq_page_all) * _KV_PAGE_SIZE // 256) * 256
-            if eff_seq < 256:
-                eff_seq = ((variable_gpu // bytes_per_seq_page_all) * _KV_PAGE_SIZE // 256) * 256
-            eff_seq = min(eff_seq, max_pos)
-
-        eff_pages = (eff_seq + _KV_PAGE_SIZE - 1) // _KV_PAGE_SIZE
-        active_kv_used = eff_pages * bytes_per_seq_page_all
-        prefix_gpu_budget = max(0, variable_gpu - active_kv_used)
-
         raw_layer_page = hkv_l * _KV_PAGE_SIZE * (2 * head_dim + 8) + 4 * (128 + 4)
         prefix_kv_page_bytes = total_kv_layers * ((raw_layer_page + 63) & ~63)
         raw_rec_snap = (
@@ -283,23 +218,14 @@ class Qwen4ModelCodec(BaseModelCodec):
             + (2 * 4 * 2048 * 2)
             + (4 * 2048 * 2)
             + total_kv_layers * 3 * (128 * 4 + 3 * 4)
-            + 2 * prefix_kv_page_bytes
+            + prefix_kv_page_bytes
         )
         prefix_rec_snap_bytes = (raw_rec_snap + 255) & ~255
 
-        gpu_snaps = 0
-        gpu_prefix_pages = 0
+        # Tier-2 Pinned Host KV Pool sizing (independent of GPU max_seq_len).
         host_snaps = 0
         host_kv_pages = 0
-        if enable_prefix_cache and prefix_gpu_budget >= prefix_rec_snap_bytes:
-            max_fit = prefix_gpu_budget // prefix_rec_snap_bytes
-            if gpu_snaps_override > 0:
-                gpu_snaps = min(gpu_snaps_override, max_fit)
-            else:
-                gpu_snaps = max(1, min(24, max_fit, (prefix_gpu_budget // 4) // prefix_rec_snap_bytes))
-            rem_gpu = prefix_gpu_budget - gpu_snaps * prefix_rec_snap_bytes
-            gpu_prefix_pages = rem_gpu // prefix_kv_page_bytes
-
+        if enable_prefix_cache:
             if host_kv_cache_bytes == 0:
                 host_budget_total = 0
             elif host_kv_cache_bytes > 0:
@@ -313,15 +239,92 @@ class Qwen4ModelCodec(BaseModelCodec):
             host_per_rank = host_budget_total // world
             if host_per_rank >= prefix_rec_snap_bytes:
                 max_h_snaps = host_per_rank // prefix_rec_snap_bytes
-                host_snaps = max(1, min(128, max_h_snaps, (host_per_rank // 4) // prefix_rec_snap_bytes))
+                host_snaps = max(
+                    1, min(128, max_h_snaps, (host_per_rank // 4) // prefix_rec_snap_bytes)
+                )
                 rem_h = host_per_rank - host_snaps * prefix_rec_snap_bytes
                 host_kv_pages = rem_h // prefix_kv_page_bytes
 
+        # Fixed per-slot GDN states, rings, 1M page tables, and indexer score workspace.
+        max_logical_pages = (max_pos + _KV_PAGE_SIZE - 1) // _KV_PAGE_SIZE
+        active_fixed = (
+            num_slots * (gdn_per_slot + fixed_ring_per_slot + max_logical_pages * 4 + 4096)
+            + _MAX_EXCHANGE_TOKENS * max_logical_pages * 4 * 4
+            + total_kv_layers * 4096
+            + 8 * _MIB
+        )
+
+        # Small fixed GPU GDN snapshot reservation (KV pages are 100% unified).
+        gpu_snaps_override = int(model_options.get("gpu_snapshots", "0") or 0)
+        host_stage_gpu_bytes = (64 * prefix_kv_page_bytes + 4096) if host_kv_pages > 0 else 0
+        gpu_snaps = 0
+        gpu_snap_reserved = 0
+        if enable_prefix_cache and gpu_kv_budget > (
+            active_fixed + host_stage_gpu_bytes + prefix_rec_snap_bytes + 2 * _MIB
+        ):
+            spare_for_snaps = gpu_kv_budget - active_fixed - host_stage_gpu_bytes - 2 * _MIB
+            max_fit_snaps = spare_for_snaps // prefix_rec_snap_bytes
+            if gpu_snaps_override > 0:
+                gpu_snaps = min(gpu_snaps_override, max_fit_snaps)
+            else:
+                gpu_snaps = max(
+                    1, min(8, max_fit_snaps, (spare_for_snaps // 16) // prefix_rec_snap_bytes)
+                )
+            gpu_snap_reserved = (
+                gpu_snaps * prefix_rec_snap_bytes + host_stage_gpu_bytes + 2 * _MIB
+            )
+
+        if gpu_kv_budget <= active_fixed + gpu_snap_reserved + 16 * shared_kv_bytes_per_page:
+            return {
+                "ok": False,
+                "error": (
+                    f"Available GPU KV budget ({gpu_kv_budget/_GIB:.2f} GiB/GPU) cannot hold "
+                    f"per-slot GDN states for max_batch_size={num_slots} "
+                    f"({(active_fixed + gpu_snap_reserved)/_GIB:.2f} GiB) + minimum 256-token KV pool."
+                ),
+            }
+
+        avail_for_kv_pages = gpu_kv_budget - active_fixed - gpu_snap_reserved
+        total_gpu_kv_pages = avail_for_kv_pages // shared_kv_bytes_per_page
+        max_supported_tokens = min(
+            max_pos, ((total_gpu_kv_pages * _KV_PAGE_SIZE) // 256) * 256
+        )
+
+        auto_mode = max_seq_len <= 0
+        if not auto_mode:
+            if max_seq_len > max_pos:
+                return {
+                    "ok": False,
+                    "error": f"Requested max_seq_len={max_seq_len} exceeds model limit {max_pos}.",
+                }
+            req_pages = (max_seq_len + _KV_PAGE_SIZE - 1) // _KV_PAGE_SIZE
+            if req_pages > total_gpu_kv_pages:
+                req_kv_bytes = req_pages * shared_kv_bytes_per_page
+                needed_gib = (
+                    max_fixed
+                    + runtime_headroom
+                    + active_fixed
+                    + gpu_snap_reserved
+                    + req_kv_bytes
+                ) / _GIB
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Requested max_seq_len={max_seq_len} requires {req_pages} KV pages "
+                        f"({req_kv_bytes/_GIB:.2f} GiB/GPU), exceeding unified GPU KV pool "
+                        f"({total_gpu_kv_pages} pages / {avail_for_kv_pages/_GIB:.2f} GiB/GPU). "
+                        f"Max supported: {max_supported_tokens} tokens "
+                        f"(or raise --max-vram >= {needed_gib:.2f} GiB)."
+                    ),
+                }
+            eff_seq = max_seq_len
+        else:
+            eff_seq = max_supported_tokens
+
         gpu_kv_pool_bytes = (
             active_fixed
-            + active_kv_used
-            + gpu_snaps * prefix_rec_snap_bytes
-            + gpu_prefix_pages * prefix_kv_page_bytes
+            + total_gpu_kv_pages * shared_kv_bytes_per_page
+            + gpu_snap_reserved
         )
         host_kv_pool_bytes = world * (
             host_snaps * prefix_rec_snap_bytes + host_kv_pages * prefix_kv_page_bytes
@@ -339,16 +342,15 @@ class Qwen4ModelCodec(BaseModelCodec):
             "max_seq_len_auto": auto_mode,
             "max_batch_size": num_slots,
             "gpu_kv_pool_bytes_per_rank": gpu_kv_pool_bytes,
-            "gpu_active_kv_pages_total": num_slots * eff_pages,
+            "gpu_total_kv_pages": total_gpu_kv_pages,
+            "gpu_total_kv_tokens": total_gpu_kv_pages * _KV_PAGE_SIZE,
             "gpu_prefix_snapshots": gpu_snaps,
-            "gpu_prefix_kv_pages": gpu_prefix_pages,
-            "gpu_prefix_kv_tokens": gpu_prefix_pages * _KV_PAGE_SIZE,
             "host_avail_bytes": host_avail_bytes,
             "host_kv_pool_bytes_total": host_kv_pool_bytes,
             "host_prefix_snapshots": host_snaps,
             "host_prefix_kv_pages": host_kv_pages,
             "host_prefix_kv_tokens": host_kv_pages * _KV_PAGE_SIZE,
             "host_ple_table_bytes": int(20.48 * _GIB),
-            "bytes_per_kv_page_per_slot": kv_bytes_per_page_per_slot,
+            "bytes_per_kv_page": shared_kv_bytes_per_page,
             "bytes_per_prefix_snapshot": prefix_rec_snap_bytes,
         }

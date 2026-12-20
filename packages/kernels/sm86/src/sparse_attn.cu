@@ -285,7 +285,8 @@ __global__ void __launch_bounds__(256, 4)
                          uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
                          int32_t num_comp_blocks, int32_t hist_end,
                          const int32_t *__restrict__ d_kv_len_before = nullptr,
-                         int32_t local_keep_blocks = 0) {
+                         int32_t local_keep_blocks = 0,
+                         const int32_t *__restrict__ page_table = nullptr) {
   constexpr int32_t kSteps = 1; // 32 compressed blocks/CTA -> 4-8 blocks/SM!
   if (d_kv_len_before != nullptr) {
     num_comp_blocks = ((*d_kv_len_before + num_tokens) + 3) / 4;
@@ -309,10 +310,14 @@ __global__ void __launch_bounds__(256, 4)
     best_union[s] = -1.0f;
     const int32_t blk = cta_blk_base + s * 32 + sub_id;
     if (blk < num_comp_blocks) {
+      const int32_t phys_blk =
+          (page_table != nullptr)
+              ? (__ldg(page_table + (blk >> 2)) * 4 + (blk & 3))
+              : blk;
       k16[s] = __ldg(reinterpret_cast<const uint4 *>(
-                         k_comp_i8 + static_cast<size_t>(blk) * 128) +
+                         k_comp_i8 + static_cast<size_t>(phys_blk) * 128) +
                      sub_lane);
-      ks[s] = (sub_lane == 0) ? __ldg(k_comp_scale + blk) : 0.0f;
+      ks[s] = (sub_lane == 0) ? __ldg(k_comp_scale + phys_blk) : 0.0f;
     } else {
       k16[s] = make_uint4(0u, 0u, 0u, 0u);
       ks[s] = 0.0f;
@@ -475,7 +480,8 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
     uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
     int32_t num_comp_blocks, int32_t hist_end,
     const int32_t *__restrict__ d_kv_len_before = nullptr,
-    int32_t local_keep_blocks = 0) {
+    int32_t local_keep_blocks = 0,
+    const int32_t *__restrict__ page_table = nullptr) {
   constexpr int32_t kM = kMTiles * 16; // 16 (T<=4) or 32 (T=5..8)
   constexpr int32_t kN = 64;           // 64 compressed blocks/CTA
   constexpr int32_t kK = 128;
@@ -536,8 +542,12 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
     const int32_t sw_c = c ^ (r & 7);
     const int32_t blk = blk_base + r;
     if (blk < num_comp_blocks) {
+      const int32_t phys_blk =
+          (page_table != nullptr)
+              ? (__ldg(page_table + (blk >> 2)) * 4 + (blk & 3))
+              : blk;
       cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kK + (sw_c << 4)),
-                     k_comp_i8 + static_cast<size_t>(blk) * kK + (c << 4));
+                     k_comp_i8 + static_cast<size_t>(phys_blk) * kK + (c << 4));
     } else {
       *reinterpret_cast<uint4 *>(s_K + r * kK + (sw_c << 4)) =
           make_uint4(0u, 0u, 0u, 0u);
@@ -545,7 +555,15 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
   }
   if (tid < kN) {
     const int32_t blk = blk_base + tid;
-    s_ks[tid] = (blk < num_comp_blocks) ? __ldg(k_comp_scale + blk) : 0.0f;
+    if (blk < num_comp_blocks) {
+      const int32_t phys_blk =
+          (page_table != nullptr)
+              ? (__ldg(page_table + (blk >> 2)) * 4 + (blk & 3))
+              : blk;
+      s_ks[tid] = __ldg(k_comp_scale + phys_blk);
+    } else {
+      s_ks[tid] = 0.0f;
+    }
   }
   cp_async_commit();
   cp_async_wait<0>();
@@ -2630,7 +2648,8 @@ Status launch_indexer_topk_blocks(
     const int8_t *k_comp_i8, const float *k_comp_scale, int32_t num_tokens,
     int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
     SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
-    bool shared_across_tokens, const int32_t *d_kv_len_before) {
+    bool shared_across_tokens, const int32_t *d_kv_len_before,
+    const int32_t *page_table) {
   if (num_tokens <= 0 || num_comp_blocks <= 0)
     return Status::ok();
   if (cfg.indexer_n_heads != 4 || cfg.indexer_head_dim != 128) {
@@ -2658,24 +2677,24 @@ Status launch_indexer_topk_blocks(
         indexer_score_tc_kernel<true, 1><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
             ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
-            d_kv_len_before, keep_local);
+            d_kv_len_before, keep_local, page_table);
       } else {
         indexer_score_tc_kernel<true, 2><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
             ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
-            d_kv_len_before, keep_local);
+            d_kv_len_before, keep_local, page_table);
       }
     } else {
       if (num_tokens <= 4) {
         indexer_score_tc_kernel<false, 1><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
             ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
-            d_kv_len_before, keep_local);
+            d_kv_len_before, keep_local, page_table);
       } else {
         indexer_score_tc_kernel<false, 2><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
             ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
-            d_kv_len_before, keep_local);
+            d_kv_len_before, keep_local, page_table);
       }
     }
   } else {
@@ -2684,12 +2703,12 @@ Status launch_indexer_topk_blocks(
       indexer_score_kernel<true><<<sblocks, 256, 0, stream>>>(
           q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
           ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
-          d_kv_len_before, keep_local);
+          d_kv_len_before, keep_local, page_table);
     } else {
       indexer_score_kernel<false><<<sblocks, 256, 0, stream>>>(
           q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
           ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
-          d_kv_len_before, keep_local);
+          d_kv_len_before, keep_local, page_table);
     }
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());

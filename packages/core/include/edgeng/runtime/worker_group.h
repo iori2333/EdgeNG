@@ -45,10 +45,12 @@ private:
   std::mutex mu_;
   std::condition_variable cv_start_;
   std::condition_variable cv_done_;
-  TaskFn current_task_;
-  uint64_t generation_ = 0;
-  int remaining_ = 0;
-  bool stopping_ = false;
+  const TaskFn *active_task_ = nullptr;
+  std::atomic<uint64_t> generation_{0};
+  std::atomic<int> remaining_{0};
+  std::atomic<int> sleepers_{0};
+  std::atomic<bool> main_sleeping_{false};
+  std::atomic<bool> stopping_{false};
   bool started_ = false;
 };
 

@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstring>
+#include <optional>
 #include <unordered_map>
 
 namespace edgeng {
@@ -124,7 +126,10 @@ Status AsyncServingEngine::start(const ServingEngineConfig &cfg,
 }
 
 void AsyncServingEngine::stop() {
-  stopping_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(req_mu_);
+    stopping_.store(true, std::memory_order_release);
+  }
   req_cv_.notify_all();
   if (worker_.joinable()) {
     worker_.join();
@@ -310,10 +315,12 @@ void AsyncServingEngine::worker_main() {
 
   std::vector<ActiveRequest> active;
   active.reserve(static_cast<size_t>(max_batch));
+  std::optional<ActiveRequest> prefilling;
+  const bool use_chunked_prefill = backend_->supports_chunked_prefill();
 
   while (true) {
-    // 1. Wait if nothing is active and queue is empty.
-    if (active.empty()) {
+    // 1. Wait if nothing is active/prefilling and queue is empty.
+    if (active.empty() && !prefilling.has_value()) {
       std::unique_lock<std::mutex> lock(req_mu_);
       req_cv_.wait(lock, [&]() {
         return stopping_.load(std::memory_order_acquire) || !req_queue_.empty();
@@ -323,15 +330,62 @@ void AsyncServingEngine::worker_main() {
       }
     }
 
-    // 2. Admit queued requests into available slots immediately (no HoL wait!).
-    //    Cap cumulative cold-prefill admission time per tick when requests are
-    //    already streaming so long cold prefills never freeze active decoders,
-    //    while warm prefix-cached waves (<200 ms) admit all 4 slots
-    //    immediately.
+    // 2. Admit queued requests & advance chunked prefill interleaved with
+    //    active decode batches (prevents multi-second HoL stalls while keeping
+    //    single-request cold prefills and warm prefix-cached waves full speed).
     double admitted_prefill_ms = 0.0;
-    while (static_cast<int32_t>(active.size()) < max_batch) {
-      if (!active.empty() && admitted_prefill_ms >= 250.0)
+    while (true) {
+      if (prefilling.has_value()) {
+        auto &pr = *prefilling;
+        if (stopping_.load(std::memory_order_acquire) ||
+            is_cancelled(pr.req.req_id)) {
+          TokenEvent ev;
+          ev.req_id = pr.req.req_id;
+          ev.finish_reason = FinishReason::Aborted;
+          ev.prompt_tokens = pr.prompt_len;
+          push_event(std::move(ev));
+          pr.finished = true;
+          finalize_request(pr);
+          prefilling.reset();
+          continue;
+        }
+        bool done = false;
+        BackendStepOutput p_out;
+        auto st = backend_->step_prefill_slot(pr.slot_id, 1, done, p_out);
+        if (!st.is_ok()) {
+          backend_->release_slot(pr.slot_id);
+          pr.slot_id = -1;
+          emit_error(pr.req.req_id, pr.prompt_len, 0, 0, st.message);
+          prefilling.reset();
+          continue;
+        }
+        admitted_prefill_ms += p_out.elapsed_ms;
+        if (done) {
+          pr.cached_tokens = p_out.cached_tokens;
+          process_emitted(pr, p_out.token_ids);
+          if (pr.finished) {
+            finalize_request(pr);
+          } else {
+            active.push_back(std::move(pr));
+          }
+          prefilling.reset();
+          if (!active.empty() && admitted_prefill_ms >= 200.0)
+            break;
+          continue;
+        }
+        // Multi-chunk cold prefill: when decoders are active, yield after one
+        // chunk so active requests keep streaming (~70 ms max ITL); when idle,
+        // continue immediately while checking cancellation between chunks.
+        if (!active.empty())
+          break;
+        continue;
+      }
+
+      if (static_cast<int32_t>(active.size()) >= max_batch)
         break;
+      if (!active.empty() && admitted_prefill_ms >= 200.0)
+        break;
+
       PendingRequest req;
       {
         std::lock_guard<std::mutex> lock(req_mu_);
@@ -394,6 +448,22 @@ void AsyncServingEngine::worker_main() {
         continue;
       }
 
+      if (use_chunked_prefill) {
+        st = backend_->begin_prefill_slot(
+            ar.slot_id, ar.req.prompt_ids, ar.req.images,
+            ar.req.params.temperature, ar.req.params.seed);
+        if (!st.is_ok()) {
+          backend_->release_slot(ar.slot_id);
+          emit_error(ar.req.req_id, prompt_len, 0, 0, st.message);
+          continue;
+        }
+        // Release raw prompt/image copies once handed to backend's chunk state.
+        ar.req.prompt_ids.clear();
+        ar.req.images.clear();
+        prefilling = std::move(ar);
+        continue;
+      }
+
       BackendStepOutput p_out;
       st = backend_->prefill_slot(ar.slot_id, ar.req.prompt_ids, ar.req.images,
                                   ar.req.params.temperature, ar.req.params.seed,
@@ -419,7 +489,7 @@ void AsyncServingEngine::worker_main() {
     }
 
     if (active.empty()) {
-      if (stopping_.load(std::memory_order_acquire))
+      if (stopping_.load(std::memory_order_acquire) && !prefilling.has_value())
         break;
       continue;
     }

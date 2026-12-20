@@ -165,6 +165,23 @@ public:
                               BackendStepOutput &out) {
     return prefill(prompt_ids, images, temperature, seed, out);
   }
+  // Optional chunked-prefill SPI for interleaving long cold prefills with
+  // active decode batches (eliminates multi-second HoL stalls on streaming
+  // requests while keeping single-request and warm-cache waves full-speed).
+  virtual bool supports_chunked_prefill() const { return false; }
+  virtual Status
+  begin_prefill_slot(int32_t /*slot_id*/,
+                     const std::vector<int32_t> & /*prompt_ids*/,
+                     const std::vector<OwnedImageInput> & /*images*/,
+                     float /*temperature*/, uint64_t /*seed*/) {
+    return Status::error(-1, "Chunked prefill not supported by backend");
+  }
+  virtual Status step_prefill_slot(int32_t /*slot_id*/, int32_t /*max_chunks*/,
+                                   bool &done_out,
+                                   BackendStepOutput & /*out*/) {
+    done_out = true;
+    return Status::error(-1, "Chunked prefill not supported by backend");
+  }
   virtual Status force_tokens_slot(int32_t /*slot_id*/,
                                    const std::vector<int32_t> &tokens,
                                    float temperature, BackendStepOutput &out) {

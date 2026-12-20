@@ -500,6 +500,103 @@ private:
 
 int32_t MockBatchServingBackend::max_observed_batch = 0;
 
+class MockChunkedPrefillBackend final : public edgeng::IServingBackend {
+public:
+  edgeng::Status init(const edgeng::ServingEngineConfig & /*cfg*/) override {
+    return edgeng::Status::ok();
+  }
+  edgeng::Status reset_sequence() override { return edgeng::Status::ok(); }
+  int32_t max_batch_size() const override { return 4; }
+  bool supports_chunked_prefill() const override { return true; }
+
+  edgeng::Status acquire_slot(int32_t &slot_id_out) override {
+    for (int32_t i = 0; i < 4; ++i) {
+      if (!in_use_[i]) {
+        in_use_[i] = true;
+        steps_[i] = 0;
+        chunks_left_[i] = 0;
+        slot_id_out = i;
+        return edgeng::Status::ok();
+      }
+    }
+    return edgeng::Status::error(-1, "No free chunked mock slot");
+  }
+  void release_slot(int32_t slot_id) override {
+    if (slot_id >= 0 && slot_id < 4) {
+      in_use_[slot_id] = false;
+      chunks_left_[slot_id] = 0;
+    }
+  }
+  edgeng::Status prefill(const std::vector<int32_t> &,
+                         const std::vector<edgeng::OwnedImageInput> &, float,
+                         uint64_t, edgeng::BackendStepOutput &) override {
+    return edgeng::Status::ok();
+  }
+  edgeng::Status
+  begin_prefill_slot(int32_t slot_id, const std::vector<int32_t> &prompt_ids,
+                     const std::vector<edgeng::OwnedImageInput> &, float,
+                     uint64_t) override {
+    // 1 chunk per 4 tokens (min 1) so long prompts require multiple chunks.
+    chunks_left_[slot_id] =
+        std::max(1, static_cast<int32_t>((prompt_ids.size() + 3) / 4));
+    return edgeng::Status::ok();
+  }
+  edgeng::Status step_prefill_slot(int32_t slot_id, int32_t max_chunks,
+                                   bool &done_out,
+                                   edgeng::BackendStepOutput &out) override {
+    int32_t run = std::min(max_chunks, chunks_left_[slot_id]);
+    chunks_left_[slot_id] -= run;
+    done_out = (chunks_left_[slot_id] <= 0);
+    event_log.push_back(done_out ? ('P') : ('c'));
+    out = edgeng::BackendStepOutput{};
+    out.elapsed_ms = 5.0 * run;
+    if (done_out) {
+      out.token_ids = {100 + slot_id};
+    }
+    return edgeng::Status::ok();
+  }
+  edgeng::Status step(int32_t, float, edgeng::BackendStepOutput &) override {
+    return edgeng::Status::ok();
+  }
+  edgeng::Status
+  step_batch(const std::vector<edgeng::BatchedStepItem> &items,
+             std::vector<edgeng::BackendStepOutput> &outs) override {
+    event_log.push_back('D');
+    outs.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      const int32_t s = items[i].slot_id;
+      steps_[s] += 1;
+      outs[i].elapsed_ms = 1.0;
+      if (steps_[s] >= 6) {
+        outs[i].token_ids = {300 + s, 999};
+      } else {
+        outs[i].token_ids = {300 + s * 10 + steps_[s]};
+      }
+    }
+    // Tiny delay so main test thread can submit req2 while req1 is decoding.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return edgeng::Status::ok();
+  }
+  edgeng::Status force_tokens(const std::vector<int32_t> &, float,
+                              edgeng::BackendStepOutput &) override {
+    return edgeng::Status::ok();
+  }
+  int32_t eos_token_id() const override { return 999; }
+  int32_t default_mtp_k() const override { return 0; }
+  bool has_mtp() const override { return false; }
+  bool has_vision() const override { return false; }
+  size_t weight_bytes(int) const override { return 0; }
+
+  static std::string event_log;
+
+private:
+  bool in_use_[4] = {false, false, false, false};
+  int32_t steps_[4] = {0, 0, 0, 0};
+  int32_t chunks_left_[4] = {0, 0, 0, 0};
+};
+
+std::string MockChunkedPrefillBackend::event_log;
+
 void test_async_serving_engine() {
   edgeng::ServingBackendRegistry::instance().register_backend(
       "mock_test_backend", [](std::unique_ptr<edgeng::IServingBackend> &out) {
@@ -509,6 +606,12 @@ void test_async_serving_engine() {
   edgeng::ServingBackendRegistry::instance().register_backend(
       "mock_batch_backend", [](std::unique_ptr<edgeng::IServingBackend> &out) {
         out = std::make_unique<MockBatchServingBackend>();
+        return edgeng::Status::ok();
+      });
+  edgeng::ServingBackendRegistry::instance().register_backend(
+      "mock_chunked_backend",
+      [](std::unique_ptr<edgeng::IServingBackend> &out) {
+        out = std::make_unique<MockChunkedPrefillBackend>();
         return edgeng::Status::ok();
       });
 
@@ -599,8 +702,77 @@ void test_async_serving_engine() {
         "Batch ServingMetrics mismatch");
   batch_engine.stop();
 
+  // Test chunked-prefill interleaving with active decoding + mid-prefill
+  // cancellation.
+  MockChunkedPrefillBackend::event_log.clear();
+  edgeng::AsyncServingEngine chunk_engine;
+  edgeng::ServingEngineConfig ccfg;
+  ccfg.model_type = "mock_chunked_backend";
+  ccfg.max_batch_size = 4;
+  check(chunk_engine.start(ccfg).is_ok(), "Chunked AsyncServingEngine start");
+
+  edgeng::SamplingParams csp;
+  csp.max_tokens = 16;
+  const uint64_t r1 = chunk_engine.submit({1, 2, 3, 4}, {}, csp);
+  bool r1_started = false;
+  uint64_t r2 = 0;
+  int chunk_done = 0;
+  for (int iter = 0; iter < 200 && chunk_done < 2; ++iter) {
+    struct pollfd pfd{};
+    pfd.fd = chunk_engine.event_fd();
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, 500);
+    check(pr > 0, "chunked eventfd poll timeout");
+    for (const auto &ev : chunk_engine.drain_events()) {
+      if (ev.req_id == r1 && !r1_started) {
+        r1_started = true;
+        // Submit a 4-chunk prefill while r1 is actively decoding.
+        std::vector<int32_t> long_prompt(16, 7);
+        r2 = chunk_engine.submit(std::move(long_prompt), {}, csp);
+      }
+      if (ev.finish_reason == edgeng::FinishReason::StopToken) {
+        ++chunk_done;
+      }
+    }
+  }
+  check(r2 != 0 && chunk_done == 2,
+        "Expected both interleaved requests to finish");
+  check(MockChunkedPrefillBackend::event_log.find("cD") != std::string::npos,
+        "Expected decode step interleaved between prefill chunks");
+
+  // Mid-prefill cancellation test: submit r3 (active), then long r4 & cancel.
+  const uint64_t r3 = chunk_engine.submit({1, 2, 3, 4}, {}, csp);
+  uint64_t r4 = 0;
+  bool r3_done = false;
+  bool r4_aborted = false;
+  for (int iter = 0; iter < 200 && !(r3_done && r4_aborted); ++iter) {
+    struct pollfd pfd{};
+    pfd.fd = chunk_engine.event_fd();
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, 500);
+    check(pr > 0, "chunked cancel poll timeout");
+    for (const auto &ev : chunk_engine.drain_events()) {
+      if (ev.req_id == r3 && r4 == 0) {
+        std::vector<int32_t> huge_prompt(80, 9);
+        r4 = chunk_engine.submit(std::move(huge_prompt), {}, csp);
+        chunk_engine.cancel(r4);
+      }
+      if (ev.req_id == r3 &&
+          ev.finish_reason == edgeng::FinishReason::StopToken) {
+        r3_done = true;
+      }
+      if (ev.req_id == r4 &&
+          ev.finish_reason == edgeng::FinishReason::Aborted) {
+        r4_aborted = true;
+      }
+    }
+  }
+  check(r3_done && r4_aborted,
+        "Expected mid-prefill cancellation to abort r4 cleanly");
+  chunk_engine.stop();
+
   std::printf("[PASS] AsyncServingEngine (eventfd + thinking_budget + B=4 "
-              "continuous batching)\n");
+              "continuous batching + chunked-prefill interleaving)\n");
 }
 
 } // namespace

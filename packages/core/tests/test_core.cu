@@ -19,6 +19,7 @@
 #include "edgeng/runtime/graph_pool.h"
 #include "edgeng/runtime/scheduler.h"
 #include "edgeng/runtime/worker_group.h"
+#include "edgeng/spi/parallel.h"
 
 namespace {
 
@@ -820,6 +821,160 @@ void test_async_serving_engine() {
 
 } // namespace
 
+void test_parallel_spi(const std::vector<int> &device_ids) {
+  using namespace edgeng;
+
+  // 1. DeviceMesh::probe on real machine GPUs.
+  DeviceMesh mesh;
+  auto st = DeviceMesh::probe(device_ids, mesh);
+  check(st.is_ok(), st.message.c_str());
+  check(mesh.num_gpus() == static_cast<int32_t>(device_ids.size()),
+        "mesh gpu count");
+  check(mesh.gpus[0].total_vram_bytes > 0, "mesh vram probe");
+  check(mesh.host_ram_total_bytes > 0, "mesh host ram probe");
+  check(mesh.has_p2p(0, 0), "self p2p");
+
+  // 2. Shorthand ComponentSpec parsing.
+  ComponentSpec cs;
+  check(parse_component_spec_shorthand("tp:2", cs).is_ok() &&
+            cs.mode == ParallelMode::TP && cs.size == 2 && cs.tp == 2,
+        "parse tp:2");
+  check(parse_component_spec_shorthand("ep:152,104", cs).is_ok() &&
+            cs.mode == ParallelMode::EP && cs.experts_per_rank.size() == 2 &&
+            cs.experts_per_rank[0] == 152 && cs.experts_per_rank[1] == 104,
+        "parse ep:152,104");
+  check(parse_component_spec_shorthand("pp:14+13", cs).is_ok() &&
+            cs.mode == ParallelMode::PP && cs.stage_layers.size() == 2 &&
+            cs.stage_layers[0] == 14 && cs.stage_layers[1] == 13,
+        "parse pp:14+13");
+  check(parse_component_spec_shorthand("single:1", cs).is_ok() &&
+            cs.mode == ParallelMode::Single && cs.ranks.size() == 1 &&
+            cs.ranks[0] == 1,
+        "parse single:1");
+  check(parse_component_spec_shorthand("dp_tp:2x2", cs).is_ok() &&
+            cs.mode == ParallelMode::DPxTP && cs.dp == 2 && cs.tp == 2 &&
+            cs.size == 4,
+        "parse dp_tp:2x2");
+  check(!parse_component_spec_shorthand("bogus_mode:2", cs).is_ok(),
+        "reject invalid mode");
+
+  // 3. JSON ParallelPlan parsing + CLI override merge.
+  const std::string plan_json = R"({
+    "devices": [0, 1],
+    "components": {
+      "embed":       { "mode": "host_uva" },
+      "ple":         { "mode": "host_mmap" },
+      "vision":      { "mode": "pp", "stages": [[0], [1]], "stage_layers": [14, 13] },
+      "linear_attn": { "mode": "tp", "size": 2 },
+      "full_attn":   { "mode": "tp", "size": 2 },
+      "moe_routed":  { "mode": "ep", "experts_per_rank": [152, 104] },
+      "moe_shared":  { "mode": "replicated" },
+      "lm_head":     "tp:2"
+    }
+  })";
+  ParallelPlan plan;
+  st = parse_parallel_plan_json(plan_json, plan);
+  check(st.is_ok(), st.message.c_str());
+  check(plan.devices.size() == 2 && plan.devices[0] == 0 &&
+            plan.devices[1] == 1,
+        "json devices");
+  check(plan.find("vision") != nullptr &&
+            plan.find("vision")->stage_layers.size() == 2 &&
+            plan.find("vision")->stage_layers[0] == 14,
+        "json vision stages");
+  check(plan.find("moe_routed") != nullptr &&
+            plan.find("moe_routed")->experts_per_rank[0] == 152,
+        "json asymmetric ep");
+  check(plan.find("lm_head") != nullptr &&
+            plan.find("lm_head")->mode == ParallelMode::TP &&
+            plan.find("lm_head")->size == 2,
+        "json string shorthand");
+
+  check(apply_parallel_override(plan, "vision=single:0").is_ok(),
+        "apply override");
+  check(plan.find("vision")->mode == ParallelMode::Single &&
+            plan.find("vision")->ranks[0] == 0,
+        "override replaced vision");
+
+  // 4. CommGroupManager single-rank nullptr fast path + deduplication.
+  CommGroupManager cgm;
+  const CommGroup *g0 = nullptr;
+  const CommGroup *g0_dup = nullptr;
+  check(cgm.get_or_create({0}, mesh, 4096, false, g0).is_ok(),
+        "single-rank group");
+  check(g0 != nullptr && g0->group_size() == 1 && g0->comm == nullptr &&
+            g0->local_rank_of_mesh_rank(0) == 0,
+        "single-rank comm must be nullptr");
+  check(cgm.get_or_create({0}, mesh, 4096, false, g0_dup).is_ok(),
+        "dedup single-rank group");
+  check(g0_dup == g0 && cgm.num_groups() == 1, "group dedup pointer identity");
+
+  // Register a dummy multi-GPU comm backend in CommFactoryRegistry to verify
+  // multi-rank subgroup creation and deduplication without linking pcie_dual.
+  class DummyComm final : public ICommunicator {
+  public:
+    explicit DummyComm(std::vector<int> devs) : devs_(std::move(devs)) {}
+    CommBackendKind active_kind() const override {
+      return CommBackendKind::External;
+    }
+    int world_size() const override { return static_cast<int>(devs_.size()); }
+    int device_id(int r) const override {
+      return devs_[static_cast<size_t>(r)];
+    }
+    bool p2p_enabled() const override { return false; }
+    Status all_reduce_sum(const void *, void *, size_t, DType, int,
+                          cudaStream_t) override {
+      return Status::ok();
+    }
+    Status all_reduce_push(const void *, size_t, DType, int,
+                           cudaStream_t) override {
+      return Status::ok();
+    }
+    Status all_reduce_wait_reduce(const void *, const void *, void *, size_t,
+                                  DType, int, cudaStream_t) override {
+      return Status::ok();
+    }
+    Status p2p_copy(const void *, void *, size_t, int, int, int,
+                    cudaStream_t) override {
+      return Status::ok();
+    }
+
+  private:
+    std::vector<int> devs_;
+  };
+  CommFactoryRegistry::instance().register_backend(
+      "test_dummy",
+      [](const CommConfig &cfg, std::unique_ptr<ICommunicator> &out) -> Status {
+        out = std::make_unique<DummyComm>(cfg.device_ids);
+        return Status::ok();
+      });
+
+  DeviceMesh synth = DeviceMesh::from_specs(
+      {GpuDeviceInfo{0, "GPU0", 8, 6, 20ULL << 30, 19ULL << 30, true, true},
+       GpuDeviceInfo{1, "GPU1", 8, 6, 20ULL << 30, 19ULL << 30, true, true},
+       GpuDeviceInfo{2, "GPU2", 8, 6, 20ULL << 30, 19ULL << 30, true, true},
+       GpuDeviceInfo{3, "GPU3", 8, 6, 20ULL << 30, 19ULL << 30, true, true}});
+  const CommGroup *g01 = nullptr;
+  const CommGroup *g01_again = nullptr;
+  const CommGroup *g23 = nullptr;
+  check(
+      cgm.get_or_create({0, 1}, synth, 4096, false, g01, "test_dummy").is_ok(),
+      "create {0,1} subgroup");
+  check(cgm.get_or_create({0, 1}, synth, 4096, false, g01_again, "test_dummy")
+            .is_ok(),
+        "dedup {0,1} subgroup");
+  check(
+      cgm.get_or_create({2, 3}, synth, 4096, false, g23, "test_dummy").is_ok(),
+      "create {2,3} subgroup");
+  check(g01 == g01_again && g01 != g23 && g01->comm != nullptr &&
+            g23->local_rank_of_mesh_rank(3) == 1 &&
+            g23->local_rank_of_mesh_rank(0) == -1,
+        "subgroup isolation & local rank mapping");
+
+  std::printf(
+      "[PASS] Parallel SPI (DeviceMesh, ParallelPlan, CommGroupManager)\n");
+}
+
 int main() {
   std::vector<edgeng::DeviceInfo> devs;
   auto st = edgeng::probe_devices(devs);
@@ -881,6 +1036,7 @@ int main() {
   test_cuda_graph_pool_while(devs[0].device_id);
   test_scheduler_and_mtp(devs[0].device_id);
   test_async_serving_engine();
+  test_parallel_spi(ids);
 
   std::printf("test_core ALL PASSED\n");
   return 0;

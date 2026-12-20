@@ -124,6 +124,7 @@ Status AsyncServingEngine::start(const ServingEngineConfig &cfg,
     metrics_.mtp_enabled = backend_->has_mtp();
     metrics_.vision_enabled = backend_->has_vision();
     metrics_.prefix_cache_enabled = backend_->has_prefix_cache();
+    metrics_.parallel_plan_summary = backend_->parallel_plan_summary();
     total_decode_ms_ = 0.0;
   }
 

@@ -1247,23 +1247,22 @@ Status launch_mhc_post_inject(__nv_bfloat16 *x_hc_inout,
   return Status::ok();
 }
 
-Status launch_moe_router_ep2_permute(
+Status launch_moe_router_slice_permute(
     const __nv_bfloat16 *x_bf16, const __nv_bfloat16 *router_w,
     int32_t num_tokens, int32_t hidden_size, int32_t num_total_experts,
-    int32_t ep_rank, int32_t ep_size, bool renormalize_topk,
+    int32_t expert_begin, int32_t expert_count, bool renormalize_topk,
     int32_t *expert_offsets_out, int32_t *permuted_tok_ids_out,
     float *permuted_weights_out, int32_t *d_total_local_assignments,
     RouterPermuteWorkspace &ws, cudaStream_t stream) {
   if (num_tokens <= 0)
     return Status::ok();
-  if (ep_size <= 0 || ep_rank < 0 || ep_rank >= ep_size ||
-      num_total_experts <= 0 || num_total_experts > 256 ||
-      (num_total_experts % ep_size) != 0 || hidden_size <= 0 ||
-      (hidden_size % 8) != 0) {
-    return Status::error(-1, "Invalid MoE router dimensions");
+  if (num_total_experts <= 0 || num_total_experts > 256 || expert_begin < 0 ||
+      expert_count <= 0 || expert_begin + expert_count > num_total_experts ||
+      hidden_size <= 0 || (hidden_size % 8) != 0) {
+    return Status::error(-1, "Invalid MoE router slice dimensions");
   }
-  const int32_t num_local = num_total_experts / ep_size;
-  const int32_t local_begin = ep_rank * num_local;
+  const int32_t num_local = expert_count;
+  const int32_t local_begin = expert_begin;
 
   const bool use_mma = hidden_size == 2048 && num_total_experts == 256;
   if (num_tokens <= 16 && ws.router_logits != nullptr) {
@@ -1306,6 +1305,25 @@ Status launch_moe_router_ep2_permute(
       d_total_local_assignments);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
+}
+
+Status launch_moe_router_ep2_permute(
+    const __nv_bfloat16 *x_bf16, const __nv_bfloat16 *router_w,
+    int32_t num_tokens, int32_t hidden_size, int32_t num_total_experts,
+    int32_t ep_rank, int32_t ep_size, bool renormalize_topk,
+    int32_t *expert_offsets_out, int32_t *permuted_tok_ids_out,
+    float *permuted_weights_out, int32_t *d_total_local_assignments,
+    RouterPermuteWorkspace &ws, cudaStream_t stream) {
+  if (ep_size <= 0 || ep_rank < 0 || ep_rank >= ep_size ||
+      num_total_experts <= 0 || (num_total_experts % ep_size) != 0) {
+    return Status::error(-1, "Invalid MoE router dimensions");
+  }
+  const int32_t num_local = num_total_experts / ep_size;
+  const int32_t local_begin = ep_rank * num_local;
+  return launch_moe_router_slice_permute(
+      x_bf16, router_w, num_tokens, hidden_size, num_total_experts, local_begin,
+      num_local, renormalize_topk, expert_offsets_out, permuted_tok_ids_out,
+      permuted_weights_out, d_total_local_assignments, ws, stream);
 }
 
 Status launch_tp2_local_topk(const __nv_bfloat16 *logits_bf16,

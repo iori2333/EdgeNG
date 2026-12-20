@@ -55,9 +55,19 @@ struct RouterPermuteWorkspace {
 };
 
 // Computes FP32 logits (x @ router_w^T) -> Softmax -> Top-8 -> Renormalize,
-// filters experts in [ep_rank * E_local, (ep_rank + 1) * E_local), and builds
-// `expert_offsets[E_local + 1]`, `permuted_tok_ids`, `permuted_weights`, and
-// optional `*d_total_local_assignments`.
+// filters experts in [expert_begin, expert_begin + expert_count), and builds
+// `expert_offsets[expert_count + 1]`, `permuted_tok_ids`, `permuted_weights`,
+// and optional `*d_total_local_assignments`.
+Status launch_moe_router_slice_permute(
+    const __nv_bfloat16 *x_bf16, const __nv_bfloat16 *router_w,
+    int32_t num_tokens, int32_t hidden_size, int32_t num_total_experts,
+    int32_t expert_begin, int32_t expert_count, bool renormalize_topk,
+    int32_t *expert_offsets_out, int32_t *permuted_tok_ids_out,
+    float *permuted_weights_out, int32_t *d_total_local_assignments,
+    RouterPermuteWorkspace &ws, cudaStream_t stream);
+
+// Convenience uniform-EP wrapper delegating to
+// `launch_moe_router_slice_permute`.
 Status launch_moe_router_ep2_permute(
     const __nv_bfloat16 *x_bf16, const __nv_bfloat16 *router_w,
     int32_t num_tokens, int32_t hidden_size, int32_t num_total_experts,

@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "edgeng/spi/parallel.h"
 #include "edgeng/spi/types.h"
 
 namespace edgeng {
@@ -87,6 +88,7 @@ struct ServingEngineConfig {
   bool enable_vision = true;
   bool enable_prefix_cache = true;
   bool enable_warmup = true;
+  ParallelPlan parallel_plan; // Empty => model auto-planner
   std::unordered_map<std::string, std::string> model_options;
 };
 
@@ -113,6 +115,7 @@ struct ServingMetrics {
   bool mtp_enabled = false;
   bool vision_enabled = false;
   bool prefix_cache_enabled = false;
+  std::string parallel_plan_summary;
 };
 
 struct BackendStepOutput {
@@ -223,6 +226,7 @@ public:
   virtual int32_t kv_pool_host_entries() const { return 0; }
   virtual int32_t kv_pool_host_pages() const { return 0; }
   virtual int32_t available_kv_pages() const { return INT32_MAX; }
+  virtual std::string parallel_plan_summary() const { return ""; }
 };
 
 using ServingBackendFactoryFn =

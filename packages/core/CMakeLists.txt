@@ -3,6 +3,7 @@ add_library(edgeng_core SHARED
   src/io/safetensors.cpp
   src/memory/arena.cu
   src/memory/state_pool.cu
+  src/spi/parallel.cpp
   src/spi/registry.cpp
   src/runtime/async_serving_engine.cpp
   src/runtime/graph_pool.cu

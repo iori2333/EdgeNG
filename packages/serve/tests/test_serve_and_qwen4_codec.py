@@ -620,3 +620,14 @@ def test_cli_inspect_memory_plan_and_fail_fast(capsys):
     rep_fail = json.loads(capsys.readouterr().out)
     assert rep_fail["plan"]["ok"] is False
     assert "Max supported:" in rep_fail["plan"]["error"]
+
+
+def test_cli_serve_warmup_flag():
+    from edgeng_serve.cli import build_serve_parser
+
+    parser = build_serve_parser()
+    args_default = parser.parse_args(["--model-dir", MODEL_DIR])
+    assert args_default.no_warmup is False
+
+    args_skip = parser.parse_args(["--model-dir", MODEL_DIR, "--no-warmup"])
+    assert args_skip.no_warmup is True

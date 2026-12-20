@@ -94,6 +94,13 @@ Status AsyncServingEngine::start(const ServingEngineConfig &cfg,
     backend_.reset();
     return st;
   }
+  if (cfg_.enable_warmup) {
+    st = backend_->warmup();
+    if (!st.is_ok()) {
+      backend_.reset();
+      return st;
+    }
+  }
 
   event_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (event_fd_ < 0) {

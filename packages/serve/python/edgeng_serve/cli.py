@@ -264,6 +264,12 @@ def _add_shared_engine_groups(
         action="store_true",
         help="Disable whole-step CUDA Graph capture",
     )
+    if include_server_group:
+        g_rt.add_argument(
+            "--no-warmup",
+            action="store_true",
+            help="Skip startup prefill, CUDA Graph, and vision warmup",
+        )
 
     if codec_cls is not None and model_type_hint:
         g_plug = parser.add_argument_group(f"Model Options ({model_type_hint})")
@@ -443,6 +449,7 @@ def _run_serve(argv: list[str]) -> int:
         enable_mtp=not args.no_mtp,
         enable_vision=not args.no_vision,
         enable_prefix_cache=not args.no_prefix_cache,
+        enable_warmup=not args.no_warmup,
         model_options=model_options,
         plugin_so_path=args.plugin_so,
     )

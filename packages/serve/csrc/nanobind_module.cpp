@@ -96,6 +96,7 @@ NB_MODULE(_edgeng_ext, m) {
       .def_rw("enable_vision", &edgeng::ServingEngineConfig::enable_vision)
       .def_rw("enable_prefix_cache",
               &edgeng::ServingEngineConfig::enable_prefix_cache)
+      .def_rw("enable_warmup", &edgeng::ServingEngineConfig::enable_warmup)
       .def_rw("model_options", &edgeng::ServingEngineConfig::model_options);
 
   nb::class_<edgeng::ServingMetrics>(m, "ServingMetrics")

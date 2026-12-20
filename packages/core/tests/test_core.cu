@@ -374,6 +374,10 @@ public:
   edgeng::Status init(const edgeng::ServingEngineConfig & /*cfg*/) override {
     return edgeng::Status::ok();
   }
+  edgeng::Status warmup() override {
+    ++warmup_calls;
+    return edgeng::Status::ok();
+  }
   edgeng::Status reset_sequence() override {
     step_idx_ = 0;
     forced_count_ = 0;
@@ -417,10 +421,14 @@ public:
   bool has_vision() const override { return false; }
   size_t weight_bytes(int /*rank*/) const override { return 0; }
 
+  static int32_t warmup_calls;
+
 private:
   int32_t step_idx_ = 0;
   int32_t forced_count_ = 0;
 };
+
+int32_t MockServingBackend::warmup_calls = 0;
 
 class MockBatchServingBackend final : public edgeng::IServingBackend {
 public:
@@ -615,10 +623,13 @@ void test_async_serving_engine() {
         return edgeng::Status::ok();
       });
 
+  MockServingBackend::warmup_calls = 0;
   edgeng::AsyncServingEngine engine;
   edgeng::ServingEngineConfig cfg;
   cfg.model_type = "mock_test_backend";
   check(engine.start(cfg).is_ok(), "AsyncServingEngine start");
+  check(MockServingBackend::warmup_calls == 1,
+        "Expected warmup() called once when enable_warmup=true");
   check(engine.event_fd() >= 0, "event_fd invalid");
 
   // Submit request with thinking_budget=3 -> should force `</think>` (1001)
@@ -662,6 +673,16 @@ void test_async_serving_engine() {
   check(m.requests_completed == 1 && m.total_prompt_tokens == 4,
         "ServingMetrics mismatch");
 
+  engine.stop();
+
+  // Verify enable_warmup=false skips backend warmup().
+  edgeng::ServingEngineConfig cfg_no_warm;
+  cfg_no_warm.model_type = "mock_test_backend";
+  cfg_no_warm.enable_warmup = false;
+  check(engine.start(cfg_no_warm).is_ok(),
+        "AsyncServingEngine start (enable_warmup=false)");
+  check(MockServingBackend::warmup_calls == 1,
+        "Expected warmup() skipped when enable_warmup=false");
   engine.stop();
 
   // Test B=4 concurrent continuous batching + cached_tokens metrics!

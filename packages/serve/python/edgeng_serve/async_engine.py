@@ -133,6 +133,7 @@ class NativeAsyncEngine:
         enable_mtp: bool = True,
         enable_vision: bool = True,
         enable_prefix_cache: bool = True,
+        enable_warmup: bool = True,
         model_options: dict[str, str] | None = None,
         plugin_so_path: str = "",
     ) -> None:
@@ -155,6 +156,7 @@ class NativeAsyncEngine:
         self._cfg.enable_mtp = bool(enable_mtp)
         self._cfg.enable_vision = bool(enable_vision)
         self._cfg.enable_prefix_cache = bool(enable_prefix_cache)
+        self._cfg.enable_warmup = bool(enable_warmup)
         self._cfg.model_options = {
             str(k): str(v) for k, v in (model_options or {}).items()
         }

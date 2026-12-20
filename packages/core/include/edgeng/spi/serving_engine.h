@@ -86,6 +86,7 @@ struct ServingEngineConfig {
   bool enable_mtp = true;
   bool enable_vision = true;
   bool enable_prefix_cache = true;
+  bool enable_warmup = true;
   std::unordered_map<std::string, std::string> model_options;
 };
 
@@ -136,6 +137,7 @@ public:
   virtual ~IServingBackend() = default;
 
   virtual Status init(const ServingEngineConfig &cfg) = 0;
+  virtual Status warmup() { return Status::ok(); }
   virtual Status reset_sequence() = 0;
 
   virtual Status prefill(const std::vector<int32_t> &prompt_ids,

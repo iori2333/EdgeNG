@@ -1,0 +1,452 @@
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <random>
+#include <unordered_set>
+#include <vector>
+
+#include "edgeng/common/cuda_utils.h"
+#include "edgeng/kernels/sm86/sparse_attn.h"
+
+namespace {
+
+using namespace edgeng::kernels::sm86;
+
+void check(bool cond, const char *msg) {
+  if (!cond) {
+    std::fprintf(stderr, "FAILED: %s\n", msg);
+    std::exit(1);
+  }
+}
+
+float sigmoid_host(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
+                                int32_t num_q_tokens, bool use_prefill_tc,
+                                bool use_sparse_blocks) {
+  SparseAttnConfig cfg{}; // TP2: H_q=8, H_kv=1, D=256, rotary=64
+  const int32_t H_q = cfg.num_q_heads;
+  const int32_t H_kv = cfg.num_kv_heads;
+  const int32_t D = cfg.head_dim;
+  const int32_t num_pages = (kv_len + kKvPageSize - 1) / kKvPageSize + 4;
+
+  std::mt19937 rng(99 + kv_len + num_q_tokens);
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+
+  // Full sequence K/V input + Q input for the last `num_q_tokens`.
+  std::vector<__nv_bfloat16> h_q_all(kv_len * H_q * D);
+  std::vector<__nv_bfloat16> h_k_all(kv_len * H_kv * D);
+  std::vector<__nv_bfloat16> h_v_all(kv_len * H_kv * D);
+  std::vector<__nv_bfloat16> h_gate(num_q_tokens * H_q * D);
+  std::vector<__nv_bfloat16> h_qn_w(D), h_kn_w(D);
+
+  for (auto &v : h_q_all)
+    v = __float2bfloat16(dist(rng));
+  for (auto &v : h_k_all)
+    v = __float2bfloat16(dist(rng));
+  for (auto &v : h_v_all)
+    v = __float2bfloat16(dist(rng));
+  for (auto &v : h_gate)
+    v = __float2bfloat16(dist(rng));
+  for (auto &v : h_qn_w)
+    v = __float2bfloat16(dist(rng) * 0.2f);
+  for (auto &v : h_kn_w)
+    v = __float2bfloat16(dist(rng) * 0.2f);
+
+  // Non-trivial 3D MRoPE positions [3, kv_len] (mix text & image coords!).
+  std::vector<int32_t> h_pos(3 * kv_len);
+  for (int32_t t = 0; t < kv_len; ++t) {
+    h_pos[0 * kv_len + t] = t;
+    h_pos[1 * kv_len + t] = (t < 32) ? (t / 4) : t;
+    h_pos[2 * kv_len + t] = (t < 32) ? (t % 4) : t;
+  }
+
+  // Permuted physical page table to thoroughly test paged indirection.
+  std::vector<int32_t> h_page_table(num_pages);
+  std::iota(h_page_table.begin(), h_page_table.end(), 0);
+  std::shuffle(h_page_table.begin(), h_page_table.end(), rng);
+
+  std::vector<int32_t> h_slots(kv_len);
+  for (int32_t t = 0; t < kv_len; ++t) {
+    h_slots[t] =
+        h_page_table[t / kKvPageSize] * kKvPageSize + (t % kKvPageSize);
+  }
+
+  // CPU FP32 reference for QK RMSNorm + 25% Interleaved MRoPE.
+  auto apply_norm_mrope = [&](const std::vector<__nv_bfloat16> &in,
+                              const std::vector<__nv_bfloat16> &w,
+                              int32_t n_heads) {
+    std::vector<float> out(kv_len * n_heads * D);
+    for (int32_t t = 0; t < kv_len; ++t) {
+      for (int32_t h = 0; h < n_heads; ++h) {
+        double sq = 0.0;
+        std::vector<float> tmp(D);
+        for (int32_t d = 0; d < D; ++d) {
+          float v = __bfloat162float(in[(t * n_heads + h) * D + d]);
+          tmp[d] = v;
+          sq += static_cast<double>(v) * v;
+        }
+        float irms =
+            1.0f / std::sqrt(static_cast<float>(sq / D) + cfg.rms_norm_eps);
+        for (int32_t d = 0; d < D; ++d) {
+          tmp[d] *= irms * (__bfloat162float(w[d]) + cfg.rms_weight_offset);
+        }
+        const int32_t half_r = cfg.rotary_dim / 2;
+        for (int32_t pair = 0; pair < half_r; ++pair) {
+          int32_t axis = (pair < 30) ? (pair % 3) : (pair - 30);
+          float pos = static_cast<float>(h_pos[axis * kv_len + t]);
+          float inv_freq =
+              std::pow(cfg.rope_theta, -2.0f * pair / cfg.rotary_dim);
+          float c = std::cos(pos * inv_freq);
+          float s = std::sin(pos * inv_freq);
+          float x0 = tmp[pair], x1 = tmp[pair + half_r];
+          tmp[pair] = x0 * c - x1 * s;
+          tmp[pair + half_r] = x1 * c + x0 * s;
+        }
+        for (int32_t d = 0; d < D; ++d) {
+          out[(t * n_heads + h) * D + d] = tmp[d];
+        }
+      }
+    }
+    return out;
+  };
+
+  auto ref_q = apply_norm_mrope(h_q_all, h_qn_w, H_q);
+  auto ref_k = apply_norm_mrope(h_k_all, h_kn_w, H_kv);
+  std::vector<float> ref_v(kv_len * H_kv * D);
+  for (size_t i = 0; i < ref_v.size(); ++i)
+    ref_v[i] = __bfloat162float(h_v_all[i]);
+
+  // Optional sparse block subset (every other 4-token block + last 4 blocks).
+  std::vector<int32_t> h_sel_blocks;
+  int32_t num_sel_blocks = 0;
+  if (use_sparse_blocks) {
+    const int32_t total_cb = (kv_len + 3) / 4;
+    std::vector<int32_t> base_blks;
+    for (int32_t b = 0; b < total_cb; ++b) {
+      if ((b % 2 == 0) || (b >= total_cb - 4))
+        base_blks.push_back(b);
+    }
+    num_sel_blocks = static_cast<int32_t>(base_blks.size());
+    h_sel_blocks.resize(num_q_tokens * num_sel_blocks);
+    for (int32_t t = 0; t < num_q_tokens; ++t) {
+      for (int32_t i = 0; i < num_sel_blocks; ++i) {
+        h_sel_blocks[t * num_sel_blocks + i] = base_blks[i];
+      }
+    }
+  }
+
+  // CPU FP32 Attention reference.
+  std::vector<float> ref_out(num_q_tokens * H_q * D, 0.0f);
+  const int32_t q_start = kv_len - num_q_tokens;
+  for (int32_t qt = 0; qt < num_q_tokens; ++qt) {
+    const int32_t causal_end = q_start + qt + 1;
+    std::vector<int32_t> valid_positions;
+    if (use_sparse_blocks) {
+      for (int32_t i = 0; i < num_sel_blocks; ++i) {
+        int32_t b = h_sel_blocks[qt * num_sel_blocks + i];
+        for (int32_t j = 0; j < 4; ++j) {
+          int32_t p = b * 4 + j;
+          if (p < causal_end)
+            valid_positions.push_back(p);
+        }
+      }
+    } else {
+      for (int32_t p = 0; p < causal_end; ++p)
+        valid_positions.push_back(p);
+    }
+
+    for (int32_t h = 0; h < H_q; ++h) {
+      const int32_t h_kv = h / (H_q / H_kv);
+      std::vector<float> scores(valid_positions.size());
+      float mx = -1e30f;
+      for (size_t idx = 0; idx < valid_positions.size(); ++idx) {
+        int32_t p = valid_positions[idx];
+        double dot = 0.0;
+        for (int32_t d = 0; d < D; ++d) {
+          dot += ref_q[((q_start + qt) * H_q + h) * D + d] *
+                 ref_k[(p * H_kv + h_kv) * D + d];
+        }
+        scores[idx] = static_cast<float>(dot) * cfg.softmax_scale;
+        mx = std::max(mx, scores[idx]);
+      }
+      double denom = 0.0;
+      for (auto &s : scores) {
+        s = std::exp(s - mx);
+        denom += s;
+      }
+      for (int32_t d = 0; d < D; ++d) {
+        double acc = 0.0;
+        for (size_t idx = 0; idx < valid_positions.size(); ++idx) {
+          int32_t p = valid_positions[idx];
+          acc += (scores[idx] / denom) * ref_v[(p * H_kv + h_kv) * D + d];
+        }
+        float g = __bfloat162float(h_gate[(qt * H_q + h) * D + d]);
+        ref_out[(qt * H_q + h) * D + d] =
+            static_cast<float>(acc) * sigmoid_host(g);
+      }
+    }
+  }
+
+  // GPU setup.
+  __nv_bfloat16 *d_q_all, *d_k_all, *d_v_all, *d_gate, *d_qn_w, *d_kn_w,
+      *d_out_bf16;
+  int32_t *d_pos, *d_slots, *d_pt, *d_sel = nullptr;
+  int8_t *d_q_i8_all, *d_out_i8;
+  float *d_q_sc_all, *d_out_sc;
+  PagedInt8KvCache kv{};
+  kv.num_pages = num_pages;
+
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_q_all, h_q_all.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_k_all, h_k_all.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_v_all, h_v_all.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_gate, h_gate.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_qn_w, D * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_kn_w, D * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_pos, h_pos.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_slots, h_slots.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_pt, h_page_table.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_q_i8_all, kv_len * H_q * D));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_q_sc_all, kv_len * H_q * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_out_bf16, num_q_tokens * H_q * D * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_out_i8, num_q_tokens * H_q * D));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_out_sc, num_q_tokens * 4));
+
+  const size_t kv_elems =
+      static_cast<size_t>(num_pages) * H_kv * kKvPageSize * D;
+  const size_t ks_elems = static_cast<size_t>(num_pages) * H_kv * kKvPageSize;
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.k_cache, kv_elems));
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.v_cache, kv_elems));
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.k_scales, ks_elems * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&kv.v_scales, ks_elems * 4));
+
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_q_all, h_q_all.data(), h_q_all.size() * 2,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_k_all, h_k_all.data(), h_k_all.size() * 2,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_v_all, h_v_all.data(), h_v_all.size() * 2,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * 2,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_qn_w, h_qn_w.data(), D * 2, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_kn_w, h_kn_w.data(), D * 2, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_pt, h_page_table.data(),
+                               h_page_table.size() * 4,
+                               cudaMemcpyHostToDevice));
+  if (use_sparse_blocks) {
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_sel, h_sel_blocks.size() * 4));
+    EDGENG_CUDA_ABORT(cudaMemcpy(d_sel, h_sel_blocks.data(),
+                                 h_sel_blocks.size() * 4,
+                                 cudaMemcpyHostToDevice));
+  }
+
+  // 1. Run fused Q/K RMSNorm + 25% MRoPE + INT8 KV Append for all kv_len
+  // tokens.
+  check(launch_qknorm_mrope_int8_kv_append(d_q_all, d_k_all, d_v_all, d_qn_w,
+                                           d_kn_w, d_pos, d_slots, d_q_i8_all,
+                                           d_q_sc_all, kv, kv_len, cfg, nullptr)
+            .is_ok(),
+        "qknorm_mrope_kv_append");
+
+  SparseAttnWorkspace ws{};
+  ws.max_splits = 64;
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.split_o, static_cast<size_t>(num_q_tokens) *
+                                                H_q * ws.max_splits * D * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.split_m, static_cast<size_t>(num_q_tokens) *
+                                                H_q * ws.max_splits * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.split_l, static_cast<size_t>(num_q_tokens) *
+                                                H_q * ws.max_splits * 4));
+
+  const int8_t *d_q_slice = d_q_i8_all + static_cast<size_t>(q_start) * H_q * D;
+  const float *d_qsc_slice = d_q_sc_all + static_cast<size_t>(q_start) * H_q;
+
+  if (use_prefill_tc) {
+    check(launch_int8_kv_prefill_attn(d_q_slice, d_qsc_slice, d_gate, kv, d_pt,
+                                      kv_len, num_q_tokens, d_out_bf16,
+                                      d_out_i8, d_out_sc, cfg, nullptr)
+              .is_ok(),
+          "prefill tc attn");
+  } else {
+    check(launch_int8_kv_flash_decode(d_q_slice, d_qsc_slice, d_gate, kv, d_pt,
+                                      kv_len, d_sel, num_sel_blocks,
+                                      num_q_tokens, d_out_bf16, d_out_i8,
+                                      d_out_sc, ws, cfg, nullptr)
+              .is_ok(),
+          "flash decode");
+  }
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+
+  std::vector<__nv_bfloat16> got_bf(num_q_tokens * H_q * D);
+  std::vector<int8_t> got_i8(num_q_tokens * H_q * D);
+  std::vector<float> got_sc(num_q_tokens);
+  EDGENG_CUDA_ABORT(cudaMemcpy(got_bf.data(), d_out_bf16, got_bf.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(got_i8.data(), d_out_i8, got_i8.size(),
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(got_sc.data(), d_out_sc, got_sc.size() * 4,
+                               cudaMemcpyDeviceToHost));
+
+  double dot_bf = 0.0, dot_i8 = 0.0, nr = 0.0, ng_bf = 0.0, ng_i8 = 0.0;
+  for (int32_t t = 0; t < num_q_tokens; ++t) {
+    for (int32_t i = 0; i < H_q * D; ++i) {
+      float r = ref_out[t * H_q * D + i];
+      float gb = __bfloat162float(got_bf[t * H_q * D + i]);
+      float gi = static_cast<float>(got_i8[t * H_q * D + i]) * got_sc[t];
+      dot_bf += static_cast<double>(r) * gb;
+      dot_i8 += static_cast<double>(r) * gi;
+      nr += static_cast<double>(r) * r;
+      ng_bf += static_cast<double>(gb) * gb;
+      ng_i8 += static_cast<double>(gi) * gi;
+    }
+  }
+  double cos_bf = dot_bf / (std::sqrt(nr) * std::sqrt(ng_bf) + 1e-12);
+  double cos_i8 = dot_i8 / (std::sqrt(nr) * std::sqrt(ng_i8) + 1e-12);
+  std::printf("[PASS] %-30s | cos_bf16=%.6f | cos_i8=%.6f\n", name, cos_bf,
+              cos_i8);
+  check(cos_bf >= 0.9990, "INT8 KV Attention BF16 accuracy below threshold!");
+  check(cos_i8 >= 0.9985, "INT8 KV Attention INT8 accuracy below threshold!");
+
+  cudaFree(ws.split_o);
+  cudaFree(ws.split_m);
+  cudaFree(ws.split_l);
+  if (d_sel)
+    cudaFree(d_sel);
+  cudaFree(kv.k_cache);
+  cudaFree(kv.v_cache);
+  cudaFree(kv.k_scales);
+  cudaFree(kv.v_scales);
+  cudaFree(d_q_all);
+  cudaFree(d_k_all);
+  cudaFree(d_v_all);
+  cudaFree(d_gate);
+  cudaFree(d_qn_w);
+  cudaFree(d_kn_w);
+  cudaFree(d_pos);
+  cudaFree(d_slots);
+  cudaFree(d_pt);
+  cudaFree(d_q_i8_all);
+  cudaFree(d_q_sc_all);
+  cudaFree(d_out_bf16);
+  cudaFree(d_out_i8);
+  cudaFree(d_out_sc);
+}
+
+void test_indexer_topk() {
+  SparseAttnConfig cfg{};
+  constexpr int32_t kT = 4;
+  constexpr int32_t kNumBlocks = 4096; // 16K context
+  constexpr int32_t kTopK = 512;
+  constexpr int32_t kLocalKeep = 32;
+
+  std::mt19937 rng(2026);
+  std::uniform_int_distribution<int> i8_dist(-64, 64);
+
+  std::vector<int8_t> h_q(kT * 4 * 128), h_k(kNumBlocks * 128);
+  std::vector<float> h_qs(kT * 4, 0.02f), h_ks(kNumBlocks, 0.02f),
+      h_qw(kT * 4, 1.0f);
+  for (auto &v : h_q)
+    v = static_cast<int8_t>(i8_dist(rng));
+  for (auto &v : h_k)
+    v = static_cast<int8_t>(i8_dist(rng));
+
+  // Inject 100 needle blocks with very high dot product against token 0!
+  std::unordered_set<int32_t> needles;
+  for (int i = 0; i < 100; ++i) {
+    int32_t b = 17 + i * 37;
+    needles.insert(b);
+    for (int d = 0; d < 128; ++d) {
+      h_k[b * 128 + d] = h_q[0 * 512 + d];
+    }
+    h_ks[b] = 0.25f;
+  }
+
+  int8_t *d_q, *d_k;
+  float *d_qs, *d_ks, *d_qw;
+  SparseAttnWorkspace ws{};
+  ws.max_comp_blocks = kNumBlocks;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_q, h_q.size()));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_k, h_k.size()));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_qs, h_qs.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_ks, h_ks.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_qw, h_qw.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.idx_scores, kT * kNumBlocks * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&ws.selected_blocks, kT * kTopK * 4));
+
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_q, h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_k, h_k.data(), h_k.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_qs, h_qs.data(), h_qs.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_ks, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_qw, h_qw.data(), h_qw.size() * 4, cudaMemcpyHostToDevice));
+
+  check(launch_indexer_topk_blocks(d_q, d_qs, d_qw, d_k, d_ks, kT, kNumBlocks,
+                                   kTopK, kLocalKeep, ws, cfg, nullptr)
+            .is_ok(),
+        "indexer topk");
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+
+  std::vector<int32_t> h_sel(kT * kTopK);
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_sel.data(), ws.selected_blocks,
+                               h_sel.size() * 4, cudaMemcpyDeviceToHost));
+
+  std::unordered_set<int32_t> got_set(h_sel.begin(), h_sel.begin() + kTopK);
+  int hits = 0;
+  for (int32_t b : needles) {
+    if (got_set.count(b))
+      ++hits;
+  }
+  int local_hits = 0;
+  for (int32_t b = kNumBlocks - kLocalKeep; b < kNumBlocks; ++b) {
+    if (got_set.count(b))
+      ++local_hits;
+  }
+  std::printf("[PASS] Indexer Top-512 (16K ctx)       | needles=%d/100 | "
+              "local=%d/%d | unique=%zu\n",
+              hits, local_hits, kLocalKeep, got_set.size());
+  check(hits == 100, "Indexer missed injected needle blocks!");
+  check(local_hits == kLocalKeep, "Indexer missed recent local blocks!");
+  check(static_cast<int32_t>(got_set.size()) == kTopK,
+        "Indexer returned duplicate blocks!");
+
+  cudaFree(d_q);
+  cudaFree(d_k);
+  cudaFree(d_qs);
+  cudaFree(d_ks);
+  cudaFree(d_qw);
+  cudaFree(ws.idx_scores);
+  cudaFree(ws.selected_blocks);
+}
+
+} // namespace
+
+int main() {
+  test_indexer_topk();
+  test_qknorm_mrope_and_attn("Dense Decode  (KV=517, T=1)", 517, 1, false,
+                             false);
+  test_qknorm_mrope_and_attn("Dense Verify  (KV=517, T=6)", 517, 6, false,
+                             false);
+  test_qknorm_mrope_and_attn("Sparse Verify (KV=517, T=6)", 517, 6, false,
+                             true);
+  test_qknorm_mrope_and_attn("Prefill INT8TC (KV=100,T=100)", 100, 100, true,
+                             false);
+  test_qknorm_mrope_and_attn("Prefix Prefill (KV=200,T=75)", 200, 75, true,
+                             false);
+  std::printf("test_sparse_attn ALL PASSED\n");
+  return 0;
+}

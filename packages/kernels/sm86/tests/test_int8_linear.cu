@@ -598,12 +598,80 @@ int main() {
   test_int8_linear_case("SplitK M=6 N=256 K=4160", 6, 256, 4160, true, false);
   test_int8_linear_case("GEMV M=3 N=2048 K=1088", 3, 2048, 1088, true, false);
 
-  // 3. Large-M mma.m16n8k32 INT8 TC GEMM (BM=64 and BM=128 paths + non-multiple
-  // M).
+  // 3. Large-M mma.m16n8k32 INT8 TC GEMM (BM=32x32, BM=64, BM=128 paths).
+  test_int8_linear_case("MMA_32x32 M=512 N=256 K=8192", 512, 256, 8192, false,
+                        false);
+  test_int8_linear_case("MMA_32x32 M=137 N=256 K=4096+b", 137, 256, 4096, true,
+                        true);
   test_int8_linear_case("MMA_BM64 M=37 N=512 K=2048", 37, 512, 2048, true,
                         false);
   test_int8_linear_case("MMA_BM128 M=195 N=512 K=1024", 195, 512, 1024, false,
                         true);
+
+  // 4. Fused SiLU(x * 0.25) -> SMEM INT8 quant -> K=256 MMA (M=1, 4, 8).
+  for (int32_t m : {1, 4, 8}) {
+    constexpr int32_t N = 8192, K = 256;
+    std::mt19937 rng(700 + m);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<__nv_bfloat16> h_x(m * K), h_w(N * K), h_out(m * N);
+    for (auto &v : h_x)
+      v = __float2bfloat16(dist(rng));
+    for (auto &v : h_w)
+      v = __float2bfloat16(dist(rng) * 0.2f);
+    __nv_bfloat16 *dx = nullptr, *dw_bf = nullptr, *dout = nullptr;
+    int8_t *dw_i8 = nullptr;
+    float *dw_sc = nullptr;
+    EDGENG_CUDA_ABORT(cudaMalloc(&dx, h_x.size() * 2));
+    EDGENG_CUDA_ABORT(cudaMalloc(&dw_bf, h_w.size() * 2));
+    EDGENG_CUDA_ABORT(cudaMalloc(&dw_i8, h_w.size()));
+    EDGENG_CUDA_ABORT(cudaMalloc(&dw_sc, N * 4));
+    EDGENG_CUDA_ABORT(cudaMalloc(&dout, h_out.size() * 2));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpy(dx, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpy(dw_bf, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice));
+    check(quantize_bf16_weights_per_channel_int8(dw_bf, dw_i8, dw_sc, N, K,
+                                                 nullptr)
+              .is_ok(),
+          "quantize shortk silu weights");
+    Sm86Int8LinearWeights w{N, K, dw_i8, dw_sc, nullptr};
+    check(
+        launch_int8_shortk_silu_linear(dx, 0.25f, dout, m, w, nullptr).is_ok(),
+        "launch_int8_shortk_silu_linear");
+    EDGENG_CUDA_ABORT(cudaMemcpy(h_out.data(), dout, h_out.size() * 2,
+                                 cudaMemcpyDeviceToHost));
+    std::vector<int8_t> h_wi8(h_w.size());
+    std::vector<float> h_wsc(N);
+    EDGENG_CUDA_ABORT(
+        cudaMemcpy(h_wi8.data(), dw_i8, h_wi8.size(), cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(
+        cudaMemcpy(h_wsc.data(), dw_sc, N * 4, cudaMemcpyDeviceToHost));
+    double cross = 0, r2 = 0, g2 = 0;
+    for (int t = 0; t < m; ++t) {
+      std::vector<double> sx(K);
+      for (int k = 0; k < K; ++k) {
+        double f = __bfloat162float(h_x[t * K + k]) * 0.25;
+        sx[k] = f / (1.0 + std::exp(-f));
+      }
+      for (int n = 0; n < N; ++n) {
+        double ref = 0;
+        for (int k = 0; k < K; ++k)
+          ref += sx[k] * (static_cast<double>(h_wi8[n * K + k]) * h_wsc[n]);
+        double got = __bfloat162float(h_out[t * N + n]);
+        cross += ref * got;
+        r2 += ref * ref;
+        g2 += got * got;
+      }
+    }
+    const double cos = cross / std::sqrt(r2 * g2);
+    std::printf("[PASS] ShortK Fused SiLU(x/4) M=%d | cos=%.6f\n", m, cos);
+    check(cos > 0.9995, "shortk silu cosine mismatch");
+    cudaFree(dx);
+    cudaFree(dw_bf);
+    cudaFree(dw_i8);
+    cudaFree(dw_sc);
+    cudaFree(dout);
+  }
 
   std::printf("test_int8_linear ALL PASSED\n");
   return 0;

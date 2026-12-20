@@ -115,12 +115,15 @@ __global__ void qknorm_mrope_int8_kv_append_kernel(
     const int32_t *__restrict__ slot_mapping, int8_t *__restrict__ q_i8_out,
     float *__restrict__ q_scales_out, int8_t *__restrict__ k_cache,
     float *__restrict__ k_scales, int8_t *__restrict__ v_cache,
-    float *__restrict__ v_scales, int32_t T, int32_t H_q, int32_t H_kv,
-    int32_t q_stride, int32_t kv_stride, int32_t rotary_dim, int32_t sec0,
-    int32_t sec1, int32_t sec2, float rope_theta, float eps,
-    float weight_offset) {
+    float *__restrict__ v_scales, int32_t T, int32_t pos_stride,
+    int32_t pos_offset, int32_t H_q, int32_t H_kv, int32_t q_stride,
+    int32_t kv_stride, int32_t rotary_dim, int32_t sec0, int32_t sec1,
+    int32_t sec2, float rope_theta, float eps, float weight_offset,
+    const int32_t *__restrict__ d_valid_accept) {
   constexpr int32_t kD = 256;
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  if (d_valid_accept != nullptr && tok >= ((*d_valid_accept) - 1))
+    return;
   const int32_t blk_h = static_cast<int32_t>(blockIdx.y);
   const int32_t d = static_cast<int32_t>(threadIdx.x); // 0..255
   const int32_t lane = d & 31;
@@ -194,8 +197,8 @@ __global__ void qknorm_mrope_int8_kv_append_kernel(
           axis = 2;
         }
       }
-      const float pos =
-          static_cast<float>(pos_ids[static_cast<size_t>(axis) * T + tok]);
+      const float pos = static_cast<float>(
+          pos_ids[static_cast<size_t>(axis) * pos_stride + tok] + pos_offset);
       const float inv_freq =
           powf(rope_theta, -2.0f * static_cast<float>(pair) /
                                static_cast<float>(rotary_dim));
@@ -286,8 +289,25 @@ __global__ void __launch_bounds__(256, 4)
                          int32_t num_comp_blocks, int32_t hist_end,
                          const int32_t *__restrict__ d_kv_len_before = nullptr,
                          int32_t local_keep_blocks = 0,
-                         const int32_t *__restrict__ page_table = nullptr) {
+                         const int32_t *__restrict__ page_table = nullptr,
+                         SparseAttnBatchDesc batch = {}) {
   constexpr int32_t kSteps = 1; // 32 compressed blocks/CTA -> 4-8 blocks/SM!
+  if (batch.batch_size > 1) {
+    const int32_t b_slot = static_cast<int32_t>(blockIdx.y);
+    page_table = batch.page_tables[b_slot];
+    if (d_kv_len_before != nullptr) {
+      d_kv_len_before = d_kv_len_before + b_slot;
+    } else {
+      num_comp_blocks = batch.num_comp_blocks[b_slot];
+      hist_end = max(0, num_comp_blocks - local_keep_blocks);
+    }
+    q_idx_i8 += static_cast<size_t>(b_slot * num_tokens * 4) * 128;
+    q_idx_scales += static_cast<size_t>(b_slot * num_tokens * 4);
+    if (q_idx_w != nullptr) {
+      q_idx_w += static_cast<size_t>(b_slot * num_tokens * 4);
+    }
+    scores_out += static_cast<size_t>(b_slot) * batch.score_row_stride;
+  }
   if (d_kv_len_before != nullptr) {
     num_comp_blocks = ((*d_kv_len_before + num_tokens) + 3) / 4;
     hist_end = max(0, num_comp_blocks - local_keep_blocks);
@@ -481,11 +501,28 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
     int32_t num_comp_blocks, int32_t hist_end,
     const int32_t *__restrict__ d_kv_len_before = nullptr,
     int32_t local_keep_blocks = 0,
-    const int32_t *__restrict__ page_table = nullptr) {
+    const int32_t *__restrict__ page_table = nullptr,
+    SparseAttnBatchDesc batch = {}) {
   constexpr int32_t kM = kMTiles * 16; // 16 (T<=4) or 32 (T=5..8)
   constexpr int32_t kN = 64;           // 64 compressed blocks/CTA
   constexpr int32_t kK = 128;
 
+  if (batch.batch_size > 1) {
+    const int32_t b_slot = static_cast<int32_t>(blockIdx.y);
+    page_table = batch.page_tables[b_slot];
+    if (d_kv_len_before != nullptr) {
+      d_kv_len_before = d_kv_len_before + b_slot;
+    } else {
+      num_comp_blocks = batch.num_comp_blocks[b_slot];
+      hist_end = max(0, num_comp_blocks - local_keep_blocks);
+    }
+    q_idx_i8 += static_cast<size_t>(b_slot * num_tokens * 4) * 128;
+    q_idx_scales += static_cast<size_t>(b_slot * num_tokens * 4);
+    if (q_idx_w != nullptr) {
+      q_idx_w += static_cast<size_t>(b_slot * num_tokens * 4);
+    }
+    scores_out += static_cast<size_t>(b_slot) * batch.score_row_stride;
+  }
   if (d_kv_len_before != nullptr) {
     num_comp_blocks = ((*d_kv_len_before + num_tokens) + 3) / 4;
     hist_end = max(0, num_comp_blocks - local_keep_blocks);
@@ -974,10 +1011,22 @@ __global__ void __launch_bounds__(512, 1) indexer_topk_hist_kernel(
     const float *__restrict__ scores, int32_t *__restrict__ selected_out,
     int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
     const int32_t *__restrict__ d_kv_len_before = nullptr,
-    int32_t num_tokens = 0) {
+    int32_t num_tokens = 0, SparseAttnBatchDesc batch = {}) {
   constexpr int32_t kThreads = 512;
   constexpr int32_t kWarps = 16;
 
+  if (batch.batch_size > 1) {
+    const int32_t b_slot = static_cast<int32_t>(blockIdx.y);
+    if (d_kv_len_before != nullptr) {
+      d_kv_len_before = d_kv_len_before + b_slot;
+    } else {
+      num_comp_blocks = batch.num_comp_blocks[b_slot];
+    }
+    scores += static_cast<size_t>(b_slot) * batch.score_row_stride;
+    selected_out +=
+        static_cast<size_t>(b_slot * static_cast<int32_t>(gridDim.x)) *
+        top_k_blocks;
+  }
   if (d_kv_len_before != nullptr) {
     num_comp_blocks = ((*d_kv_len_before + num_tokens) + 3) / 4;
   }
@@ -1331,12 +1380,33 @@ __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
         float *__restrict__ split_l,
         const int32_t *__restrict__ d_kv_len_before = nullptr,
         const uint8_t *__restrict__ host_kv_uva = nullptr,
-        size_t host_page_stride = 0) {
+        size_t host_page_stride = 0, SparseAttnBatchDesc batch = {}) {
   constexpr int32_t kBr = kMTiles * 16;
   constexpr int32_t kBc = 32;
   constexpr int32_t kD = 256;
   constexpr int32_t kThreads = kMTiles * 128;
   constexpr float kLog2e = 1.4426950408889634074f;
+
+  if constexpr (!PerTokenGrid) {
+    if (batch.batch_size > 1) {
+      const int32_t b_slot = static_cast<int32_t>(blockIdx.y);
+      page_table = batch.page_tables[b_slot];
+      if (d_kv_len_before != nullptr) {
+        d_kv_len_before = d_kv_len_before + b_slot;
+      } else {
+        kv_len = batch.kv_lens[b_slot];
+      }
+      q_i8 += static_cast<size_t>(b_slot * num_tokens) * H_q * kD;
+      q_scales += static_cast<size_t>(b_slot * num_tokens) * H_q;
+      if constexpr (IsSparse) {
+        selected_blocks += static_cast<size_t>(b_slot) * num_selected_blocks;
+      }
+      split_o_f16 +=
+          static_cast<size_t>(b_slot * num_tokens) * H_q * num_splits * kD;
+      split_m += static_cast<size_t>(b_slot * num_tokens) * H_q * num_splits;
+      split_l += static_cast<size_t>(b_slot * num_tokens) * H_q * num_splits;
+    }
+  }
 
   if (d_kv_len_before != nullptr) {
     kv_len = *d_kv_len_before + num_tokens;
@@ -2678,15 +2748,18 @@ Status launch_qknorm_mrope_int8_kv_append(
     const __nv_bfloat16 *k_norm_w, const int32_t *pos_ids,
     const int32_t *slot_mapping, int8_t *q_i8_out, float *q_scales_out,
     PagedInt8KvCache &kv, int32_t num_tokens, const SparseAttnConfig &cfg,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool kv_only, const int32_t *d_valid_accept,
+    int32_t pos_stride, int32_t pos_offset) {
   if (num_tokens <= 0)
     return Status::ok();
   if (cfg.head_dim != 256 || cfg.rotary_dim != 64) {
     return Status::error(-1,
                          "SparseAttn sm_86 requires head_dim=256, rotary=64");
   }
+  const int32_t eff_hq = kv_only ? 0 : cfg.num_q_heads;
+  const int32_t eff_pos_stride = (pos_stride > 0) ? pos_stride : num_tokens;
   dim3 grid(static_cast<unsigned int>(num_tokens),
-            static_cast<unsigned int>(cfg.num_q_heads + 2 * cfg.num_kv_heads));
+            static_cast<unsigned int>(eff_hq + 2 * cfg.num_kv_heads));
   const int32_t q_stride = (cfg.q_row_stride > 0)
                                ? cfg.q_row_stride
                                : (cfg.num_q_heads * cfg.head_dim);
@@ -2696,10 +2769,10 @@ Status launch_qknorm_mrope_int8_kv_append(
   qknorm_mrope_int8_kv_append_kernel<<<grid, 256, 0, stream>>>(
       q_in, k_in, v_in, q_norm_w, k_norm_w, pos_ids, slot_mapping, q_i8_out,
       q_scales_out, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-      num_tokens, cfg.num_q_heads, cfg.num_kv_heads, q_stride, kv_stride,
-      cfg.rotary_dim, cfg.mrope_section[0], cfg.mrope_section[1],
-      cfg.mrope_section[2], cfg.rope_theta, cfg.rms_norm_eps,
-      cfg.rms_weight_offset);
+      num_tokens, eff_pos_stride, pos_offset, eff_hq, cfg.num_kv_heads,
+      q_stride, kv_stride, cfg.rotary_dim, cfg.mrope_section[0],
+      cfg.mrope_section[1], cfg.mrope_section[2], cfg.rope_theta,
+      cfg.rms_norm_eps, cfg.rms_weight_offset, d_valid_accept);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
@@ -2953,6 +3026,156 @@ Status launch_int8_kv_flash_decode(
         bf16_dst, out_int8, out_scales, num_tokens,
         cfg.num_q_heads * cfg.head_dim, stream);
   }
+  return Status::ok();
+}
+
+Status launch_indexer_topk_blocks_batch(
+    const int8_t *q_idx_i8, const float *q_idx_scales, const float *q_idx_w,
+    const int8_t *k_comp_i8, const float *k_comp_scale, int32_t tokens_per_slot,
+    int32_t max_comp_blocks_bucket, int32_t top_k_blocks,
+    int32_t local_keep_blocks, const SparseAttnBatchDesc &batch,
+    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
+    const int32_t *d_kv_lens_before) {
+  if (batch.batch_size <= 0 || tokens_per_slot <= 0 ||
+      max_comp_blocks_bucket <= 0) {
+    return Status::ok();
+  }
+  const int32_t B = batch.batch_size;
+  const int32_t keep_local = std::min(local_keep_blocks, top_k_blocks);
+  const int32_t hist_end = std::max(0, max_comp_blocks_bucket - keep_local);
+
+  if (tokens_per_slot >= 2 && tokens_per_slot <= 8) {
+    dim3 tc_grid(static_cast<unsigned int>((max_comp_blocks_bucket + 63) / 64),
+                 static_cast<unsigned int>(B));
+    if (tokens_per_slot <= 4) {
+      indexer_score_tc_kernel<true, 1><<<tc_grid, 128, 0, stream>>>(
+          q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+          ws.idx_scores, nullptr, tokens_per_slot, max_comp_blocks_bucket,
+          hist_end, d_kv_lens_before, keep_local, nullptr, batch);
+    } else {
+      indexer_score_tc_kernel<true, 2><<<tc_grid, 128, 0, stream>>>(
+          q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
+          ws.idx_scores, nullptr, tokens_per_slot, max_comp_blocks_bucket,
+          hist_end, d_kv_lens_before, keep_local, nullptr, batch);
+    }
+  } else {
+    dim3 sgrid(static_cast<unsigned int>((max_comp_blocks_bucket + 31) / 32),
+               static_cast<unsigned int>(B));
+    indexer_score_kernel<false><<<sgrid, 256, 0, stream>>>(
+        q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale, ws.idx_scores,
+        nullptr, tokens_per_slot, max_comp_blocks_bucket, hist_end,
+        d_kv_lens_before, keep_local, nullptr, batch);
+  }
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+
+  dim3 hgrid(1u, static_cast<unsigned int>(B));
+  if (hist_end <= 8192) {
+    indexer_topk_hist_kernel<4><<<hgrid, 512, 0, stream>>>(
+        ws.idx_scores, ws.selected_blocks, max_comp_blocks_bucket, top_k_blocks,
+        local_keep_blocks, d_kv_lens_before, tokens_per_slot, batch);
+  } else if (hist_end <= 32768) {
+    indexer_topk_hist_kernel<16><<<hgrid, 512, 0, stream>>>(
+        ws.idx_scores, ws.selected_blocks, max_comp_blocks_bucket, top_k_blocks,
+        local_keep_blocks, d_kv_lens_before, tokens_per_slot, batch);
+  } else {
+    indexer_topk_hist_kernel<0><<<hgrid, 512, 0, stream>>>(
+        ws.idx_scores, ws.selected_blocks, max_comp_blocks_bucket, top_k_blocks,
+        local_keep_blocks, d_kv_lens_before, tokens_per_slot, batch);
+  }
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status launch_int8_kv_flash_decode_batch(
+    const int8_t *q_i8, const float *q_scales, const __nv_bfloat16 *q_gate,
+    const PagedInt8KvCache &kv, const SparseAttnBatchDesc &batch,
+    int32_t kv_len_bucket, const int32_t *selected_blocks,
+    int32_t num_selected_blocks, int32_t tokens_per_slot,
+    __nv_bfloat16 *out_bf16, int8_t *out_int8, float *out_scales,
+    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
+    const int32_t *d_kv_lens_before) {
+  const int32_t B = batch.batch_size;
+  const int32_t total_tokens = B * tokens_per_slot;
+  if (B <= 0 || tokens_per_slot <= 0 || kv_len_bucket <= 0)
+    return Status::ok();
+
+  const bool is_sparse =
+      (selected_blocks != nullptr && num_selected_blocks > 0);
+  const int32_t eff_kv = is_sparse ? (num_selected_blocks * 4) : kv_len_bucket;
+  constexpr int32_t kTcTileKV = 32;
+  const int32_t total_tiles = (eff_kv + kTcTileKV - 1) / kTcTileKV;
+  const int32_t target_splits = std::max(8, 64 / (B * cfg.num_kv_heads));
+  const int32_t num_splits =
+      std::min({target_splits, total_tiles, ws.max_splits});
+
+  __half *split_o_f16 = reinterpret_cast<__half *>(ws.split_o);
+  const bool has_host_uva =
+      (kv.host_kv_uva != nullptr && kv.host_page_stride > 0);
+
+  dim3 grid(static_cast<unsigned int>(num_splits), static_cast<unsigned int>(B),
+            static_cast<unsigned int>(cfg.num_kv_heads));
+  const int32_t m_tiles = (tokens_per_slot * 8 + 15) / 16;
+
+  auto dispatch = [&]<bool kSp, bool kUva>() {
+    const int32_t *sb = kSp ? selected_blocks : nullptr;
+    const int32_t nsb = kSp ? num_selected_blocks : 0;
+    const uint8_t *huva = kUva ? kv.host_kv_uva : nullptr;
+    const size_t hstr = kUva ? kv.host_page_stride : 0;
+    if (m_tiles == 1) {
+      int8_kv_flash_decode_tc_split_kernel<kSp, false, 1, kUva>
+          <<<grid, 128, 0, stream>>>(
+              q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
+              nullptr, sb, nsb, kv_len_bucket, tokens_per_slot, num_splits,
+              cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
+              ws.split_m, ws.split_l, d_kv_lens_before, huva, hstr, batch);
+    } else if (m_tiles == 2) {
+      int8_kv_flash_decode_tc_split_kernel<kSp, false, 2, kUva>
+          <<<grid, 256, 0, stream>>>(
+              q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
+              nullptr, sb, nsb, kv_len_bucket, tokens_per_slot, num_splits,
+              cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
+              ws.split_m, ws.split_l, d_kv_lens_before, huva, hstr, batch);
+    } else if (m_tiles == 3) {
+      int8_kv_flash_decode_tc_split_kernel<kSp, false, 3, kUva>
+          <<<grid, 384, 0, stream>>>(
+              q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
+              nullptr, sb, nsb, kv_len_bucket, tokens_per_slot, num_splits,
+              cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
+              ws.split_m, ws.split_l, d_kv_lens_before, huva, hstr, batch);
+    } else {
+      int8_kv_flash_decode_tc_split_kernel<kSp, false, 4, kUva>
+          <<<grid, 512, 0, stream>>>(
+              q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
+              nullptr, sb, nsb, kv_len_bucket, tokens_per_slot, num_splits,
+              cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
+              ws.split_m, ws.split_l, d_kv_lens_before, huva, hstr, batch);
+    }
+  };
+  if (is_sparse && has_host_uva) {
+    dispatch.template operator()<true, true>();
+  } else if (is_sparse) {
+    dispatch.template operator()<true, false>();
+  } else if (has_host_uva) {
+    dispatch.template operator()<false, true>();
+  } else {
+    dispatch.template operator()<false, false>();
+  }
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+
+  __nv_bfloat16 *bf16_dst = (out_bf16 != nullptr) ? out_bf16 : ws.combine_bf16;
+  if (bf16_dst == nullptr) {
+    return Status::error(-1,
+                         "FlashDecode batch requires out_bf16 or combine_bf16");
+  }
+  const int32_t gate_stride = (cfg.gate_row_stride > 0)
+                                  ? cfg.gate_row_stride
+                                  : (cfg.num_q_heads * cfg.head_dim);
+  dim3 cgrid(static_cast<unsigned int>(total_tokens),
+             static_cast<unsigned int>(cfg.num_q_heads));
+  int8_kv_flash_decode_combine_multi_sm_kernel<<<cgrid, 256, 0, stream>>>(
+      split_o_f16, ws.split_m, ws.split_l, q_gate, bf16_dst, out_int8,
+      out_scales, ws.combine_sync, num_splits, cfg.num_q_heads, gate_stride);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
 

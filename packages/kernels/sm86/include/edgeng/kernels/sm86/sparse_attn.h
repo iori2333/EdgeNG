@@ -92,7 +92,9 @@ Status launch_qknorm_mrope_int8_kv_append(
     const __nv_bfloat16 *k_norm_w, const int32_t *pos_ids,
     const int32_t *slot_mapping, int8_t *q_i8_out, float *q_scales_out,
     PagedInt8KvCache &kv, int32_t num_tokens, const SparseAttnConfig &cfg,
-    cudaStream_t stream);
+    cudaStream_t stream, bool kv_only = false,
+    const int32_t *d_valid_accept = nullptr, int32_t pos_stride = 0,
+    int32_t pos_offset = 0);
 
 // Stage 2 (Long Context > 2048): Sparse Indexer INT8 Scoring + Top-K Block
 // Selection. Always includes the most recent `local_keep_blocks` (e.g. 32 = 128
@@ -113,6 +115,36 @@ Status launch_indexer_topk_blocks(
     SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
     bool shared_across_tokens = false, const int32_t *d_kv_len_before = nullptr,
     const int32_t *page_table = nullptr);
+
+// Descriptor for uniform-W multi-slot batched Indexer + FlashDecode (B=2..4).
+struct SparseAttnBatchDesc {
+  const int32_t *page_tables[4] = {nullptr, nullptr, nullptr, nullptr};
+  int32_t kv_lens[4] = {0, 0, 0, 0};
+  int32_t num_comp_blocks[4] = {0, 0, 0, 0};
+  int32_t batch_size = 1;
+  int32_t score_row_stride = 0; // ws.max_comp_blocks
+};
+
+// Batched Sparse Indexer (1 scoring launch + 1 Top-K hist launch across all B
+// slots in parallel on the unified physical KV pool!).
+Status launch_indexer_topk_blocks_batch(
+    const int8_t *q_idx_i8, const float *q_idx_scales, const float *q_idx_w,
+    const int8_t *k_comp_i8, const float *k_comp_scale, int32_t tokens_per_slot,
+    int32_t max_comp_blocks_bucket, int32_t top_k_blocks,
+    int32_t local_keep_blocks, const SparseAttnBatchDesc &batch,
+    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
+    const int32_t *d_kv_lens_before = nullptr);
+
+// Batched Split-KV FlashDecode + single-launch Combine across all B slots
+// (B * W <= 8, uniform dense or uniform sparse across slots).
+Status launch_int8_kv_flash_decode_batch(
+    const int8_t *q_i8, const float *q_scales, const __nv_bfloat16 *q_gate,
+    const PagedInt8KvCache &kv, const SparseAttnBatchDesc &batch,
+    int32_t kv_len_bucket, const int32_t *selected_blocks,
+    int32_t num_selected_blocks, int32_t tokens_per_slot,
+    __nv_bfloat16 *out_bf16, int8_t *out_int8, float *out_scales,
+    SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
+    const int32_t *d_kv_lens_before = nullptr);
 
 // Stage 3A (Decode T=1 & MTP Verify T=2..8): Split-KV Dual-INT8 TC
 // FlashDecoding with GQA 8:1 KV-share + Fused Sigmoid Output Gate + Optional

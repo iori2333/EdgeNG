@@ -806,23 +806,32 @@ __global__ void mhc_norm_quant_inject_single_cta_kernel(
   reinterpret_cast<uint2 *>(quant)[idx] = packed;
 }
 
-// One complete rank-256 row per warp.
+// One complete rank-256 row per warp with optional fused SiLU(x * pre_scale).
+template <bool kSilu = false>
 __device__ __forceinline__ void
 mhc_quant_down(const __nv_bfloat16 *__restrict__ down, int8_t *__restrict__ out,
-               float *__restrict__ scales, int tid) {
+               float *__restrict__ scales, int tid, float pre_scale = 1.0f) {
   const uint4 x = reinterpret_cast<const uint4 *>(down)[tid];
   const auto *v = reinterpret_cast<const __nv_bfloat16 *>(&x);
+  float vals[8];
   float peak = 0.0f;
 #pragma unroll
-  for (int j = 0; j < 8; ++j)
-    peak = fmaxf(peak, fabsf(__bfloat162float(v[j])));
+  for (int j = 0; j < 8; ++j) {
+    float f = __bfloat162float(v[j]);
+    if constexpr (kSilu) {
+      f *= pre_scale;
+      f = f / (1.0f + __expf(-f));
+    }
+    vals[j] = f;
+    peak = fmaxf(peak, fabsf(f));
+  }
   peak = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(peak)));
   const float mult = peak > 1e-8f ? 127.0f / peak : 0.0f;
   uint2 packed;
   auto *q = reinterpret_cast<int8_t *>(&packed);
 #pragma unroll
   for (int j = 0; j < 8; ++j)
-    q[j] = max(-127, min(127, __float2int_rn(__bfloat162float(v[j]) * mult)));
+    q[j] = max(-127, min(127, __float2int_rn(vals[j] * mult)));
   reinterpret_cast<uint2 *>(out)[tid] = packed;
   if ((tid & 31) == 0)
     scales[tid / 32] = peak > 1e-8f ? peak / 127.0f : 1.0f;
@@ -838,31 +847,34 @@ mhc_quant_down_batch_kernel(const __nv_bfloat16 *__restrict__ down,
       static_cast<int32_t>(threadIdx.x);
   if (gtid >= num_tokens * 32)
     return;
-  mhc_quant_down(down, out, scales, gtid);
+  mhc_quant_down<false>(down, out, scales, gtid);
 }
 
 // A warp computes 16 output channels for up to eight tokens. Both
 // operands use the same K permutation so row-major uint4 loads feed
 // two consecutive m16n8k32 operations without staging or repacking.
-template <bool kMix = false>
+// kMode: 0 = plain INT8 input, 1 = fused mHC down+add+sub_in, 2 = fused
+// SiLU(down * pre_scale) quant -> up_bf16 output.
+template <int kMode = 0>
 __global__ void int8_gemv_mma_shortk_kernel(
     const int8_t *__restrict__ x, const float *__restrict__ x_scales,
     const int8_t *__restrict__ w, const float *__restrict__ w_scales,
     const __nv_bfloat16 *__restrict__ bias,
     const __nv_bfloat16 *__restrict__ residual, __nv_bfloat16 *__restrict__ out,
     int M, int N, __nv_bfloat16 *__restrict__ sub_in = nullptr,
-    const __nv_bfloat16 *down = nullptr) {
-  constexpr int kWarps = kMix ? 8 : 2;
+    const __nv_bfloat16 *down = nullptr, float pre_scale = 1.0f) {
+  constexpr int kWarps = (kMode != 0) ? 8 : 2;
   // One warp per token quantizes a rank-256 row. Reuse the tile across
   // all 128 output channels instead of materializing global INT8 scratch.
-  if constexpr (kMix) {
+  if constexpr (kMode != 0) {
     __shared__ uint4 buf[8 * 16];
     __shared__ float scales[8];
 #pragma unroll
     for (int i = 0; i < 8; i += kWarps) {
       const int tid = i * 32 + threadIdx.x;
       if (tid < M * 32)
-        mhc_quant_down(down, reinterpret_cast<int8_t *>(buf), scales, tid);
+        mhc_quant_down<(kMode == 2)>(down, reinterpret_cast<int8_t *>(buf),
+                                     scales, tid, pre_scale);
     }
     __syncthreads();
     x = reinterpret_cast<const int8_t *>(buf);
@@ -901,7 +913,7 @@ __global__ void int8_gemv_mma_shortk_kernel(
         v += __bfloat162float(bias[n]);
       if (residual)
         v += __bfloat162float(residual[m * N + n]);
-      if constexpr (kMix) {
+      if constexpr (kMode == 1) {
         const auto y = __hadd(out[m * N + n], __float2bfloat16(v));
         out[m * N + n] = y;
         if (n < 2048)
@@ -1009,8 +1021,9 @@ splitk_reduce_epilogue_kernel(const float *__restrict__ splitk_buf,
 //    - L2-friendly M-fastest CTA scheduling (shares B weights in 5 MiB L2).
 //    - Dynamic tile selection (BM=64 vs BM=128) eliminating wave quantization.
 // ============================================================================
-template <int kBM, int kBN, int kBK, int kStages, bool kWriteSubIn = false>
-__global__ void __launch_bounds__(256, 2) int8_gemm_mma_m16n8k32_kernel(
+template <int kBM, int kBN, int kBK, int kStages, bool kWriteSubIn = false,
+          int kThreads = 256>
+__global__ void __launch_bounds__(kThreads, 2) int8_gemm_mma_m16n8k32_kernel(
     const int8_t *__restrict__ A, const float *__restrict__ a_scales,
     const int8_t *__restrict__ B, const float *__restrict__ b_scales,
     const __nv_bfloat16 *__restrict__ bias,
@@ -1020,11 +1033,12 @@ __global__ void __launch_bounds__(256, 2) int8_gemm_mma_m16n8k32_kernel(
   static_assert(kBK == 64, "kBK must be 64 bytes (4 x 16B chunks)");
   static_assert(kStages == 3, "Single-sync pipeline requires kStages == 3");
   constexpr int kWarpsM = 2;
-  constexpr int kWarpsN = 4;
-  constexpr int kWM = kBM / kWarpsM; // 64 (BM=128) or 32 (BM=64)
-  constexpr int kWN = kBN / kWarpsN; // 32
-  constexpr int kMmaM = kWM / 16;    // 4 or 2
-  constexpr int kMmaN = kWN / 8;     // 4 (2 pairs of ldmatrix.x4!)
+  constexpr int kWarpsN = (kThreads / 32) / kWarpsM; // 4 (256T) or 2 (128T)
+  constexpr int kLoadRows = kThreads / 4;            // 64 (256T) or 32 (128T)
+  constexpr int kWM = kBM / kWarpsM;                 // 64, 32, or 16
+  constexpr int kWN = kBN / kWarpsN;                 // 32 or 16
+  constexpr int kMmaM = kWM / 16;                    // 4, 2, or 1
+  constexpr int kMmaN = kWN / 8;                     // 4 or 2
 
   // M-fastest scheduling (blockIdx.x = M tile, blockIdx.y = N tile) so all M
   // blocks sharing the same B weight slice run together and hit L2 cache!
@@ -1035,7 +1049,7 @@ __global__ void __launch_bounds__(256, 2) int8_gemm_mma_m16n8k32_kernel(
   const int32_t warp_id = tid >> 5;
   const int32_t lane_id = tid & 31;
   const int32_t warp_m = warp_id / kWarpsN; // 0..1
-  const int32_t warp_n = warp_id % kWarpsN; // 0..3
+  const int32_t warp_n = warp_id % kWarpsN; // 0..kWarpsN-1
 
   extern __shared__ int8_t smem_raw[];
   constexpr size_t kStageABytes = kBM * kBK;
@@ -1043,9 +1057,9 @@ __global__ void __launch_bounds__(256, 2) int8_gemm_mma_m16n8k32_kernel(
   int8_t *sA = smem_raw;
   int8_t *sB = smem_raw + kStages * kStageABytes;
 
-  // cp.async loader mapping: 256 threads = 64 rows * 4 chunks(16B) per pass.
-  const int32_t load_row_base = tid >> 2; // 0..63
-  const int32_t load_chunk = tid & 3;     // 0..3 (16B chunk along K)
+  // cp.async loader mapping: kThreads = kLoadRows * 4 chunks(16B) per pass.
+  const int32_t load_row_base = tid >> 2;
+  const int32_t load_chunk = tid & 3;
   const int32_t swiz_load_chunk = load_chunk ^ ((load_row_base >> 1) & 3);
   const int32_t load_k_off = load_chunk << 4;
 
@@ -1053,7 +1067,7 @@ __global__ void __launch_bounds__(256, 2) int8_gemm_mma_m16n8k32_kernel(
     int8_t *dstA = sA + stage * kStageABytes;
     int8_t *dstB = sB + stage * kStageBBytes;
 #pragma unroll
-    for (int r = 0; r < kBM; r += 64) {
+    for (int r = 0; r < kBM; r += kLoadRows) {
       const int32_t row_s = r + load_row_base;
       const int32_t row_g = block_m + row_s;
       const uint32_t smem_addr =
@@ -1066,7 +1080,7 @@ __global__ void __launch_bounds__(256, 2) int8_gemm_mma_m16n8k32_kernel(
       }
     }
 #pragma unroll
-    for (int r = 0; r < kBN; r += 64) {
+    for (int r = 0; r < kBN; r += kLoadRows) {
       const int32_t row_s = r + load_row_base;
       const int32_t row_g = block_n + row_s;
       const uint32_t smem_addr =
@@ -1316,9 +1330,9 @@ Status launch_small_m_gemv(const int8_t *x_int8, const float *x_scales,
     return Status::ok();
   }
   if (K == 256 && N == 8192) {
-    int8_gemv_mma_shortk_kernel<<<N / 32, 64, 0, stream>>>(
-        x_int8, x_scales, w.weight, w.w_scales, w.bias, residual_add, out_bf16,
-        kM, N);
+    int8_gemv_mma_shortk_kernel<0>
+        <<<N / 32, 64, 0, stream>>>(x_int8, x_scales, w.weight, w.w_scales,
+                                    w.bias, residual_add, out_bf16, kM, N);
     EDGENG_CUDA_CHECK(cudaGetLastError());
     return Status::ok();
   }
@@ -1385,10 +1399,24 @@ Status launch_large_m_gemm(const int8_t *x_int8, const float *x_scales,
                            __nv_bfloat16 *sub_in, cudaStream_t stream) {
   const int32_t N = weights.out_features;
   const int32_t K = weights.in_features;
+  const int32_t tiles_64x128 = ((M + 63) / 64) * ((N + 127) / 128);
   const int32_t tiles_128 = ((M + 127) / 128) * ((N + 127) / 128);
+  const bool use_small_32x32 = (tiles_64x128 < 34) && (N <= 512);
   const bool use_bm64 = (M <= 64) || (tiles_128 < 256);
 
-  if (use_bm64) {
+  if (use_small_32x32) {
+    // High-occupancy small tile (128 CTAs for M=512, N=256, K=8192 instead of
+    // 16 CTAs!) to saturate all 68 SMs on narrow long-K prefill projections.
+    constexpr int kBM = 32, kBN = 32, kBK = 64, kStages = 3, kThreads = 128;
+    constexpr size_t kSmemBytes = kStages * (kBM + kBN) * kBK; // 12 KB
+    dim3 grid(static_cast<unsigned int>((M + kBM - 1) / kBM),
+              static_cast<unsigned int>((N + kBN - 1) / kBN));
+    int8_gemm_mma_m16n8k32_kernel<kBM, kBN, kBK, kStages, kWriteSubIn, kThreads>
+        <<<grid, kThreads, kSmemBytes, stream>>>(
+            x_int8, x_scales, weights.weight, weights.w_scales, weights.bias,
+            residual_add, out_bf16, M, N, K, sub_in);
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+  } else if (use_bm64) {
     constexpr int kBM = 64, kBN = 128, kBK = 64, kStages = 3;
     constexpr size_t kSmemBytes = kStages * (kBM + kBN) * kBK; // 36 KB
     dim3 grid(static_cast<unsigned int>((M + kBM - 1) / kBM),
@@ -1434,7 +1462,7 @@ Status launch_mhc_down_up_tail(__nv_bfloat16 *x_hc,
     return status;
 
   if (num_tokens <= 8) {
-    int8_gemv_mma_shortk_kernel<true><<<64, 256, 0, stream>>>(
+    int8_gemv_mma_shortk_kernel<1><<<64, 256, 0, stream>>>(
         nullptr, nullptr, up.weight, up.w_scales, up.bias, nullptr, x_hc,
         num_tokens, 8192, sub_in, ws.down_bf16);
     EDGENG_CUDA_CHECK(cudaGetLastError());
@@ -1555,6 +1583,26 @@ Status launch_int8_linear(const int8_t *x_int8, const float *x_scales,
   // resident blocks at 2 blocks/SM) while maximizing arithmetic intensity.
   return launch_large_m_gemm<false>(x_int8, x_scales, out_bf16, residual_add, M,
                                     weights, nullptr, stream);
+}
+
+Status launch_int8_shortk_silu_linear(const __nv_bfloat16 *x_bf16,
+                                      float pre_scale, __nv_bfloat16 *out_bf16,
+                                      int32_t M,
+                                      const Sm86Int8LinearWeights &weights,
+                                      cudaStream_t stream) {
+  if (M <= 0)
+    return Status::ok();
+  const int32_t N = weights.out_features;
+  const int32_t K = weights.in_features;
+  if (M > 8 || K != 256 || (N % 128) != 0) {
+    return Status::error(
+        -1, "launch_int8_shortk_silu_linear requires M<=8, K=256, N%128==0");
+  }
+  int8_gemv_mma_shortk_kernel<2><<<N / 128, 256, 0, stream>>>(
+      nullptr, nullptr, weights.weight, weights.w_scales, weights.bias, nullptr,
+      out_bf16, M, N, nullptr, x_bf16, pre_scale);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
 }
 
 Status launch_mhc_int8_pre_mix(

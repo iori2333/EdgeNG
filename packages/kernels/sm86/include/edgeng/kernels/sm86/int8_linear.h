@@ -65,6 +65,16 @@ Status launch_int8_linear(const int8_t *x_int8, const float *x_scales,
                           const Sm86Int8LinearWeights &weights,
                           const Int8LinearWorkspace *ws, cudaStream_t stream);
 
+// Fused SiLU(x_bf16 * pre_scale) -> per-token INT8 quant in SMEM -> K=256 MMA
+// projection for small-batch decode/verify (M <= 8, K == 256, N % 128 == 0).
+// Eliminates global down_int8 materialization and the separate activation
+// kernel launch.
+Status launch_int8_shortk_silu_linear(const __nv_bfloat16 *x_bf16,
+                                      float pre_scale, __nv_bfloat16 *out_bf16,
+                                      int32_t M,
+                                      const Sm86Int8LinearWeights &weights,
+                                      cudaStream_t stream);
+
 // Scratch for W8A8 mHC, allocated once per stream (max_tokens >= num_tokens).
 struct Sm86MhcWorkspace {
   int8_t *norm_int8 = nullptr;        // [max_tokens, 8192]

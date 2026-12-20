@@ -446,6 +446,363 @@ __global__ void __launch_bounds__(64, kSteps ? 4 : 12) gdn_recurrence_kernel(
 }
 
 // ============================================================================
+// Batched Multi-Slot GDN Kernels (B = 1..4 in ONE kernel launch!)
+//   - Eliminates 4x serialized low-occupancy wave tails & graph node barriers.
+//   - Fuses strided qkv_raw capture straight into conv1d (eliminates 120 copy
+//     kernels/step at B=4).
+// ============================================================================
+template <bool kVerify = false>
+__global__ void gdn_conv_l2norm_gates_batch_kernel(
+    const __nv_bfloat16 *__restrict__ qkv_packed,
+    const __nv_bfloat16 *__restrict__ a_packed,
+    const __nv_bfloat16 *__restrict__ b_packed, GdnBatchSlots slots,
+    const __nv_bfloat16 *__restrict__ conv_w,
+    const __nv_bfloat16 *__restrict__ conv_bias,
+    const float *__restrict__ A_log, const __nv_bfloat16 *__restrict__ dt_bias,
+    int32_t W, int32_t t_chunk_size,
+    const int32_t *__restrict__ d_commit_steps_arr, bool update_conv_state,
+    int32_t H_k, int32_t H_v, int32_t qkv_stride, int32_t ab_stride,
+    float l2_eps, float q_scale) {
+  constexpr int32_t kD = 128;
+  if constexpr (kVerify) {
+    H_k = 8;
+    H_v = 16;
+    t_chunk_size = 1;
+    update_conv_state = false;
+    d_commit_steps_arr = nullptr;
+  }
+  const int32_t b_idx = static_cast<int32_t>(blockIdx.z);
+  if (b_idx >= slots.batch_size)
+    return;
+
+  const int32_t head_global = static_cast<int32_t>(blockIdx.x);
+  const int32_t t_begin = static_cast<int32_t>(blockIdx.y) * t_chunk_size;
+  const int32_t t_end =
+      kVerify ? (t_begin + 1) : min(W, t_begin + t_chunk_size);
+  if (t_begin >= t_end)
+    return;
+
+  const int32_t d = static_cast<int32_t>(threadIdx.x);
+  const int32_t c = head_global * kD + d;
+  const int32_t D_qkv = (2 * H_k + H_v) * kD;
+
+  const __nv_bfloat16 *qkv_raw =
+      qkv_packed + static_cast<size_t>(b_idx) * W * qkv_stride;
+  const __nv_bfloat16 *a_raw =
+      a_packed + static_cast<size_t>(b_idx) * W * ab_stride;
+  const __nv_bfloat16 *b_raw =
+      b_packed + static_cast<size_t>(b_idx) * W * ab_stride;
+  __nv_bfloat16 *conv_state = slots.conv_state[b_idx];
+  __nv_bfloat16 *qkv_save = slots.qkv_raw_save[b_idx];
+  float *q_f32 = slots.q_f32[b_idx];
+  float *k_f32 = slots.k_f32[b_idx];
+  float *v_f32 = slots.v_f32[b_idx];
+  float *alpha_f32 = slots.alpha_f32[b_idx];
+  float *beta_f32 = slots.beta_f32[b_idx];
+
+  const bool is_q = (head_global < H_k);
+  const bool is_k = (head_global >= H_k && head_global < 2 * H_k);
+  const bool is_v = (head_global >= 2 * H_k);
+  const int32_t local_h =
+      is_q ? head_global
+           : (is_k ? (head_global - H_k) : (head_global - 2 * H_k));
+
+  const __nv_bfloat16 *cw = conv_w + static_cast<size_t>(c) * 4;
+  const uint2 wp = *reinterpret_cast<const uint2 *>(cw);
+  cw = reinterpret_cast<const __nv_bfloat16 *>(&wp);
+  const float w0 = __bfloat162float(cw[0]);
+  const float w1 = __bfloat162float(cw[1]);
+  const float w2 = __bfloat162float(cw[2]);
+  const float w3 = __bfloat162float(cw[3]);
+  const float cb =
+      (conv_bias != nullptr) ? __bfloat162float(conv_bias[c]) : 0.0f;
+
+  auto load_hist = [&](int32_t idx) -> float {
+    if (idx < 0) {
+      return __bfloat162float(
+          conv_state[static_cast<size_t>(c) * 3 + (3 + idx)]);
+    }
+    return __bfloat162float(qkv_raw[static_cast<size_t>(idx) * qkv_stride + c]);
+  };
+  float h1 = load_hist(t_begin - 3);
+  float h2 = load_hist(t_begin - 2);
+  float h3 = load_hist(t_begin - 1);
+
+  const int32_t commit_steps =
+      (d_commit_steps_arr != nullptr) ? min(W, d_commit_steps_arr[b_idx]) : W;
+
+  const float neg_exp_a = (is_v && d == 0) ? (-__expf(A_log[local_h])) : 0.0f;
+  const float dt_b =
+      (is_v && d == 0) ? __bfloat162float(dt_bias[local_h]) : 0.0f;
+
+  __shared__ float smem_sq[4];
+  const int lane = d & 31;
+  const int warp = d >> 5;
+
+  for (int32_t t = t_begin; t < t_end; ++t) {
+    const __nv_bfloat16 x_bf16 =
+        qkv_raw[static_cast<size_t>(t) * qkv_stride + c];
+    if (qkv_save != nullptr) {
+      qkv_save[static_cast<size_t>(t) * D_qkv + c] = x_bf16;
+    }
+    const float x_cur = __bfloat162float(x_bf16);
+    const float h0 = h1;
+    h1 = h2;
+    h2 = h3;
+    h3 = x_cur;
+
+    const float conv_val =
+        fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, fmaf(h3, w3, cb))));
+    const float act = silu_f32(conv_val);
+
+    if (is_v) {
+      v_f32[(static_cast<size_t>(t) * H_v + local_h) * kD + d] = act;
+      if (d == 0) {
+        const float a_v = __bfloat162float(
+            a_raw[static_cast<size_t>(t) * ab_stride + local_h]);
+        const float b_v = __bfloat162float(
+            b_raw[static_cast<size_t>(t) * ab_stride + local_h]);
+        const float g = neg_exp_a * softplus_f32(a_v + dt_b);
+        alpha_f32[static_cast<size_t>(t) * H_v + local_h] = __expf(g);
+        beta_f32[static_cast<size_t>(t) * H_v + local_h] =
+            1.0f / (1.0f + __expf(-b_v));
+      }
+    } else {
+      float sq = act * act;
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, offset);
+      }
+      if (lane == 0)
+        smem_sq[warp] = sq;
+      __syncthreads();
+      const float total = (smem_sq[0] + smem_sq[1]) + (smem_sq[2] + smem_sq[3]);
+      if (t + 1 < t_end)
+        __syncthreads();
+      const float norm_val =
+          act * rsqrtf(total + l2_eps) * (is_q ? q_scale : 1.0f);
+      if (is_q) {
+        q_f32[(static_cast<size_t>(t) * H_k + local_h) * kD + d] = norm_val;
+      } else {
+        k_f32[(static_cast<size_t>(t) * H_k + local_h) * kD + d] = norm_val;
+      }
+    }
+
+    if (update_conv_state && (t + 1 == commit_steps)) {
+      __nv_bfloat16 *cs = conv_state + static_cast<size_t>(c) * 3;
+      cs[0] = __float2bfloat16(h1);
+      cs[1] = __float2bfloat16(h2);
+      cs[2] = __float2bfloat16(h3);
+    }
+  }
+}
+
+__global__ void
+gdn_commit_conv_state_batch_kernel(GdnBatchSlots slots,
+                                   const int32_t *__restrict__ d_num_accept_arr,
+                                   int32_t D_qkv, int32_t qkv_stride) {
+  const int32_t b_idx = static_cast<int32_t>(blockIdx.y);
+  if (b_idx >= slots.batch_size)
+    return;
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= D_qkv)
+    return;
+  const int32_t n = d_num_accept_arr[b_idx];
+  if (n <= 0)
+    return;
+
+  const __nv_bfloat16 *qkv_raw = slots.qkv_raw_save[b_idx];
+  __nv_bfloat16 *cs = slots.conv_state[b_idx] + static_cast<size_t>(c) * 3;
+  const __nv_bfloat16 old0 = cs[0];
+  const __nv_bfloat16 old1 = cs[1];
+  const __nv_bfloat16 old2 = cs[2];
+
+  auto fetch = [&](int32_t idx) -> __nv_bfloat16 {
+    if (idx == -3)
+      return old0;
+    if (idx == -2)
+      return old1;
+    if (idx == -1)
+      return old2;
+    return qkv_raw[static_cast<size_t>(idx) * qkv_stride + c];
+  };
+
+  cs[0] = fetch(n - 3);
+  cs[1] = fetch(n - 2);
+  cs[2] = fetch(n - 1);
+}
+
+template <bool WriteState, bool WriteOutput>
+__global__ void __launch_bounds__(64, 12)
+    gdn_recurrence_batch_kernel(GdnBatchSlots slots, int32_t max_steps,
+                                const int32_t *__restrict__ d_num_steps_arr,
+                                int32_t H_k, int32_t H_v) {
+  constexpr int32_t kD = 128;
+  constexpr int32_t kVRowsPerBlock = 8;
+  constexpr int32_t kChunkT = 8;
+
+  const int32_t b_idx = static_cast<int32_t>(blockIdx.y);
+  if (b_idx >= slots.batch_size)
+    return;
+
+  const int32_t steps = (d_num_steps_arr != nullptr)
+                            ? min(max_steps, d_num_steps_arr[b_idx])
+                            : max_steps;
+  if (steps <= 0)
+    return;
+
+  const float *q_f32 = slots.q_f32[b_idx];
+  const float *k_f32 = slots.k_f32[b_idx];
+  const float *v_f32 = slots.v_f32[b_idx];
+  const float *alpha_f32 = slots.alpha_f32[b_idx];
+  const float *beta_f32 = slots.beta_f32[b_idx];
+  float *state_s = slots.state_s[b_idx];
+  float *o_f32 = slots.o_f32[b_idx];
+
+  const int32_t blocks_per_head = kD / kVRowsPerBlock; // 16
+  const int32_t h_v = static_cast<int32_t>(blockIdx.x) / blocks_per_head;
+  const int32_t v_blk = static_cast<int32_t>(blockIdx.x) % blocks_per_head;
+  const int32_t h_k = h_v / (H_v / H_k);
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t sub_id = tid >> 3;
+  const int32_t sub_lane = tid & 7;
+  const int32_t v_row = v_blk * kVRowsPerBlock + sub_id;
+
+  float4 *s_row4 = reinterpret_cast<float4 *>(
+      state_s + (static_cast<size_t>(h_v) * kD + v_row) * kD);
+
+  float4 s0, s1, s2, s3;
+  if constexpr (WriteState) {
+    s0 = s_row4[sub_lane + 0];
+    s1 = s_row4[sub_lane + 8];
+    s2 = s_row4[sub_lane + 16];
+    s3 = s_row4[sub_lane + 24];
+  } else {
+    s0 = ld_global_cs_f4(s_row4 + sub_lane + 0);
+    s1 = ld_global_cs_f4(s_row4 + sub_lane + 8);
+    s2 = ld_global_cs_f4(s_row4 + sub_lane + 16);
+    s3 = ld_global_cs_f4(s_row4 + sub_lane + 24);
+  }
+
+  __shared__ float4 s_q[kChunkT][32];
+  __shared__ float4 s_k[kChunkT][32];
+  __shared__ float s_v[kChunkT][kVRowsPerBlock];
+  __shared__ float s_alpha[kChunkT];
+  __shared__ float s_beta[kChunkT];
+
+  for (int32_t t_base = 0; t_base < steps; t_base += kChunkT) {
+    const int32_t chunk = min(kChunkT, steps - t_base);
+
+    const int32_t total_f4 = chunk * 32;
+    for (int32_t idx = tid; idx < total_f4; idx += 64) {
+      const int32_t ct = idx >> 5;
+      const int32_t c4 = idx & 31;
+      const int32_t t = t_base + ct;
+      const size_t qk_base = (static_cast<size_t>(t) * H_k + h_k) * 32;
+      if constexpr (WriteOutput)
+        s_q[ct][c4] =
+            __ldg(reinterpret_cast<const float4 *>(q_f32) + qk_base + c4);
+      s_k[ct][c4] =
+          __ldg(reinterpret_cast<const float4 *>(k_f32) + qk_base + c4);
+    }
+    if (tid < chunk * kVRowsPerBlock) {
+      const int32_t ct = tid >> 3;
+      const int32_t vr_local = tid & 7;
+      s_v[ct][vr_local] =
+          __ldg(v_f32 + (static_cast<size_t>(t_base + ct) * H_v + h_v) * kD +
+                v_blk * kVRowsPerBlock + vr_local);
+    }
+    if (tid < chunk) {
+      const size_t ab_idx = static_cast<size_t>(t_base + tid) * H_v + h_v;
+      s_alpha[tid] = __ldg(alpha_f32 + ab_idx);
+      s_beta[tid] = __ldg(beta_f32 + ab_idx);
+    }
+    __syncthreads();
+
+    for (int32_t ct = 0; ct < chunk; ++ct) {
+      const float alpha = s_alpha[ct];
+      const float beta = s_beta[ct];
+
+      const float4 k0 = s_k[ct][sub_lane + 0];
+      const float4 k1 = s_k[ct][sub_lane + 8];
+      const float4 k2 = s_k[ct][sub_lane + 16];
+      const float4 k3 = s_k[ct][sub_lane + 24];
+
+      float dot_k = s0.x * k0.x + s0.y * k0.y + s0.z * k0.z + s0.w * k0.w;
+      dot_k = fmaf(s1.x, k1.x,
+                   fmaf(s1.y, k1.y, fmaf(s1.z, k1.z, fmaf(s1.w, k1.w, dot_k))));
+      dot_k = fmaf(s2.x, k2.x,
+                   fmaf(s2.y, k2.y, fmaf(s2.z, k2.z, fmaf(s2.w, k2.w, dot_k))));
+      dot_k = fmaf(s3.x, k3.x,
+                   fmaf(s3.y, k3.y, fmaf(s3.z, k3.z, fmaf(s3.w, k3.w, dot_k))));
+      dot_k += __shfl_xor_sync(0xFFFFFFFFu, dot_k, 4, 8);
+      dot_k += __shfl_xor_sync(0xFFFFFFFFu, dot_k, 2, 8);
+      dot_k += __shfl_xor_sync(0xFFFFFFFFu, dot_k, 1, 8);
+
+      const float delta = beta * (s_v[ct][sub_id] - alpha * dot_k);
+
+      s0.x = fmaf(alpha, s0.x, delta * k0.x);
+      s0.y = fmaf(alpha, s0.y, delta * k0.y);
+      s0.z = fmaf(alpha, s0.z, delta * k0.z);
+      s0.w = fmaf(alpha, s0.w, delta * k0.w);
+
+      s1.x = fmaf(alpha, s1.x, delta * k1.x);
+      s1.y = fmaf(alpha, s1.y, delta * k1.y);
+      s1.z = fmaf(alpha, s1.z, delta * k1.z);
+      s1.w = fmaf(alpha, s1.w, delta * k1.w);
+
+      s2.x = fmaf(alpha, s2.x, delta * k2.x);
+      s2.y = fmaf(alpha, s2.y, delta * k2.y);
+      s2.z = fmaf(alpha, s2.z, delta * k2.z);
+      s2.w = fmaf(alpha, s2.w, delta * k2.w);
+
+      s3.x = fmaf(alpha, s3.x, delta * k3.x);
+      s3.y = fmaf(alpha, s3.y, delta * k3.y);
+      s3.z = fmaf(alpha, s3.z, delta * k3.z);
+      s3.w = fmaf(alpha, s3.w, delta * k3.w);
+
+      if constexpr (WriteOutput) {
+        const float4 q0 = s_q[ct][sub_lane + 0];
+        const float4 q1 = s_q[ct][sub_lane + 8];
+        const float4 q2 = s_q[ct][sub_lane + 16];
+        const float4 q3 = s_q[ct][sub_lane + 24];
+
+        float dot_q = s0.x * q0.x + s0.y * q0.y + s0.z * q0.z + s0.w * q0.w;
+        dot_q =
+            fmaf(s1.x, q1.x,
+                 fmaf(s1.y, q1.y, fmaf(s1.z, q1.z, fmaf(s1.w, q1.w, dot_q))));
+        dot_q =
+            fmaf(s2.x, q2.x,
+                 fmaf(s2.y, q2.y, fmaf(s2.z, q2.z, fmaf(s2.w, q2.w, dot_q))));
+        dot_q =
+            fmaf(s3.x, q3.x,
+                 fmaf(s3.y, q3.y, fmaf(s3.z, q3.z, fmaf(s3.w, q3.w, dot_q))));
+        dot_q += __shfl_xor_sync(0xFFFFFFFFu, dot_q, 4, 8);
+        dot_q += __shfl_xor_sync(0xFFFFFFFFu, dot_q, 2, 8);
+        dot_q += __shfl_xor_sync(0xFFFFFFFFu, dot_q, 1, 8);
+
+        if (sub_lane == 0) {
+          o_f32[(static_cast<size_t>(t_base + ct) * H_v + h_v) * kD + v_row] =
+              dot_q;
+        }
+      }
+    }
+
+    if (t_base + kChunkT < steps) {
+      __syncthreads();
+    }
+  }
+
+  if constexpr (WriteState) {
+    s_row4[sub_lane + 0] = s0;
+    s_row4[sub_lane + 8] = s1;
+    s_row4[sub_lane + 16] = s2;
+    s_row4[sub_lane + 24] = s3;
+  }
+}
+
+// ============================================================================
 // Stage 2B: Chunk-32 Parallel WY-Representation GDN Prefill (BF16 Tensor Core)
 //   Uses ldmatrix.x4/x2 + cp.async.cg + mma.m16n8k16.f32.bf16 with XOR-swizzled
 //   SMEM and register-resident FP32 state S[32, 128] (0 SMEM bank conflicts!).
@@ -1599,6 +1956,97 @@ Status launch_gdn_rmsnorm_gated_quant(const float *o_f32,
     dispatch.template operator()<true>();
   } else {
     dispatch.template operator()<false>();
+  }
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status launch_gdn_conv_l2norm_gates_batch(
+    const __nv_bfloat16 *qkv_raw_packed, const __nv_bfloat16 *a_raw_packed,
+    const __nv_bfloat16 *b_raw_packed, const GdnBatchSlots &slots,
+    const __nv_bfloat16 *conv_w, const __nv_bfloat16 *conv_bias,
+    const float *A_log, const __nv_bfloat16 *dt_bias, int32_t tokens_per_slot,
+    const int32_t *d_commit_steps_arr, bool update_conv_state,
+    const GdnConfig &cfg, cudaStream_t stream) {
+  if (tokens_per_slot <= 0 || slots.batch_size <= 0)
+    return Status::ok();
+  if (slots.batch_size > kGdnMaxBatch || cfg.head_dim != 128 ||
+      cfg.conv_kernel_size != 4) {
+    return Status::error(-1, "Invalid batched GDN conv config");
+  }
+  const int32_t total_heads = 2 * cfg.num_k_heads + cfg.num_v_heads;
+  const int32_t D_qkv = total_heads * cfg.head_dim;
+  const int32_t qkv_stride =
+      (cfg.qkv_row_stride > 0) ? cfg.qkv_row_stride : D_qkv;
+  const int32_t ab_stride =
+      (cfg.ab_row_stride > 0) ? cfg.ab_row_stride : cfg.num_v_heads;
+  const int32_t t_chunk = update_conv_state ? tokens_per_slot : 1;
+  const int32_t num_t_chunks = (tokens_per_slot + t_chunk - 1) / t_chunk;
+  dim3 grid(static_cast<unsigned int>(total_heads),
+            static_cast<unsigned int>(num_t_chunks),
+            static_cast<unsigned int>(slots.batch_size));
+  if (!update_conv_state && t_chunk == 1 && cfg.num_k_heads == 8 &&
+      cfg.num_v_heads == 16) {
+    gdn_conv_l2norm_gates_batch_kernel<true><<<grid, 128, 0, stream>>>(
+        qkv_raw_packed, a_raw_packed, b_raw_packed, slots, conv_w, conv_bias,
+        A_log, dt_bias, tokens_per_slot, t_chunk, d_commit_steps_arr, false,
+        cfg.num_k_heads, cfg.num_v_heads, qkv_stride, ab_stride,
+        cfg.l2_norm_eps, cfg.q_scale);
+  } else {
+    gdn_conv_l2norm_gates_batch_kernel<false><<<grid, 128, 0, stream>>>(
+        qkv_raw_packed, a_raw_packed, b_raw_packed, slots, conv_w, conv_bias,
+        A_log, dt_bias, tokens_per_slot, t_chunk, d_commit_steps_arr,
+        update_conv_state, cfg.num_k_heads, cfg.num_v_heads, qkv_stride,
+        ab_stride, cfg.l2_norm_eps, cfg.q_scale);
+  }
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status launch_gdn_commit_conv_state_batch(const GdnBatchSlots &slots,
+                                          const int32_t *d_num_accept_arr,
+                                          const GdnConfig &cfg,
+                                          cudaStream_t stream) {
+  if (slots.batch_size <= 0)
+    return Status::ok();
+  if (slots.batch_size > kGdnMaxBatch)
+    return Status::error(-1, "Invalid batch_size in commit_conv_state_batch");
+  const int32_t D_qkv = (2 * cfg.num_k_heads + cfg.num_v_heads) * cfg.head_dim;
+  const int32_t qkv_stride =
+      (cfg.qkv_row_stride > 0) ? cfg.qkv_row_stride : D_qkv;
+  dim3 grid(static_cast<unsigned int>((D_qkv + 255) / 256),
+            static_cast<unsigned int>(slots.batch_size));
+  gdn_commit_conv_state_batch_kernel<<<grid, 256, 0, stream>>>(
+      slots, d_num_accept_arr, D_qkv, qkv_stride);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status launch_gdn_recurrence_batch(const GdnBatchSlots &slots,
+                                   int32_t tokens_per_slot,
+                                   const int32_t *d_num_steps_arr,
+                                   bool write_state, bool write_output,
+                                   const GdnConfig &cfg, cudaStream_t stream) {
+  if (tokens_per_slot <= 0 || slots.batch_size <= 0)
+    return Status::ok();
+  if (slots.batch_size > kGdnMaxBatch || cfg.head_dim != 128 ||
+      (cfg.num_v_heads % cfg.num_k_heads) != 0) {
+    return Status::error(-1, "Invalid batched GDN recurrence config");
+  }
+  dim3 grid(static_cast<unsigned int>(cfg.num_v_heads * (cfg.head_dim / 8)),
+            static_cast<unsigned int>(slots.batch_size));
+  if (write_state && write_output) {
+    gdn_recurrence_batch_kernel<true, true>
+        <<<grid, 64, 0, stream>>>(slots, tokens_per_slot, d_num_steps_arr,
+                                  cfg.num_k_heads, cfg.num_v_heads);
+  } else if (!write_state && write_output) {
+    gdn_recurrence_batch_kernel<false, true>
+        <<<grid, 64, 0, stream>>>(slots, tokens_per_slot, d_num_steps_arr,
+                                  cfg.num_k_heads, cfg.num_v_heads);
+  } else if (write_state && !write_output) {
+    gdn_recurrence_batch_kernel<true, false>
+        <<<grid, 64, 0, stream>>>(slots, tokens_per_slot, d_num_steps_arr,
+                                  cfg.num_k_heads, cfg.num_v_heads);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();

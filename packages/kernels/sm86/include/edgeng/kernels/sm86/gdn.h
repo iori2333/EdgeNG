@@ -99,4 +99,45 @@ Status launch_gdn_rmsnorm_gated_quant(const float *o_f32,
                                       int32_t num_tokens, const GdnConfig &cfg,
                                       cudaStream_t stream);
 
+// Batched multi-slot descriptor passed by value into fused B=1..4 kernels
+// (100% CUDA Graph capture safe with zero extra H2D pointer tables).
+constexpr int32_t kGdnMaxBatch = 4;
+
+struct GdnBatchSlots {
+  int32_t batch_size = 0;
+  __nv_bfloat16 *conv_state[kGdnMaxBatch] = {};
+  __nv_bfloat16 *qkv_raw_save[kGdnMaxBatch] = {}; // Optional [W, D_qkv] save
+  float *state_s[kGdnMaxBatch] = {};
+  float *q_f32[kGdnMaxBatch] = {};
+  float *k_f32[kGdnMaxBatch] = {};
+  float *v_f32[kGdnMaxBatch] = {};
+  float *alpha_f32[kGdnMaxBatch] = {};
+  float *beta_f32[kGdnMaxBatch] = {};
+  float *o_f32[kGdnMaxBatch] = {};
+};
+
+// Batched Stage 1 across B slots (grid.z = B). Also fuses strided QKV raw row
+// capture into `slots.qkv_raw_save[b]` when non-null (eliminates separate
+// copy).
+Status launch_gdn_conv_l2norm_gates_batch(
+    const __nv_bfloat16 *qkv_raw_packed, const __nv_bfloat16 *a_raw_packed,
+    const __nv_bfloat16 *b_raw_packed, const GdnBatchSlots &slots,
+    const __nv_bfloat16 *conv_w, const __nv_bfloat16 *conv_bias,
+    const float *A_log, const __nv_bfloat16 *dt_bias, int32_t tokens_per_slot,
+    const int32_t *d_commit_steps_arr, bool update_conv_state,
+    const GdnConfig &cfg, cudaStream_t stream);
+
+// Batched Stage 1 commit across B slots (grid.y = B).
+Status launch_gdn_commit_conv_state_batch(const GdnBatchSlots &slots,
+                                          const int32_t *d_num_accept_arr,
+                                          const GdnConfig &cfg,
+                                          cudaStream_t stream);
+
+// Batched Stage 2 recurrence across B slots (grid.y = B, 256*B CTAs).
+Status launch_gdn_recurrence_batch(const GdnBatchSlots &slots,
+                                   int32_t tokens_per_slot,
+                                   const int32_t *d_num_steps_arr,
+                                   bool write_state, bool write_output,
+                                   const GdnConfig &cfg, cudaStream_t stream);
+
 } // namespace edgeng::kernels::sm86

@@ -283,14 +283,22 @@ __global__ void __launch_bounds__(256, 4)
                          const float *__restrict__ k_comp_scale,
                          float *__restrict__ scores_out,
                          uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
-                         int32_t num_comp_blocks, int32_t hist_end) {
+                         int32_t num_comp_blocks, int32_t hist_end,
+                         const int32_t *__restrict__ d_kv_len_before = nullptr,
+                         int32_t local_keep_blocks = 0) {
   constexpr int32_t kSteps = 1; // 32 compressed blocks/CTA -> 4-8 blocks/SM!
+  if (d_kv_len_before != nullptr) {
+    num_comp_blocks = ((*d_kv_len_before + num_tokens) + 3) / 4;
+    hist_end = max(0, num_comp_blocks - local_keep_blocks);
+  }
+  const int32_t cta_blk_base = static_cast<int32_t>(blockIdx.x) * (32 * kSteps);
+  if (cta_blk_base >= num_comp_blocks)
+    return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..255
   const int32_t warp = tid >> 5;                         // 0..7
   const int32_t lane = tid & 31;                         // 0..31
   const int32_t sub_id = tid >> 3;                       // 0..31
   const int32_t sub_lane = tid & 7;                      // 0..7
-  const int32_t cta_blk_base = static_cast<int32_t>(blockIdx.x) * (32 * kSteps);
 
   // Preload all steps of k_comp_i8 (uint4/lane -> hides DRAM!).
   uint4 k16[kSteps];
@@ -465,17 +473,26 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
     const float *__restrict__ q_idx_w, const int8_t *__restrict__ k_comp_i8,
     const float *__restrict__ k_comp_scale, float *__restrict__ scores_out,
     uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
-    int32_t num_comp_blocks, int32_t hist_end) {
+    int32_t num_comp_blocks, int32_t hist_end,
+    const int32_t *__restrict__ d_kv_len_before = nullptr,
+    int32_t local_keep_blocks = 0) {
   constexpr int32_t kM = kMTiles * 16; // 16 (T<=4) or 32 (T=5..8)
   constexpr int32_t kN = 64;           // 64 compressed blocks/CTA
   constexpr int32_t kK = 128;
+
+  if (d_kv_len_before != nullptr) {
+    num_comp_blocks = ((*d_kv_len_before + num_tokens) + 3) / 4;
+    hist_end = max(0, num_comp_blocks - local_keep_blocks);
+  }
+  const int32_t blk_base = static_cast<int32_t>(blockIdx.x) * kN;
+  if (blk_base >= num_comp_blocks)
+    return;
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..127
   const int32_t warp_id = tid >> 5;                      // 0..3
   const int32_t lane = tid & 31;
   const int32_t group_id = lane >> 2; // 0..7
   const int32_t tid_g = lane & 3;     // 0..3
-  const int32_t blk_base = static_cast<int32_t>(blockIdx.x) * kN;
 
   __shared__ alignas(16) int8_t s_Q[kM * kK]; // 2..4 KB (swizzle c ^ (r & 7))
   __shared__ alignas(16) int8_t s_K[kN * kK]; // 8 KB    (swizzle c ^ (r & 7))
@@ -935,13 +952,17 @@ __global__ void __launch_bounds__(256, 4) indexer_collect_multi_sm_kernel(
 //   - 16-way private per-warp SMEM histogram (0 inter-warp atomic contention!),
 //     parallel 2-sync 256-bin suffix scan, and single-pass warp-ballot collect!
 template <int32_t kMaxVec4>
-__global__ void __launch_bounds__(512, 1)
-    indexer_topk_hist_kernel(const float *__restrict__ scores,
-                             int32_t *__restrict__ selected_out,
-                             int32_t num_comp_blocks, int32_t top_k_blocks,
-                             int32_t local_keep_blocks) {
+__global__ void __launch_bounds__(512, 1) indexer_topk_hist_kernel(
+    const float *__restrict__ scores, int32_t *__restrict__ selected_out,
+    int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
+    const int32_t *__restrict__ d_kv_len_before = nullptr,
+    int32_t num_tokens = 0) {
   constexpr int32_t kThreads = 512;
   constexpr int32_t kWarps = 16;
+
+  if (d_kv_len_before != nullptr) {
+    num_comp_blocks = ((*d_kv_len_before + num_tokens) + 3) / 4;
+  }
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..511
@@ -1288,12 +1309,17 @@ __global__ void __launch_bounds__(kMTiles * 128, (kMTiles <= 2) ? 2 : 1)
         int32_t num_selected_blocks, int32_t kv_len, int32_t num_tokens,
         int32_t num_splits, int32_t H_q, int32_t H_kv, float sm_scale,
         __half *__restrict__ split_o_f16, float *__restrict__ split_m,
-        float *__restrict__ split_l) {
+        float *__restrict__ split_l,
+        const int32_t *__restrict__ d_kv_len_before = nullptr) {
   constexpr int32_t kBr = kMTiles * 16;
   constexpr int32_t kBc = 32;
   constexpr int32_t kD = 256;
   constexpr int32_t kThreads = kMTiles * 128;
   constexpr float kLog2e = 1.4426950408889634074f;
+
+  if (d_kv_len_before != nullptr) {
+    kv_len = *d_kv_len_before + num_tokens;
+  }
 
   const int32_t split_id = static_cast<int32_t>(blockIdx.x);
   const int32_t tok_base = PerTokenGrid ? static_cast<int32_t>(blockIdx.y) : 0;
@@ -2604,7 +2630,7 @@ Status launch_indexer_topk_blocks(
     const int8_t *k_comp_i8, const float *k_comp_scale, int32_t num_tokens,
     int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
     SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
-    bool shared_across_tokens) {
+    bool shared_across_tokens, const int32_t *d_kv_len_before) {
   if (num_tokens <= 0 || num_comp_blocks <= 0)
     return Status::ok();
   if (cfg.indexer_n_heads != 4 || cfg.indexer_head_dim != 128) {
@@ -2620,8 +2646,8 @@ Status launch_indexer_topk_blocks(
   const int32_t hist_end = std::max(0, num_comp_blocks - keep_local);
   const int32_t hist_k = std::max(0, top_k_blocks - keep_local);
   const bool use_multi_sm =
-      (ws.idx_scratch != nullptr && num_comp_blocks > top_k_blocks &&
-       hist_k > 0 && hist_end > 8192);
+      (d_kv_len_before == nullptr && ws.idx_scratch != nullptr &&
+       num_comp_blocks > top_k_blocks && hist_k > 0 && hist_end > 8192);
 
   uint32_t *score_scratch = use_multi_sm ? ws.idx_scratch : nullptr;
   if (num_tokens <= 8 && num_tokens >= 2) {
@@ -2631,25 +2657,25 @@ Status launch_indexer_topk_blocks(
       if (num_tokens <= 4) {
         indexer_score_tc_kernel<true, 1><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
-            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
-            hist_end);
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
+            d_kv_len_before, keep_local);
       } else {
         indexer_score_tc_kernel<true, 2><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
-            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
-            hist_end);
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
+            d_kv_len_before, keep_local);
       }
     } else {
       if (num_tokens <= 4) {
         indexer_score_tc_kernel<false, 1><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
-            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
-            hist_end);
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
+            d_kv_len_before, keep_local);
       } else {
         indexer_score_tc_kernel<false, 2><<<tc_blocks, 128, 0, stream>>>(
             q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
-            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks,
-            hist_end);
+            ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
+            d_kv_len_before, keep_local);
       }
     }
   } else {
@@ -2657,11 +2683,13 @@ Status launch_indexer_topk_blocks(
     if (shared_union) {
       indexer_score_kernel<true><<<sblocks, 256, 0, stream>>>(
           q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
-          ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end);
+          ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
+          d_kv_len_before, keep_local);
     } else {
       indexer_score_kernel<false><<<sblocks, 256, 0, stream>>>(
           q_idx_i8, q_idx_scales, q_idx_w, k_comp_i8, k_comp_scale,
-          ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end);
+          ws.idx_scores, score_scratch, num_tokens, num_comp_blocks, hist_end,
+          d_kv_len_before, keep_local);
     }
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
@@ -2687,15 +2715,15 @@ Status launch_indexer_topk_blocks(
   if (hist_end <= 8192) {
     indexer_topk_hist_kernel<4><<<out_rows, 512, 0, stream>>>(
         ws.idx_scores, ws.selected_blocks, num_comp_blocks, top_k_blocks,
-        local_keep_blocks);
+        local_keep_blocks, d_kv_len_before, num_tokens);
   } else if (hist_end <= 32768) {
     indexer_topk_hist_kernel<16><<<out_rows, 512, 0, stream>>>(
         ws.idx_scores, ws.selected_blocks, num_comp_blocks, top_k_blocks,
-        local_keep_blocks);
+        local_keep_blocks, d_kv_len_before, num_tokens);
   } else {
     indexer_topk_hist_kernel<0><<<out_rows, 512, 0, stream>>>(
         ws.idx_scores, ws.selected_blocks, num_comp_blocks, top_k_blocks,
-        local_keep_blocks);
+        local_keep_blocks, d_kv_len_before, num_tokens);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
@@ -2707,7 +2735,8 @@ Status launch_int8_kv_flash_decode(
     const int32_t *selected_blocks, int32_t num_selected_blocks,
     int32_t num_tokens, __nv_bfloat16 *out_bf16, int8_t *out_int8,
     float *out_scales, SparseAttnWorkspace &ws, const SparseAttnConfig &cfg,
-    cudaStream_t stream, bool shared_selected_blocks) {
+    cudaStream_t stream, bool shared_selected_blocks,
+    const int32_t *d_kv_len_before) {
   if (num_tokens <= 0 || kv_len <= 0)
     return Status::ok();
   if (cfg.head_dim != 256 || (cfg.num_q_heads / cfg.num_kv_heads) != 8) {
@@ -2741,32 +2770,36 @@ Status launch_int8_kv_flash_decode(
       const int32_t nsb = kSp ? num_selected_blocks : 0;
       if (m_tiles == 1) {
         int8_kv_flash_decode_tc_split_kernel<kSp, false, 1>
-            <<<grid, 128, 0, stream>>>(
-                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
-                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
-                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
-                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+            <<<grid, 128, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
+                                       kv.v_cache, kv.v_scales, page_table, sb,
+                                       nsb, kv_len, num_tokens, num_splits,
+                                       cfg.num_q_heads, cfg.num_kv_heads,
+                                       cfg.softmax_scale, split_o_f16,
+                                       ws.split_m, ws.split_l, d_kv_len_before);
       } else if (m_tiles == 2) {
         int8_kv_flash_decode_tc_split_kernel<kSp, false, 2>
-            <<<grid, 256, 0, stream>>>(
-                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
-                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
-                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
-                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+            <<<grid, 256, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
+                                       kv.v_cache, kv.v_scales, page_table, sb,
+                                       nsb, kv_len, num_tokens, num_splits,
+                                       cfg.num_q_heads, cfg.num_kv_heads,
+                                       cfg.softmax_scale, split_o_f16,
+                                       ws.split_m, ws.split_l, d_kv_len_before);
       } else if (m_tiles == 3) {
         int8_kv_flash_decode_tc_split_kernel<kSp, false, 3>
-            <<<grid, 384, 0, stream>>>(
-                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
-                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
-                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
-                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+            <<<grid, 384, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
+                                       kv.v_cache, kv.v_scales, page_table, sb,
+                                       nsb, kv_len, num_tokens, num_splits,
+                                       cfg.num_q_heads, cfg.num_kv_heads,
+                                       cfg.softmax_scale, split_o_f16,
+                                       ws.split_m, ws.split_l, d_kv_len_before);
       } else {
         int8_kv_flash_decode_tc_split_kernel<kSp, false, 4>
-            <<<grid, 512, 0, stream>>>(
-                q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache,
-                kv.v_scales, page_table, sb, nsb, kv_len, num_tokens,
-                num_splits, cfg.num_q_heads, cfg.num_kv_heads,
-                cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+            <<<grid, 512, 0, stream>>>(q_i8, q_scales, kv.k_cache, kv.k_scales,
+                                       kv.v_cache, kv.v_scales, page_table, sb,
+                                       nsb, kv_len, num_tokens, num_splits,
+                                       cfg.num_q_heads, cfg.num_kv_heads,
+                                       cfg.softmax_scale, split_o_f16,
+                                       ws.split_m, ws.split_l, d_kv_len_before);
       }
     };
     if (is_sparse) {
@@ -2792,14 +2825,15 @@ Status launch_int8_kv_flash_decode(
               q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
               page_table, selected_blocks, num_selected_blocks, kv_len,
               num_tokens, num_splits, cfg.num_q_heads, cfg.num_kv_heads,
-              cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l);
+              cfg.softmax_scale, split_o_f16, ws.split_m, ws.split_l,
+              d_kv_len_before);
     } else {
       int8_kv_flash_decode_tc_split_kernel<false, true, 1>
           <<<grid, 128, 0, stream>>>(
               q_i8, q_scales, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
               page_table, nullptr, 0, kv_len, num_tokens, num_splits,
               cfg.num_q_heads, cfg.num_kv_heads, cfg.softmax_scale, split_o_f16,
-              ws.split_m, ws.split_l);
+              ws.split_m, ws.split_l, d_kv_len_before);
     }
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());

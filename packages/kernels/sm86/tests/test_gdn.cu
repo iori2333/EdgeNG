@@ -371,6 +371,204 @@ void test_gdn_scenario(const char *name, int32_t T, int32_t accept_steps,
   cudaFree(ws.o_f32);
 }
 
+void test_gdn_batch_slots() {
+  constexpr int32_t B = 4;
+  constexpr int32_t W = 2;
+  GdnConfig cfg;
+  const int32_t H_k = cfg.num_k_heads;
+  const int32_t H_v = cfg.num_v_heads;
+  const int32_t D = cfg.head_dim;
+  const int32_t D_qkv = (2 * H_k + H_v) * D;
+  const int32_t qkvzab_dim = D_qkv + H_v * D + 2 * H_v;
+  cfg.qkv_row_stride = qkvzab_dim;
+  cfg.ab_row_stride = qkvzab_dim;
+
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+  std::vector<__nv_bfloat16> h_proj(B * W * qkvzab_dim), h_cw(D_qkv * 4),
+      h_dt(H_v);
+  std::vector<float> h_A(H_v);
+  for (auto &v : h_proj)
+    v = __float2bfloat16(dist(rng));
+  for (auto &v : h_cw)
+    v = __float2bfloat16(dist(rng));
+  for (auto &v : h_dt)
+    v = __float2bfloat16(dist(rng));
+  for (auto &v : h_A)
+    v = dist(rng) - 1.0f;
+
+  __nv_bfloat16 *d_proj, *d_cw, *d_dt;
+  float *d_A;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_proj, h_proj.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_cw, h_cw.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_dt, h_dt.size() * 2));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_A, h_A.size() * 4));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_proj, h_proj.data(), h_proj.size() * 2,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * 2, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_dt, h_dt.data(), h_dt.size() * 2, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_A, h_A.data(), h_A.size() * 4, cudaMemcpyHostToDevice));
+
+  const int32_t h_acc[B] = {1, 2, 1, 2};
+  int32_t *d_acc;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_acc, B * sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_acc, h_acc, B * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+  GdnBatchSlots batch_slots;
+  batch_slots.batch_size = B;
+  float *d_S_ref[B];
+  __nv_bfloat16 *d_cs_ref[B];
+  float *d_o_ref;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_o_ref, B * W * H_v * D * 4));
+
+  for (int b = 0; b < B; ++b) {
+    std::vector<float> h_S(H_v * D * D);
+    std::vector<__nv_bfloat16> h_cs(D_qkv * 3);
+    for (auto &v : h_S)
+      v = dist(rng) * 0.25f;
+    for (auto &v : h_cs)
+      v = __float2bfloat16(dist(rng));
+
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.state_s[b], h_S.size() * 4));
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_S_ref[b], h_S.size() * 4));
+    EDGENG_CUDA_ABORT(cudaMemcpy(batch_slots.state_s[b], h_S.data(),
+                                 h_S.size() * 4, cudaMemcpyHostToDevice));
+    EDGENG_CUDA_ABORT(cudaMemcpy(d_S_ref[b], h_S.data(), h_S.size() * 4,
+                                 cudaMemcpyHostToDevice));
+
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.conv_state[b], h_cs.size() * 2));
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_cs_ref[b], h_cs.size() * 2));
+    EDGENG_CUDA_ABORT(cudaMemcpy(batch_slots.conv_state[b], h_cs.data(),
+                                 h_cs.size() * 2, cudaMemcpyHostToDevice));
+    EDGENG_CUDA_ABORT(cudaMemcpy(d_cs_ref[b], h_cs.data(), h_cs.size() * 2,
+                                 cudaMemcpyHostToDevice));
+
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.qkv_raw_save[b], W * D_qkv * 2));
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.q_f32[b], W * H_k * D * 4));
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.k_f32[b], W * H_k * D * 4));
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.v_f32[b], W * H_v * D * 4));
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.alpha_f32[b], W * H_v * 4));
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.beta_f32[b], W * H_v * 4));
+    EDGENG_CUDA_ABORT(cudaMalloc(&batch_slots.o_f32[b], W * H_v * D * 4));
+  }
+
+  const int32_t a_off = D_qkv + H_v * D;
+  const int32_t b_off = a_off + H_v;
+  // 1. Batched Verify -> Batched Fast Commit
+  check(launch_gdn_conv_l2norm_gates_batch(
+            d_proj, d_proj + a_off, d_proj + b_off, batch_slots, d_cw, nullptr,
+            d_A, d_dt, W, nullptr, false, cfg, nullptr)
+            .is_ok(),
+        "batch conv verify");
+  check(launch_gdn_recurrence_batch(batch_slots, W, nullptr, false, true, cfg,
+                                    nullptr)
+            .is_ok(),
+        "batch rec verify");
+  GdnConfig commit_cfg = cfg;
+  commit_cfg.qkv_row_stride = D_qkv;
+  check(launch_gdn_commit_conv_state_batch(batch_slots, d_acc, commit_cfg,
+                                           nullptr)
+            .is_ok(),
+        "batch commit conv");
+  check(launch_gdn_recurrence_batch(batch_slots, W, d_acc, true, false,
+                                    commit_cfg, nullptr)
+            .is_ok(),
+        "batch commit rec");
+
+  // 2. Single-slot reference per slot
+  GdnWorkspace rws{};
+  EDGENG_CUDA_ABORT(cudaMalloc(&rws.q_f32, W * H_k * D * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&rws.k_f32, W * H_k * D * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&rws.v_f32, W * H_v * D * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&rws.alpha_f32, W * H_v * 4));
+  EDGENG_CUDA_ABORT(cudaMalloc(&rws.beta_f32, W * H_v * 4));
+
+  for (int b = 0; b < B; ++b) {
+    rws.o_f32 = d_o_ref + b * W * H_v * D;
+    const __nv_bfloat16 *pb = d_proj + b * W * qkvzab_dim;
+    check(launch_gdn_conv_l2norm_gates(pb, pb + a_off, pb + b_off, d_cs_ref[b],
+                                       d_cw, nullptr, d_A, d_dt, rws, W,
+                                       nullptr, false, cfg, nullptr)
+              .is_ok(),
+          "ref conv");
+    check(launch_gdn_recurrence(rws, d_S_ref[b], W, nullptr, false, true, cfg,
+                                nullptr)
+              .is_ok(),
+          "ref rec verify");
+    check(launch_gdn_commit_conv_state(pb, d_cs_ref[b], d_acc + b, cfg, nullptr)
+              .is_ok(),
+          "ref commit conv");
+    check(launch_gdn_recurrence(rws, d_S_ref[b], W, d_acc + b, true, false, cfg,
+                                nullptr)
+              .is_ok(),
+          "ref commit rec");
+  }
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+
+  float max_o_diff = 0.0f, max_s_diff = 0.0f;
+  int conv_mismatches = 0;
+  std::vector<float> got_o(W * H_v * D), ref_o(W * H_v * D), got_s(H_v * D * D),
+      ref_s(H_v * D * D);
+  std::vector<uint16_t> got_c(D_qkv * 3), ref_c(D_qkv * 3);
+  for (int b = 0; b < B; ++b) {
+    EDGENG_CUDA_ABORT(cudaMemcpy(got_o.data(), batch_slots.o_f32[b],
+                                 got_o.size() * 4, cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(cudaMemcpy(ref_o.data(), d_o_ref + b * W * H_v * D,
+                                 ref_o.size() * 4, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < got_o.size(); ++i)
+      max_o_diff = std::max(max_o_diff, std::fabs(got_o[i] - ref_o[i]));
+
+    EDGENG_CUDA_ABORT(cudaMemcpy(got_s.data(), batch_slots.state_s[b],
+                                 got_s.size() * 4, cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(cudaMemcpy(ref_s.data(), d_S_ref[b], ref_s.size() * 4,
+                                 cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < got_s.size(); ++i)
+      max_s_diff = std::max(max_s_diff, std::fabs(got_s[i] - ref_s[i]));
+
+    EDGENG_CUDA_ABORT(cudaMemcpy(got_c.data(), batch_slots.conv_state[b],
+                                 got_c.size() * 2, cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(cudaMemcpy(ref_c.data(), d_cs_ref[b], ref_c.size() * 2,
+                                 cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < got_c.size(); ++i)
+      if (got_c[i] != ref_c[i])
+        ++conv_mismatches;
+  }
+  std::printf("[GDN Batch B=4 W=2 Verify->Commit] max_o_diff=%.3e "
+              "max_s_diff=%.3e conv_mismatches=%d\n",
+              max_o_diff, max_s_diff, conv_mismatches);
+  check(max_o_diff == 0.0f && max_s_diff == 0.0f && conv_mismatches == 0,
+        "Batched GDN must match single-slot reference bit-exact");
+
+  for (int b = 0; b < B; ++b) {
+    cudaFree(batch_slots.state_s[b]);
+    cudaFree(d_S_ref[b]);
+    cudaFree(batch_slots.conv_state[b]);
+    cudaFree(d_cs_ref[b]);
+    cudaFree(batch_slots.qkv_raw_save[b]);
+    cudaFree(batch_slots.q_f32[b]);
+    cudaFree(batch_slots.k_f32[b]);
+    cudaFree(batch_slots.v_f32[b]);
+    cudaFree(batch_slots.alpha_f32[b]);
+    cudaFree(batch_slots.beta_f32[b]);
+    cudaFree(batch_slots.o_f32[b]);
+  }
+  cudaFree(d_o_ref);
+  cudaFree(rws.q_f32);
+  cudaFree(rws.k_f32);
+  cudaFree(rws.v_f32);
+  cudaFree(rws.alpha_f32);
+  cudaFree(rws.beta_f32);
+  cudaFree(d_proj);
+  cudaFree(d_cw);
+  cudaFree(d_dt);
+  cudaFree(d_A);
+  cudaFree(d_acc);
+}
+
 } // namespace
 
 int main() {
@@ -380,6 +578,7 @@ int main() {
   test_gdn_scenario("Short chunk T=7 (UpdateAll)", 7, 7, false);
   test_gdn_scenario("Prefill T=128 (Chunk32 TC)", 128, 128, false);
   test_gdn_scenario("Prefill T=107 (PartialChk)", 107, 107, false);
+  test_gdn_batch_slots();
   std::printf("test_gdn ALL PASSED\n");
   return 0;
 }

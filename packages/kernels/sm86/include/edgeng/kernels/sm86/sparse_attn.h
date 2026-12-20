@@ -104,7 +104,8 @@ Status launch_indexer_topk_blocks(
     const int8_t *k_comp_i8, const float *k_comp_scale, int32_t num_tokens,
     int32_t num_comp_blocks, int32_t top_k_blocks, int32_t local_keep_blocks,
     SparseAttnWorkspace &ws, const SparseAttnConfig &cfg, cudaStream_t stream,
-    bool shared_across_tokens = false);
+    bool shared_across_tokens = false,
+    const int32_t *d_kv_len_before = nullptr);
 
 // Stage 3A (Decode T=1 & MTP Verify T=2..8): Split-KV Dual-INT8 TC
 // FlashDecoding with GQA 8:1 KV-share + Fused Sigmoid Output Gate + Optional
@@ -126,7 +127,8 @@ Status launch_int8_kv_flash_decode(
     const int32_t *selected_blocks, int32_t num_selected_blocks,
     int32_t num_tokens, __nv_bfloat16 *out_bf16, int8_t *out_int8,
     float *out_scales, SparseAttnWorkspace &ws, const SparseAttnConfig &cfg,
-    cudaStream_t stream, bool shared_selected_blocks = false);
+    cudaStream_t stream, bool shared_selected_blocks = false,
+    const int32_t *d_kv_len_before = nullptr);
 
 // Stage 3B (Prefill T >= 16): Causal FlashAttention-2 with sm_86 INT8 Tensor
 // Core QK^T (mma.m16n8k32.s32.s8, 238 TOPS!) + BF16 TC PV + Fused Sigmoid Gate.

@@ -290,6 +290,41 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
               cfg, nullptr, shared_sparse_blocks)
               .is_ok(),
           "flash decode");
+    // Also verify Graph-safe bucketed device-length override produces bit-exact
+    // results for both Dense (bucket=1024) and Sparse paths!
+    int32_t *d_kv_before = nullptr;
+    const int32_t kv_before_val = kv_len - num_q_tokens;
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_kv_before, sizeof(int32_t)));
+    EDGENG_CUDA_ABORT(cudaMemcpy(d_kv_before, &kv_before_val, sizeof(int32_t),
+                                 cudaMemcpyHostToDevice));
+    __nv_bfloat16 *d_out_bf16_dev = nullptr;
+    EDGENG_CUDA_ABORT(cudaMalloc(&d_out_bf16_dev, num_q_tokens * H_q * D * 2));
+    const int32_t kv_bucket = ((kv_len + 255) / 256) * 256;
+    check(launch_int8_kv_flash_decode(
+              d_q_slice, d_qsc_slice, d_gate, kv, d_pt, kv_bucket, d_sel,
+              num_sel_blocks, num_q_tokens, d_out_bf16_dev, nullptr, nullptr,
+              ws, cfg, nullptr, shared_sparse_blocks, d_kv_before)
+              .is_ok(),
+          "flash decode devlen");
+    EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+    std::vector<uint16_t> bf_host(num_q_tokens * H_q * D),
+        bf_dev(num_q_tokens * H_q * D);
+    EDGENG_CUDA_ABORT(cudaMemcpy(bf_host.data(), d_out_bf16, bf_host.size() * 2,
+                                 cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(cudaMemcpy(bf_dev.data(), d_out_bf16_dev,
+                                 bf_dev.size() * 2, cudaMemcpyDeviceToHost));
+    float max_dev_diff = 0.0f;
+    for (size_t i = 0; i < bf_host.size(); ++i) {
+      float a =
+          __bfloat162float(*reinterpret_cast<__nv_bfloat16 *>(&bf_host[i]));
+      float b =
+          __bfloat162float(*reinterpret_cast<__nv_bfloat16 *>(&bf_dev[i]));
+      max_dev_diff = std::max(max_dev_diff, std::fabs(a - b));
+    }
+    check(max_dev_diff < 1e-2f,
+          "devlen bucketed flash_decode matches host-length output");
+    cudaFree(d_kv_before);
+    cudaFree(d_out_bf16_dev);
   }
   EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
 

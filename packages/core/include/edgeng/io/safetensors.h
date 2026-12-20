@@ -127,6 +127,8 @@ public:
   size_t num_shards() const { return shards_.size(); }
   size_t num_tensors() const { return index_.size(); }
   void advise_dontneed_all() const;
+  void
+  advise_dontneed_except(const std::vector<std::string> &keep_substrings) const;
 
 private:
   std::vector<std::unique_ptr<SafetensorsFile>> shards_;

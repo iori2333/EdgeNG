@@ -564,4 +564,25 @@ void SafetensorsArchive::advise_dontneed_all() const {
   }
 }
 
+void SafetensorsArchive::advise_dontneed_except(
+    const std::vector<std::string> &keep_substrings) const {
+  for (const auto &sh : shards_) {
+    if (!sh)
+      continue;
+    bool keep = false;
+    for (const auto &kv : sh->tensors()) {
+      for (const auto &sub : keep_substrings) {
+        if (!sub.empty() && kv.first.find(sub) != std::string::npos) {
+          keep = true;
+          break;
+        }
+      }
+      if (keep)
+        break;
+    }
+    if (!keep)
+      sh->advise_dontneed();
+  }
+}
+
 } // namespace edgeng

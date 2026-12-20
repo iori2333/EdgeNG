@@ -70,7 +70,7 @@ struct TokenEvent {
 };
 
 struct ServingEngineConfig {
-  std::string model_type = "qwen4_moe";
+  std::string model_type;
   std::string model_dir;
   std::vector<int> device_ids = {0, 1};
   int32_t max_seq_len = 65536;

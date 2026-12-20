@@ -123,10 +123,12 @@ class NativeAsyncEngine:
         model_dir: str,
         device_ids: list[int] | None = None,
         max_seq_len: int = 65536,
+        max_batch_size: int = 4,
         max_mtp_k: int = 3,
         use_cuda_graph: bool = True,
         enable_mtp: bool = True,
         enable_vision: bool = True,
+        enable_prefix_cache: bool = True,
         prefault_host_tables: bool = True,
         force_fp32_gdn_verify: bool = False,
         plugin_so_path: str = "",
@@ -138,10 +140,12 @@ class NativeAsyncEngine:
         self._cfg.model_dir = model_dir
         self._cfg.device_ids = list(device_ids) if device_ids is not None else [0, 1]
         self._cfg.max_seq_len = max_seq_len
+        self._cfg.max_batch_size = max_batch_size
         self._cfg.max_mtp_k = max_mtp_k
         self._cfg.use_cuda_graph = use_cuda_graph
         self._cfg.enable_mtp = enable_mtp
         self._cfg.enable_vision = enable_vision
+        self._cfg.enable_prefix_cache = enable_prefix_cache
         self._cfg.prefault_host_tables = prefault_host_tables
         self._cfg.force_fp32_gdn_verify = force_fp32_gdn_verify
         self._plugin_so_path = plugin_so_path or find_model_plugin_so(model_type)
@@ -254,10 +258,15 @@ class NativeAsyncEngine:
         m = self._engine.metrics()
         prop = int(m.total_draft_proposed)
         acc = int(m.total_draft_accepted)
+        ptoks = int(m.total_prompt_tokens)
+        ctoks = int(m.total_cached_tokens)
         return {
             "ready": True,
             "requests_completed": int(m.requests_completed),
-            "total_prompt_tokens": int(m.total_prompt_tokens),
+            "total_prompt_tokens": ptoks,
+            "total_cached_tokens": ctoks,
+            "prefix_cache_hits": int(m.prefix_cache_hits),
+            "prefix_cache_token_rate": round((ctoks / ptoks) if ptoks > 0 else 0.0, 4),
             "total_generated_tokens": int(m.total_generated_tokens),
             "total_draft_proposed": prop,
             "total_draft_accepted": acc,
@@ -268,4 +277,5 @@ class NativeAsyncEngine:
             "weight_bytes_gpu1": int(m.weight_bytes_gpu1),
             "mtp_enabled": bool(m.mtp_enabled),
             "vision_enabled": bool(m.vision_enabled),
+            "prefix_cache_enabled": bool(m.prefix_cache_enabled),
         }

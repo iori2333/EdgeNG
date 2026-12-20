@@ -81,10 +81,13 @@ NB_MODULE(_edgeng_ext, m) {
       .def_rw("model_dir", &edgeng::ServingEngineConfig::model_dir)
       .def_rw("device_ids", &edgeng::ServingEngineConfig::device_ids)
       .def_rw("max_seq_len", &edgeng::ServingEngineConfig::max_seq_len)
+      .def_rw("max_batch_size", &edgeng::ServingEngineConfig::max_batch_size)
       .def_rw("max_mtp_k", &edgeng::ServingEngineConfig::max_mtp_k)
       .def_rw("use_cuda_graph", &edgeng::ServingEngineConfig::use_cuda_graph)
       .def_rw("enable_mtp", &edgeng::ServingEngineConfig::enable_mtp)
       .def_rw("enable_vision", &edgeng::ServingEngineConfig::enable_vision)
+      .def_rw("enable_prefix_cache",
+              &edgeng::ServingEngineConfig::enable_prefix_cache)
       .def_rw("prefault_host_tables",
               &edgeng::ServingEngineConfig::prefault_host_tables)
       .def_rw("force_fp32_gdn_verify",
@@ -95,6 +98,9 @@ NB_MODULE(_edgeng_ext, m) {
       .def_ro("requests_completed", &edgeng::ServingMetrics::requests_completed)
       .def_ro("total_prompt_tokens",
               &edgeng::ServingMetrics::total_prompt_tokens)
+      .def_ro("total_cached_tokens",
+              &edgeng::ServingMetrics::total_cached_tokens)
+      .def_ro("prefix_cache_hits", &edgeng::ServingMetrics::prefix_cache_hits)
       .def_ro("total_generated_tokens",
               &edgeng::ServingMetrics::total_generated_tokens)
       .def_ro("total_draft_proposed",
@@ -106,7 +112,9 @@ NB_MODULE(_edgeng_ext, m) {
       .def_ro("weight_bytes_gpu0", &edgeng::ServingMetrics::weight_bytes_gpu0)
       .def_ro("weight_bytes_gpu1", &edgeng::ServingMetrics::weight_bytes_gpu1)
       .def_ro("mtp_enabled", &edgeng::ServingMetrics::mtp_enabled)
-      .def_ro("vision_enabled", &edgeng::ServingMetrics::vision_enabled);
+      .def_ro("vision_enabled", &edgeng::ServingMetrics::vision_enabled)
+      .def_ro("prefix_cache_enabled",
+              &edgeng::ServingMetrics::prefix_cache_enabled);
 
   nb::class_<edgeng::AsyncServingEngine>(m, "Engine")
       .def(nb::init<>())

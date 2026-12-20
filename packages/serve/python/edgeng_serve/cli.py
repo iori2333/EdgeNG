@@ -22,9 +22,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--devices", default="0,1", help="Comma-separated CUDA device IDs")
     p.add_argument("--max-seq-len", type=int, default=65536)
+    p.add_argument("--max-batch-size", type=int, default=4)
     p.add_argument("--mtp-k", type=int, default=3)
     p.add_argument("--no-mtp", action="store_true")
     p.add_argument("--no-vision", action="store_true")
+    p.add_argument("--no-prefix-cache", action="store_true")
     p.add_argument("--no-cuda-graph", action="store_true")
     p.add_argument("--no-prefault", action="store_true")
     p.add_argument("--force-fp32-gdn-verify", action="store_true")
@@ -51,10 +53,12 @@ def main(argv: list[str] | None = None) -> None:
         model_dir=model_dir,
         device_ids=device_ids,
         max_seq_len=args.max_seq_len,
+        max_batch_size=args.max_batch_size,
         max_mtp_k=args.mtp_k,
         use_cuda_graph=not args.no_cuda_graph,
         enable_mtp=not args.no_mtp,
         enable_vision=not args.no_vision,
+        enable_prefix_cache=not args.no_prefix_cache,
         prefault_host_tables=not args.no_prefault,
         force_fp32_gdn_verify=args.force_fp32_gdn_verify,
         plugin_so_path=args.plugin_so,

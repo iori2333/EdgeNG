@@ -76,7 +76,8 @@ async def run_canonical_stream(
         async for ev in stream:
             if ev.prompt_tokens > 0:
                 prompt_tokens = ev.prompt_tokens
-            cached_tokens = ev.cached_tokens
+            if ev.cached_tokens > 0:
+                cached_tokens = ev.cached_tokens
             completion_tokens = ev.completion_tokens
 
             if ev.token_ids:

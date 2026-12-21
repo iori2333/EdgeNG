@@ -277,21 +277,16 @@ Status DFlash2HostCodebooks::load(const SafetensorsArchive &archive,
         -1, "Missing or invalid DFlash2 candidate_selector codebooks");
   }
 
-  const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
-  EDGENG_TRY(h_pred_.allocate(elems, flags));
-  EDGENG_TRY(h_succ_.allocate(elems, flags));
-  std::memcpy(h_pred_.data(), tp->data, bytes);
-  std::memcpy(h_succ_.data(), ts->data, bytes);
-  EDGENG_CUDA_CHECK(cudaHostGetDevicePointer(&d_pred_uva_, h_pred_.data(), 0));
-  EDGENG_CUDA_CHECK(cudaHostGetDevicePointer(&d_succ_uva_, h_succ_.data(), 0));
+  EDGENG_TRY(pred_.allocate(elems));
+  EDGENG_TRY(succ_.allocate(elems));
+  std::memcpy(pred_.host_data(), tp->data, bytes);
+  std::memcpy(succ_.host_data(), ts->data, bytes);
   return Status::ok();
 }
 
 void DFlash2HostCodebooks::release() {
-  h_pred_.reset();
-  h_succ_.reset();
-  d_pred_uva_ = nullptr;
-  d_succ_uva_ = nullptr;
+  pred_.reset();
+  succ_.reset();
 }
 
 size_t dflash2_slot_kv_bytes(const DFlash2Config &cfg, int32_t world_size) {

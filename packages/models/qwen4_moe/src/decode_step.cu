@@ -277,7 +277,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
     // Phase 1 (DFlash2): Single parallel block-diffusion pass proposing all K
     // draft tokens via 5L sliding-window GQA + dynamic conv + Host UVA
     // candidate selector. One captured CUDA Graph covers ALL context lengths!
-    use_whole_draft = static_cast<bool>(impl_->h_embed_uva);
+    use_whole_draft = static_cast<bool>(impl_->embed_uva);
     r0.h_draft_tok_pin[0] = sl.pending_tok;
     r0.h_kv_lens_pin[0] = sl.main_kv_len;
     r0.h_temps_pin[0] = temperature;
@@ -375,7 +375,7 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
         ((sl.mtp_kv_len + 1 <= model_cfg_.indexer_budget) ==
          (sl.mtp_kv_len + K <= model_cfg_.indexer_budget));
     use_whole_draft = eng_cfg_.use_cuda_graph &&
-                      static_cast<bool>(impl_->h_embed_uva) &&
+                      static_cast<bool>(impl_->embed_uva) &&
                       whole_d_bkt.active && same_regime;
 
     if (use_whole_draft) {
@@ -941,7 +941,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
   // ==========================================================================
   bool used_whole_draft = false;
   if (K > 0 && use_dflash2_) {
-    used_whole_draft = static_cast<bool>(impl_->h_embed_uva);
+    used_whole_draft = static_cast<bool>(impl_->embed_uva);
     for (int32_t b = 0; b < B; ++b) {
       r0.h_draft_tok_pin[b] = verify_tokens[static_cast<size_t>(b)][0];
       r0.h_kv_lens_pin[b] = kv_lens[static_cast<size_t>(b)];
@@ -1052,7 +1052,7 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
         m_kv_end.data(), B, 1, model_cfg_.indexer_budget,
         r0.attn_ws.max_comp_blocks);
     const bool can_whole_draft = eng_cfg_.use_cuda_graph &&
-                                 static_cast<bool>(impl_->h_embed_uva) &&
+                                 static_cast<bool>(impl_->embed_uva) &&
                                  whole_d_bkt.active && same_regime;
 
     if (can_whole_draft) {

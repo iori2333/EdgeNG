@@ -659,25 +659,20 @@ public:
           static_cast<size_t>(kFullDuplexChunks) * kNumSlots * kNumRanks;
       const size_t total_ce_flags =
           static_cast<size_t>(kCeChunks) * kNumSlots * kNumRanks;
-      constexpr unsigned int kMappedFlags =
-          cudaHostAllocMapped | cudaHostAllocPortable;
-      EDGENG_TRY(h_shm_data_.allocate(total_shm_data, kMappedFlags));
-      EDGENG_TRY(h_shm_flags_.allocate(total_shm_flags, kMappedFlags));
-      EDGENG_TRY(h_ce_data_.allocate(total_shm_data, kMappedFlags));
-      EDGENG_TRY(h_ce_flags_.allocate(total_ce_flags, kMappedFlags));
-      std::memset(h_shm_flags_.data(), 0, h_shm_flags_.bytes());
-      std::memset(h_ce_flags_.data(), 0, h_ce_flags_.bytes());
+      const std::vector<int> dev_vec(dev_ids_.begin(), dev_ids_.end());
+      EDGENG_TRY(h_shm_data_.allocate_for_devices(dev_vec, total_shm_data));
+      EDGENG_TRY(h_shm_flags_.allocate_for_devices(dev_vec, total_shm_flags));
+      EDGENG_TRY(h_ce_data_.allocate_for_devices(dev_vec, total_shm_data));
+      EDGENG_TRY(h_ce_flags_.allocate_for_devices(dev_vec, total_ce_flags));
+      h_shm_flags_.zero();
+      h_ce_flags_.zero();
 
       for (int r = 0; r < kNumRanks; ++r) {
-        uint8_t *dev_data_base = nullptr;
-        SignalSlot *dev_flag_base = nullptr;
-        uint8_t *dev_ce_data_base = nullptr;
-        SignalSlot *dev_ce_flag_base = nullptr;
-        EDGENG_TRY(h_shm_data_.device_ptr(dev_ids_[r], dev_data_base));
-        EDGENG_TRY(h_shm_flags_.device_ptr(dev_ids_[r], dev_flag_base));
-        EDGENG_TRY(h_ce_data_.device_ptr(dev_ids_[r], dev_ce_data_base));
-        EDGENG_TRY(h_ce_flags_.device_ptr(dev_ids_[r], dev_ce_flag_base));
-        uint8_t *host_ce_base = h_ce_data_.data();
+        uint8_t *dev_data_base = h_shm_data_.device_data(dev_ids_[r]);
+        SignalSlot *dev_flag_base = h_shm_flags_.device_data(dev_ids_[r]);
+        uint8_t *dev_ce_data_base = h_ce_data_.device_data(dev_ids_[r]);
+        SignalSlot *dev_ce_flag_base = h_ce_flags_.device_data(dev_ids_[r]);
+        uint8_t *host_ce_base = h_ce_data_.host_data();
         const int peer = 1 - r;
         for (int s = 0; s < kNumSlots; ++s) {
           // Rank r writes into its own outgoing lane [r][s] and reads peer's
@@ -1021,10 +1016,10 @@ private:
   std::array<DeviceBuffer<uint8_t>, kNumRanks> p2p_recv_buf_;
   std::array<DeviceBuffer<SignalSlot>, kNumRanks> p2p_recv_flags_;
 
-  PinnedHostBuffer<uint8_t> h_shm_data_;
-  PinnedHostBuffer<SignalSlot> h_shm_flags_;
-  PinnedHostBuffer<uint8_t> h_ce_data_;
-  PinnedHostBuffer<SignalSlot> h_ce_flags_;
+  UvaBuffer<uint8_t> h_shm_data_;
+  UvaBuffer<SignalSlot> h_shm_flags_;
+  UvaBuffer<uint8_t> h_ce_data_;
+  UvaBuffer<SignalSlot> h_ce_flags_;
 
   std::array<CudaStream, kNumRanks> tx_stream_;
   std::array<CudaEvent, kNumRanks> ev_push_start_;

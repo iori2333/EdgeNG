@@ -839,16 +839,28 @@ void test_raii_and_host_utils(int device_id) {
   check(!dbuf && static_cast<bool>(dbuf_moved) && dbuf_moved.size() == 64,
         "DeviceBuffer move");
 
-  // PinnedHostBuffer<T> mapped UVA device pointer + move semantics.
+  // PinnedHostBuffer<T> DMA-staging allocation + move semantics.
   PinnedHostBuffer<uint32_t> pbuf;
-  check(pbuf.allocate(32, cudaHostAllocMapped | cudaHostAllocPortable).is_ok(),
-        "PinnedHostBuffer alloc");
+  check(pbuf.allocate(32).is_ok(), "PinnedHostBuffer alloc");
   pbuf[0] = 0x12345678u;
-  uint32_t *dev_p = nullptr;
-  check(pbuf.device_ptr(device_id, dev_p).is_ok() && dev_p != nullptr,
-        "PinnedHostBuffer device_ptr");
   PinnedHostBuffer<uint32_t> pbuf_moved = std::move(pbuf);
   check(!pbuf && pbuf_moved[0] == 0x12345678u, "PinnedHostBuffer move");
+
+  // UvaBuffer<T> zero-copy host/device mapped allocation + move + reset.
+  UvaBuffer<uint32_t> ubuf;
+  check(ubuf.allocate_for_device(device_id, 32).is_ok(), "UvaBuffer alloc");
+  ubuf.zero();
+  check(ubuf[0] == 0u && ubuf.host_data() != nullptr &&
+            ubuf.device_data(device_id) != nullptr,
+        "UvaBuffer pointers");
+  ubuf[0] = 0xCAFEBABEu;
+  UvaBuffer<uint32_t> ubuf_moved = std::move(ubuf);
+  check(!ubuf && ubuf.device_data() == nullptr &&
+            ubuf_moved.device_data(device_id) != nullptr &&
+            ubuf_moved[0] == 0xCAFEBABEu,
+        "UvaBuffer move");
+  ubuf_moved.reset();
+  check(!ubuf_moved && ubuf_moved.device_data() == nullptr, "UvaBuffer reset");
 
   // StaticArena typed alloc<T> + host_utils helpers.
   StaticArena arena;
@@ -871,8 +883,8 @@ void test_raii_and_host_utils(int device_id) {
                 static_cast<int>(ErrorCode::InvalidArgument),
         "EDGENG_TRY + ErrorCode");
 
-  std::printf("[PASS] Core RAII (DeviceBuffer, PinnedHostBuffer, Arena::alloc, "
-              "EDGENG_TRY)\n");
+  std::printf("[PASS] Core RAII (DeviceBuffer, PinnedHostBuffer, UvaBuffer, "
+              "Arena::alloc, EDGENG_TRY)\n");
 }
 
 void test_parallel_spi(const std::vector<int> &device_ids) {

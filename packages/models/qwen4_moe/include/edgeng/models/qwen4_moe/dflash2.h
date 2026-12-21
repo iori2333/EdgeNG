@@ -78,15 +78,13 @@ public:
   Status load(const SafetensorsArchive &archive, const DFlash2Config &cfg);
   void release();
 
-  const __nv_bfloat16 *pred_device_ptr() const { return d_pred_uva_; }
-  const __nv_bfloat16 *succ_device_ptr() const { return d_succ_uva_; }
-  bool is_loaded() const { return d_pred_uva_ != nullptr; }
+  const __nv_bfloat16 *pred_device_ptr() const { return pred_.device_data(); }
+  const __nv_bfloat16 *succ_device_ptr() const { return succ_.device_data(); }
+  bool is_loaded() const { return static_cast<bool>(pred_); }
 
 private:
-  PinnedHostBuffer<__nv_bfloat16> h_pred_;
-  PinnedHostBuffer<__nv_bfloat16> h_succ_;
-  __nv_bfloat16 *d_pred_uva_ = nullptr;
-  __nv_bfloat16 *d_succ_uva_ = nullptr;
+  UvaBuffer<__nv_bfloat16> pred_;
+  UvaBuffer<__nv_bfloat16> succ_;
 };
 
 struct DFlash2LinearWeight {

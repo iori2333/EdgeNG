@@ -64,8 +64,7 @@ struct alignas(64) PacketExchangeSlot {
 };
 
 struct DualRankPacketExchange final : public IDFlash2PacketExchanger {
-  PinnedHostBuffer<PacketExchangeSlot> h_slots;
-  std::array<PacketExchangeSlot *, 2> dev_slots = {nullptr, nullptr};
+  mutable UvaBuffer<PacketExchangeSlot> slots;
   mutable std::array<DeviceBuffer<uint32_t>, 2> d_seq;
   std::array<int, 2> dev_ids = {-1, -1};
   int world_size = 1;
@@ -263,7 +262,7 @@ struct RankRuntime {
 struct Qwen4DualGpuEngine::Impl {
   SafetensorsArchive archive;
   SafetensorsArchive dflash_archive;
-  PinnedHostBuffer<uint16_t> h_embed_uva; // Pinned UVA embed_tokens (~970 MiB)
+  UvaBuffer<uint16_t> embed_uva; // Pinned UVA embed_tokens (~970 MiB)
   DFlash2HostCodebooks dflash_codebooks;
   Qwen4HostTables host_tables;
   Qwen4VisionEncoder vision_encoder;

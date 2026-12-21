@@ -142,7 +142,7 @@ void DualRankPacketExchange::release() {
   for (auto &seq : d_seq) {
     seq.reset();
   }
-  h_slots.reset();
+  slots.reset();
 }
 
 Status DualRankPacketExchange::init(const std::vector<int> &devices) {
@@ -151,10 +151,9 @@ Status DualRankPacketExchange::init(const std::vector<int> &devices) {
     return Status::ok();
   dev_ids[0] = devices[0];
   dev_ids[1] = devices[1];
-  EDGENG_TRY(h_slots.allocate(2, cudaHostAllocMapped | cudaHostAllocPortable));
-  std::memset(h_slots.data(), 0, h_slots.bytes());
+  EDGENG_TRY(slots.allocate_for_devices(devices, 2));
+  slots.zero();
   for (int r = 0; r < 2; ++r) {
-    EDGENG_TRY(h_slots.device_ptr(dev_ids[r], dev_slots[r]));
     EDGENG_TRY(d_seq[r].allocate_zeroed(dev_ids[r], 1));
   }
   return Status::ok();
@@ -181,8 +180,9 @@ Status DualRankPacketExchange::exchange(const LocalTopKPacket *local_pkts,
     return exchange_local_only(local_pkts, out_pkt0, out_pkt1, num_tokens,
                                stream);
   }
+  PacketExchangeSlot *dev_slot_base = slots.device_data(dev_ids[rank]);
   exchange_topk_packets_kernel<<<1, 256, 0, stream>>>(
-      local_pkts, out_pkt0, out_pkt1, &dev_slots[rank][0], &dev_slots[rank][1],
+      local_pkts, out_pkt0, out_pkt1, &dev_slot_base[0], &dev_slot_base[1],
       d_seq[rank].data(), num_tokens, rank);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
@@ -738,16 +738,15 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
       impl_->host_tables.embed_bf16_data() != nullptr) {
     const size_t emb_elems = static_cast<size_t>(model_cfg_.vocab_size) *
                              static_cast<size_t>(model_cfg_.hidden_size);
-    if (impl_->h_embed_uva
-            .allocate(emb_elems, cudaHostAllocMapped | cudaHostAllocPortable)
+    if (impl_->embed_uva.allocate_for_devices(eng_cfg_.device_ids, emb_elems)
             .is_ok()) {
-      std::memcpy(impl_->h_embed_uva.data(),
+      std::memcpy(impl_->embed_uva.host_data(),
                   impl_->host_tables.embed_bf16_data(),
-                  impl_->h_embed_uva.bytes());
-      impl_->host_tables.set_embed_bf16_override(impl_->h_embed_uva.data());
+                  impl_->embed_uva.bytes());
+      impl_->host_tables.set_embed_bf16_override(impl_->embed_uva.host_data());
     } else {
       cudaGetLastError();
-      impl_->h_embed_uva.reset();
+      impl_->embed_uva.reset();
     }
   }
 
@@ -864,10 +863,8 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
           eng_cfg_.dflash2_int4_lm_head, rt->scratch_arena, rt->stream.get()));
     }
 
-    if (impl_->h_embed_uva) {
-      uint16_t *dev_emb = nullptr;
-      EDGENG_TRY(impl_->h_embed_uva.device_ptr(dev_id, dev_emb));
-      rt->d_embed_uva = dev_emb;
+    if (impl_->embed_uva) {
+      rt->d_embed_uva = impl_->embed_uva.device_data(dev_id);
     }
 
     impl_->ranks[static_cast<size_t>(rank)] = std::move(rt);

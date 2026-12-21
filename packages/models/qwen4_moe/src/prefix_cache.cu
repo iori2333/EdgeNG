@@ -609,8 +609,7 @@ struct RankCacheStorage {
 
   // Tier-2 Mapped Pinned Host RAM slabs (UVA accessible by GPU kernels!).
   PinnedHostBuffer<uint8_t> host_rec_pool_base;
-  PinnedHostBuffer<uint8_t> host_kv_pool_base; // Layer-major [layer][host_page]
-  uint8_t *host_kv_dev_base = nullptr;         // UVA device pointer for SM-UVA
+  UvaBuffer<uint8_t> host_kv_pool; // Layer-major [layer][host_page]
 
   // Ring of D2H descriptor buffers (zero host overwrite races!).
   std::array<uint64_t, kD2hEvtRing> d2h_evt_epochs = {};
@@ -722,8 +721,8 @@ Status enqueue_layer_xfer(RankCacheStorage &rs, int32_t layer,
   const size_t lps = rs.layer_page_size;
   const size_t layer_off = static_cast<size_t>(layer) *
                            static_cast<size_t>(rs.max_host_kv_pages) * lps;
-  uint8_t *host_layer_cpu = rs.host_kv_pool_base.data() + layer_off;
-  uint8_t *host_layer_uva = rs.host_kv_dev_base + layer_off;
+  uint8_t *host_layer_cpu = rs.host_kv_pool.host_data() + layer_off;
+  uint8_t *host_layer_uva = rs.host_kv_pool.device_data() + layer_off;
   uint8_t *stage_buf = kD2H ? rs.d_stage_d2h.data() : rs.d_stage_h2d.data();
 
   for (const auto &run : runs) {
@@ -1574,9 +1573,7 @@ Status Qwen4PrefixCache::init_multi_slot(
       const size_t hkv_bytes =
           static_cast<size_t>(cfg_.max_host_kv_pages) * full_kv_page_bytes;
       EDGENG_TRY(
-          stg->host_kv_pool_base.allocate(hkv_bytes, cudaHostAllocMapped));
-      EDGENG_TRY(stg->host_kv_pool_base.device_ptr(rp.device_id,
-                                                   stg->host_kv_dev_base));
+          stg->host_kv_pool.allocate_for_device(rp.device_id, hkv_bytes));
       host_bytes += hkv_bytes;
 
       const size_t stage_bytes =
@@ -1666,14 +1663,14 @@ Qwen4PrefixCache::host_kv_uva_layer_ptr(int rank, int32_t attn_layer) const {
   if (!initialized_ || rank < 0 || rank >= impl_->world_size)
     return nullptr;
   const auto &rs = *impl_->ranks[static_cast<size_t>(rank)];
-  if (!rs.host_kv_dev_base || attn_layer < 0 ||
+  if (!rs.host_kv_pool || attn_layer < 0 ||
       attn_layer >= rs.slot_tbls[0].num_attn_layers) {
     return nullptr;
   }
   const size_t layer_off = static_cast<size_t>(attn_layer) *
                            static_cast<size_t>(rs.max_host_kv_pages) *
                            rs.layer_page_size;
-  return rs.host_kv_dev_base + layer_off;
+  return rs.host_kv_pool.device_data() + layer_off;
 }
 
 size_t Qwen4PrefixCache::host_layer_page_bytes(int rank) const {

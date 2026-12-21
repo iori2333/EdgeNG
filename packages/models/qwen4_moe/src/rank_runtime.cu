@@ -1,0 +1,1758 @@
+#include "runner_internal.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace edgeng::models::qwen4_moe {
+
+namespace {
+
+using namespace edgeng::kernels::sm86;
+
+__device__ __forceinline__ uint32_t ld_cv_u32(const uint32_t *ptr) {
+  uint32_t v;
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ void st_rel_sys_u32(uint32_t *ptr, uint32_t val) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(ptr), "r"(val)
+               : "memory");
+}
+
+__device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t *ptr) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+               : "=r"(v)
+               : "l"(ptr)
+               : "memory");
+  return v;
+}
+
+__global__ void exchange_topk_packets_kernel(
+    const LocalTopKPacket *__restrict__ local_pkts,
+    LocalTopKPacket *__restrict__ out_pkt0,
+    LocalTopKPacket *__restrict__ out_pkt1, PacketExchangeSlot *__restrict__ s0,
+    PacketExchangeSlot *__restrict__ s1, uint32_t *__restrict__ d_seq,
+    int32_t num_tokens, int32_t rank) {
+  const uint32_t seq = (*d_seq) + 1u;
+  PacketExchangeSlot *slot = ((seq & 1u) == 0u) ? s0 : s1;
+  const int32_t peer = 1 - rank;
+  const int32_t n_u32 = static_cast<int32_t>(
+      (static_cast<size_t>(num_tokens) * sizeof(LocalTopKPacket)) / 4);
+
+  const auto *src_u32 = reinterpret_cast<const uint32_t *>(local_pkts);
+  auto *dst_my = reinterpret_cast<uint32_t *>(slot->pkts[rank]);
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < n_u32;
+       i += static_cast<int32_t>(blockDim.x)) {
+    dst_my[i] = src_u32[i];
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    st_rel_sys_u32(&slot->flags[rank].val, seq);
+    while (ld_acq_sys_u32(&slot->flags[peer].val) < seq) {
+#if __CUDA_ARCH__ >= 700
+      __nanosleep(32);
+#endif
+    }
+  }
+  __syncthreads();
+
+  auto *out0_u32 = reinterpret_cast<uint32_t *>(out_pkt0);
+  auto *out1_u32 = reinterpret_cast<uint32_t *>(out_pkt1);
+  const auto *src0_u32 = reinterpret_cast<const uint32_t *>(slot->pkts[0]);
+  const auto *src1_u32 = reinterpret_cast<const uint32_t *>(slot->pkts[1]);
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < n_u32;
+       i += static_cast<int32_t>(blockDim.x)) {
+    out0_u32[i] = (rank == 0) ? src_u32[i] : ld_cv_u32(src0_u32 + i);
+    out1_u32[i] = (rank == 1) ? src_u32[i] : ld_cv_u32(src1_u32 + i);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    *d_seq = seq;
+  }
+}
+
+__global__ void fill_empty_packet_kernel(LocalTopKPacket *__restrict__ pkt,
+                                         int32_t num_tokens) {
+  const int32_t t = static_cast<int32_t>(blockIdx.x);
+  if (t >= num_tokens)
+    return;
+  if (threadIdx.x == 0) {
+    pkt[t].log_sum_exp = -1e30f;
+    pkt[t].max_logit = -1e30f;
+  }
+  if (threadIdx.x < kTp2TopK) {
+    pkt[t].topk_logits[threadIdx.x] = -1e30f;
+    pkt[t].topk_ids[threadIdx.x] = -1;
+  }
+}
+
+// Allocates ONE shared physical KV + compressed-key layer buffer in `arena`.
+Status alloc_shared_attn_kv_layer(StaticArena &arena, int32_t total_phys_pages,
+                                  int32_t h_kv_l, int32_t head_dim,
+                                  FullAttnCacheSlot &out) {
+  const size_t kv_elems =
+      static_cast<size_t>(total_phys_pages) * h_kv_l * kKvPageSize * head_dim;
+  const size_t sc_elems =
+      static_cast<size_t>(total_phys_pages) * h_kv_l * kKvPageSize;
+  const size_t total_comp_blocks = static_cast<size_t>(total_phys_pages) * 4;
+  out.kv.num_pages = total_phys_pages;
+  out.kv.k_cache = arena.alloc<int8_t>(kv_elems);
+  out.kv.k_scales = arena.alloc<float>(sc_elems);
+  out.kv.v_cache = arena.alloc<int8_t>(kv_elems);
+  out.kv.v_scales = arena.alloc<float>(sc_elems);
+  out.k_comp_i8 = arena.alloc<int8_t>(total_comp_blocks * 128);
+  out.k_comp_scale = arena.alloc<float>(total_comp_blocks);
+  if (!out.kv.k_cache || !out.kv.k_scales || !out.kv.v_cache ||
+      !out.kv.v_scales || !out.k_comp_i8 || !out.k_comp_scale) {
+    return Status::oom("KV arena OOM allocating unified FullAttn KV");
+  }
+  return Status::ok();
+}
+
+Status alloc_slot_indexer_rings(StaticArena &arena, FullAttnCacheSlot &slot) {
+  slot.k_raw_ring =
+      arena.alloc<float>(static_cast<size_t>(kRawIndexerRing) * 128);
+  slot.k_pos_ring =
+      arena.alloc<int32_t>(static_cast<size_t>(kRawIndexerRing) * 3);
+  if (!slot.k_raw_ring || !slot.k_pos_ring) {
+    return Status::oom("KV arena OOM allocating indexer ring");
+  }
+  return Status::ok();
+}
+
+} // namespace
+
+using namespace edgeng::kernels::sm86;
+
+void DualRankPacketExchange::release() {
+  for (auto &seq : d_seq) {
+    seq.reset();
+  }
+  h_slots.reset();
+}
+
+Status DualRankPacketExchange::init(const std::vector<int> &devices) {
+  world_size = static_cast<int>(devices.size());
+  if (world_size <= 1)
+    return Status::ok();
+  dev_ids[0] = devices[0];
+  dev_ids[1] = devices[1];
+  EDGENG_TRY(h_slots.allocate(2, cudaHostAllocMapped | cudaHostAllocPortable));
+  std::memset(h_slots.data(), 0, h_slots.bytes());
+  for (int r = 0; r < 2; ++r) {
+    EDGENG_TRY(h_slots.device_ptr(dev_ids[r], dev_slots[r]));
+    EDGENG_TRY(d_seq[r].allocate_zeroed(dev_ids[r], 1));
+  }
+  return Status::ok();
+}
+
+Status DualRankPacketExchange::exchange_local_only(
+    const LocalTopKPacket *local_pkts, LocalTopKPacket *out_pkt0,
+    LocalTopKPacket *out_pkt1, int32_t num_tokens, cudaStream_t stream) const {
+  EDGENG_CUDA_CHECK(
+      cudaMemcpyAsync(out_pkt0, local_pkts,
+                      static_cast<size_t>(num_tokens) * sizeof(LocalTopKPacket),
+                      cudaMemcpyDeviceToDevice, stream));
+  fill_empty_packet_kernel<<<num_tokens, 32, 0, stream>>>(out_pkt1, num_tokens);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status DualRankPacketExchange::exchange(const LocalTopKPacket *local_pkts,
+                                        LocalTopKPacket *out_pkt0,
+                                        LocalTopKPacket *out_pkt1,
+                                        int32_t num_tokens, int32_t rank,
+                                        cudaStream_t stream) const {
+  if (world_size == 1) {
+    return exchange_local_only(local_pkts, out_pkt0, out_pkt1, num_tokens,
+                               stream);
+  }
+  exchange_topk_packets_kernel<<<1, 256, 0, stream>>>(
+      local_pkts, out_pkt0, out_pkt1, &dev_slots[rank][0], &dev_slots[rank][1],
+      d_seq[rank].data(), num_tokens, rank);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+// Phase 1: Fixed compute/activation workspaces (independent of max_seq_len).
+Status Qwen4DualGpuEngine::Impl::init_rank_fixed_scratch(
+    RankRuntime &rt, const Qwen4Config &cfg, const Qwen4EngineConfig &ecfg) {
+  CudaDeviceGuard guard(rt.device_id);
+  const int32_t H = cfg.hidden_size;
+  const int32_t hc_dim = cfg.hc_hidden_size();
+  const int32_t max_T = ecfg.max_chunk_tokens;
+  const int32_t max_W = kMaxExchangeTokens;
+  const int32_t max_assign = max_T * cfg.num_experts_per_tok;
+
+  const int32_t hk_l = rt.shard.gdn_k_head_count;
+  const int32_t hv_l = rt.shard.gdn_v_head_count;
+  const int32_t dk_l = hk_l * cfg.linear_key_head_dim;
+  const int32_t dv_l = hv_l * cfg.linear_value_head_dim;
+  const int32_t dqkv_l = 2 * dk_l + dv_l;
+  const int32_t qkvzab_dim = dqkv_l + dv_l + 2 * hv_l;
+
+  const int32_t hq_l = rt.shard.attn_q_head_count;
+  const int32_t hkv_l = rt.shard.attn_kv_head_count;
+  const int32_t qgkv_dim = (2 * hq_l + 2 * hkv_l) * cfg.head_dim;
+  const int32_t proj_dim = std::max(qkvzab_dim, qgkv_dim);
+
+  // Fixed compute scratch (~205 MiB base + optional ~40 MiB DFlash2) with
+  // headroom for replicated LMHead/Attn workspaces when configured.
+  const size_t lm_extra = (rt.shard.lm_tp_size == 1 && rt.shard.world_size > 1)
+                              ? (64ULL * 1024 * 1024)
+                              : 0ULL;
+  const size_t kFixedScratchBytes =
+      (ecfg.draft_model_dir.empty() ? (384ULL * 1024 * 1024)
+                                    : (432ULL * 1024 * 1024)) +
+      lm_extra;
+  auto &a = rt.scratch_arena;
+  auto st = a.init(rt.device_id, kFixedScratchBytes);
+  if (!st.is_ok())
+    return st;
+
+  // 5. Activations & HC buffers.
+  rt.embed_dev = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.ple_emb_dev = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.x_hc = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * hc_dim);
+  rt.hc_verify = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_W) * hc_dim);
+  rt.mtp_hc = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * hc_dim);
+  rt.batch_hc_in = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_W) * hc_dim);
+  rt.sub_in_bf16 = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.sub_in_i8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * H);
+  rt.sub_in_sc = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.sub_out_local = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.sub_out_reduced = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.shared_out = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.shared_gate_logit = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.alpha_inj = a.alloc<float>(static_cast<size_t>(max_T) * 4);
+  rt.proj_buf = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * proj_dim);
+  rt.attn_out_bf16 = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.attn_out_i8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * H);
+  rt.attn_out_sc = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.q_i8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * hq_l * cfg.head_dim);
+  rt.q_sc = a.alloc<float>(static_cast<size_t>(max_T) * hq_l);
+  rt.idx_qk_scratch = a.alloc<__nv_bfloat16>(
+      static_cast<size_t>(max_T) *
+      (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim);
+  rt.q_idx_i8 = a.alloc<int8_t>(static_cast<size_t>(max_T) *
+                                cfg.indexer_n_heads * cfg.indexer_head_dim);
+  rt.q_idx_sc =
+      a.alloc<float>(static_cast<size_t>(max_T) * cfg.indexer_n_heads);
+
+  rt.d_pos_ids = a.alloc<int32_t>(static_cast<size_t>(max_T) * 3);
+  rt.d_slot_mapping = a.alloc<int32_t>(static_cast<size_t>(max_T));
+  rt.d_kv_lens = a.alloc<int32_t>(kMaxBatchSlots);
+
+  // 6. LMHead & Sampling buffers.
+  rt.lm_logits = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_W) *
+                                        rt.weights.vocab_local);
+  rt.topk_ws = a.alloc<LocalTopKWorkspace>(static_cast<size_t>(max_W));
+  rt.local_pkts = a.alloc<LocalTopKPacket>(static_cast<size_t>(max_W));
+  rt.pkt_rank0 = a.alloc<LocalTopKPacket>(static_cast<size_t>(max_W));
+  rt.pkt_rank1 = a.alloc<LocalTopKPacket>(static_cast<size_t>(max_W));
+  rt.d_draft_tokens = a.alloc<int32_t>(static_cast<size_t>(max_W));
+  rt.d_draft_probs = a.alloc<float>(static_cast<size_t>(max_W));
+  rt.d_rand_u = a.alloc<float>(static_cast<size_t>(max_W));
+  rt.d_rand_u_res = a.alloc<float>(static_cast<size_t>(max_W));
+  rt.d_temperatures = a.alloc<float>(kMaxBatchSlots);
+  rt.d_top_p = a.alloc<float>(kMaxBatchSlots);
+  rt.d_top_k = a.alloc<int32_t>(kMaxBatchSlots);
+  rt.d_accepted_tokens = a.alloc<int32_t>(static_cast<size_t>(max_W));
+  rt.d_num_accept = a.alloc<int32_t>(kMaxBatchSlots);
+  rt.d_stop_flag = a.alloc<uint32_t>(kMaxBatchSlots);
+  rt.d_total_local_assign = a.alloc<int32_t>(1);
+
+  // 7. Kernel Workspaces.
+  rt.lin_ws.splitk_acc_elems =
+      static_cast<size_t>(max_W) * rt.weights.vocab_local * 8;
+  rt.lin_ws.splitk_acc = a.alloc<float>(rt.lin_ws.splitk_acc_elems);
+
+  rt.hc_ws.x_norm_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * hc_dim);
+  rt.hc_ws.x_norm_int8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * hc_dim);
+  rt.hc_ws.x_norm_scales = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.hc_ws.down_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * cfg.hc_lowrank);
+  rt.hc_ws.down_int8 =
+      a.alloc<int8_t>(static_cast<size_t>(max_T) * cfg.hc_lowrank);
+  rt.hc_ws.down_scales = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.hc_ws.up_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * hc_dim);
+
+  rt.ple_ws.emb_int8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * H);
+  rt.ple_ws.emb_scales = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.ple_ws.k_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * hc_dim);
+  rt.ple_ws.v_bf16 = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.ple_ws.gv_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * hc_dim);
+  rt.ple_ws.gv_normed =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * hc_dim);
+
+  rt.shared_ws.gate_up_bf16 = a.alloc<__nv_bfloat16>(
+      static_cast<size_t>(max_T) * 2 * cfg.shared_expert_intermediate_size);
+  rt.shared_ws.act_int8 = a.alloc<int8_t>(static_cast<size_t>(max_T) *
+                                          cfg.shared_expert_intermediate_size);
+  rt.shared_ws.act_scales = a.alloc<float>(static_cast<size_t>(max_T));
+
+  rt.mtp_fuse_ws.emb_int8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * H);
+  rt.mtp_fuse_ws.emb_scales = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.mtp_fuse_ws.e_proj =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * H);
+  rt.mtp_fuse_ws.h_int8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * hc_dim);
+  rt.mtp_fuse_ws.h_scales = a.alloc<float>(static_cast<size_t>(max_T) * 4);
+
+  rt.mtp_moe_ws.inter_f32 = a.alloc<float>(static_cast<size_t>(max_assign) *
+                                           cfg.moe_intermediate_size);
+  rt.mtp_moe_ws.inter_i8 = a.alloc<int8_t>(static_cast<size_t>(max_assign) *
+                                           cfg.moe_intermediate_size);
+  rt.mtp_moe_ws.inter_scales = a.alloc<float>(static_cast<size_t>(max_assign));
+  rt.mtp_moe_ws.pair_to_expert =
+      a.alloc<int32_t>(static_cast<size_t>(max_assign));
+  rt.mtp_moe_ws.out_f32 = a.alloc<float>(static_cast<size_t>(max_T) * H);
+
+  // GDN Chunk-32 Prefill & Recurrence workspace.
+  const int32_t max_chunks32 = (max_T + 31) / 32;
+  rt.gdn_ws.q_f32 = a.alloc<float>(static_cast<size_t>(max_T) * dk_l);
+  rt.gdn_ws.k_f32 = a.alloc<float>(static_cast<size_t>(max_T) * dk_l);
+  rt.gdn_ws.v_f32 = a.alloc<float>(static_cast<size_t>(max_T) * dv_l);
+  rt.gdn_ws.alpha_f32 = a.alloc<float>(static_cast<size_t>(max_T) * hv_l);
+  rt.gdn_ws.beta_f32 = a.alloc<float>(static_cast<size_t>(max_T) * hv_l);
+  rt.gdn_ws.o_f32 = a.alloc<float>(static_cast<size_t>(max_T) * dv_l);
+  rt.gdn_ws.chunk_w_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * dv_l);
+  rt.gdn_ws.chunk_u_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_T) * dv_l);
+  rt.gdn_ws.chunk_l_bf16 = a.alloc<__nv_bfloat16>(
+      static_cast<size_t>(max_chunks32) * hv_l * 32 * 32);
+  rt.gdn_ws.chunk_g_f32 = a.alloc<float>(static_cast<size_t>(max_T) * hv_l);
+
+  // SparseAttn Split-KV fixed buffers (idx_scores & page_table allocated in
+  // Phase 2 once effective_max_seq_len is finalized).
+  rt.attn_ws.max_splits = 64;
+  rt.attn_ws.max_comp_blocks = 0;
+  rt.attn_ws.split_o = a.alloc<float>(static_cast<size_t>(max_W) * hq_l *
+                                      rt.attn_ws.max_splits * cfg.head_dim);
+  rt.attn_ws.split_m =
+      a.alloc<float>(static_cast<size_t>(max_W) * hq_l * rt.attn_ws.max_splits);
+  rt.attn_ws.split_l =
+      a.alloc<float>(static_cast<size_t>(max_W) * hq_l * rt.attn_ws.max_splits);
+  rt.attn_ws.combine_bf16 =
+      a.alloc<__nv_bfloat16>(static_cast<size_t>(max_W) * H);
+  rt.attn_ws.combine_sync = a.alloc<uint32_t>(static_cast<size_t>(max_W) * 2);
+  rt.attn_ws.selected_blocks =
+      a.alloc<int32_t>(static_cast<size_t>(max_W) * (cfg.indexer_budget / 4));
+  rt.attn_ws.idx_scratch = a.alloc<uint32_t>(static_cast<size_t>(max_W) * 272);
+  EDGENG_CUDA_CHECK(cudaMemsetAsync(
+      rt.attn_ws.combine_sync, 0,
+      static_cast<size_t>(max_W) * 2 * sizeof(uint32_t), rt.stream.get()));
+  EDGENG_CUDA_CHECK(cudaMemsetAsync(
+      rt.attn_ws.idx_scratch, 0,
+      static_cast<size_t>(max_W) * 272 * sizeof(uint32_t), rt.stream.get()));
+
+  // Router + NVFP4 MoE workspace (sized from RankShardDesc.expert_count).
+  const int32_t e_local = rt.shard.expert_count;
+  rt.router_ws.router_logits = a.alloc<float>(16ULL * cfg.num_experts);
+  rt.router_ws.top8_ids = a.alloc<int32_t>(static_cast<size_t>(max_T) * 8);
+  rt.router_ws.top8_weights = a.alloc<float>(static_cast<size_t>(max_T) * 8);
+  rt.router_ws.expert_counts = a.alloc<int32_t>(static_cast<size_t>(e_local));
+  rt.router_ws.expert_cursors = a.alloc<int32_t>(static_cast<size_t>(e_local));
+
+  rt.moe_ws.expert_offsets = a.alloc<int32_t>(static_cast<size_t>(e_local + 1));
+  rt.moe_ws.permuted_tok_ids =
+      a.alloc<int32_t>(static_cast<size_t>(max_assign));
+  rt.moe_ws.permuted_weights = a.alloc<float>(static_cast<size_t>(max_assign));
+  rt.moe_ws.schedule = a.alloc<MoeScheduleMeta>(1);
+  rt.moe_ws.x_int8 = a.alloc<int8_t>(static_cast<size_t>(max_T) * H);
+  rt.moe_ws.x_scales = a.alloc<float>(static_cast<size_t>(max_T));
+  rt.moe_ws.gate_up_f32_acc = a.alloc<float>(static_cast<size_t>(max_assign) *
+                                             2 * cfg.moe_intermediate_size);
+  rt.moe_ws.inter_bf16 = a.alloc<__nv_bfloat16>(
+      static_cast<size_t>(max_assign) * cfg.moe_intermediate_size);
+  rt.moe_ws.inter_int8 = a.alloc<int8_t>(static_cast<size_t>(max_assign) *
+                                         cfg.moe_intermediate_size);
+  rt.moe_ws.inter_scales = a.alloc<float>(static_cast<size_t>(max_assign));
+  rt.moe_ws.out_f32_acc = a.alloc<float>(static_cast<size_t>(max_T) * H);
+
+  // Verify all scratch pointers succeeded.
+  if (!rt.moe_ws.out_f32_acc || !rt.lin_ws.splitk_acc ||
+      !rt.attn_ws.idx_scratch) {
+    return Status::error(-1, "Scratch arena OOM during Qwen4 runtime init");
+  }
+
+  // 8. Pinned host buffers for fast async transfers.
+  EDGENG_TRY(rt.h_embed_pin.allocate(static_cast<size_t>(max_T) * H));
+  EDGENG_TRY(rt.h_ple_pin.allocate(static_cast<size_t>(max_T) * H));
+  EDGENG_TRY(rt.h_pos_pin.allocate(static_cast<size_t>(max_T) * 3));
+  EDGENG_TRY(rt.h_slot_pin.allocate(static_cast<size_t>(max_T)));
+  EDGENG_TRY(rt.h_mtp_pos_pin.allocate(static_cast<size_t>(max_T + 2) * 3));
+  EDGENG_TRY(rt.h_mtp_slot_pin.allocate(static_cast<size_t>(max_T + 2)));
+  EDGENG_TRY(rt.h_sample_out_pin.allocate(
+      static_cast<size_t>(max_W + 2 * kMaxBatchSlots)));
+  EDGENG_TRY(rt.h_draft_tok_pin.allocate(static_cast<size_t>(max_W)));
+  EDGENG_TRY(rt.h_rand_u_pin.allocate(static_cast<size_t>(max_W)));
+  EDGENG_TRY(rt.h_rand_u_res_pin.allocate(static_cast<size_t>(max_W)));
+  EDGENG_TRY(rt.h_temps_pin.allocate(static_cast<size_t>(kMaxBatchSlots)));
+  EDGENG_TRY(rt.h_top_p_pin.allocate(static_cast<size_t>(kMaxBatchSlots)));
+  EDGENG_TRY(rt.h_top_k_pin.allocate(static_cast<size_t>(kMaxBatchSlots)));
+  EDGENG_TRY(rt.h_kv_lens_pin.allocate(static_cast<size_t>(kMaxBatchSlots)));
+
+  // 9. Pre-populate static kernel configs.
+  rt.gdn_cfg.num_k_heads = hk_l;
+  rt.gdn_cfg.num_v_heads = hv_l;
+  rt.gdn_cfg.head_dim = cfg.linear_key_head_dim;
+  rt.gdn_cfg.conv_kernel_size = cfg.linear_conv_kernel_dim;
+  rt.gdn_cfg.rms_norm_eps = cfg.rms_norm_eps;
+  rt.gdn_cfg.l2_norm_eps = 1e-6f;
+  rt.gdn_cfg.q_scale =
+      1.0f / std::sqrt(static_cast<float>(cfg.linear_key_head_dim));
+  rt.gdn_cfg.output_gate_sigmoid = cfg.output_gate_sigmoid;
+  rt.gdn_cfg.force_fp32_verify = ecfg.force_fp32_gdn_verify;
+  rt.gdn_cfg.qkv_row_stride = qkvzab_dim;
+  rt.gdn_cfg.z_row_stride = qkvzab_dim;
+  rt.gdn_cfg.ab_row_stride = qkvzab_dim;
+
+  rt.attn_cfg.num_q_heads = hq_l;
+  rt.attn_cfg.num_kv_heads = hkv_l;
+  rt.attn_cfg.head_dim = cfg.head_dim;
+  rt.attn_cfg.rotary_dim = cfg.rotary_dim();
+  rt.attn_cfg.mrope_section[0] = cfg.mrope_section[0];
+  rt.attn_cfg.mrope_section[1] = cfg.mrope_section[1];
+  rt.attn_cfg.mrope_section[2] = cfg.mrope_section[2];
+  rt.attn_cfg.rope_theta = cfg.rope_theta;
+  rt.attn_cfg.rms_norm_eps = cfg.rms_norm_eps;
+  rt.attn_cfg.rms_weight_offset = 1.0f;
+  rt.attn_cfg.softmax_scale =
+      1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+  rt.attn_cfg.indexer_n_heads = cfg.indexer_n_heads;
+  rt.attn_cfg.indexer_head_dim = cfg.indexer_head_dim;
+  rt.attn_cfg.indexer_compress_ratio = cfg.indexer_compress_ratio;
+  rt.attn_cfg.indexer_budget = cfg.indexer_budget;
+  rt.attn_cfg.q_row_stride = qgkv_dim;
+  rt.attn_cfg.kv_row_stride = qgkv_dim;
+  rt.attn_cfg.gate_row_stride = qgkv_dim;
+
+  rt.graph_pool.set_device(rt.device_id);
+  EDGENG_CUDA_CHECK(cudaStreamSynchronize(rt.stream.get()));
+  return Status::ok();
+}
+
+// batch slots + per-slot recurrent states, per-slot page tables, and indexer
+// score workspace.
+Status Qwen4DualGpuEngine::Impl::init_rank_kv_pool(
+    RankRuntime &rt, const Qwen4Config &cfg, const Qwen4EngineConfig &ecfg,
+    int32_t total_phys_pages, int32_t max_logical_pages, bool has_mtp) {
+  CudaDeviceGuard guard(rt.device_id);
+  const int32_t hc_dim = cfg.hc_hidden_size();
+  const int32_t max_W = kMaxExchangeTokens;
+  const int32_t num_slots = std::clamp(ecfg.max_batch_slots, 1, kMaxBatchSlots);
+
+  const int32_t hk_l = rt.shard.gdn_k_head_count;
+  const int32_t hv_l = rt.shard.gdn_v_head_count;
+  const int32_t dqkv_l = (2 * hk_l + hv_l) * cfg.linear_key_head_dim;
+  const int32_t hkv_l = rt.shard.attn_kv_head_count;
+  const int32_t max_comp_blocks = max_logical_pages * 4;
+
+  int32_t num_gdn = 0, num_attn = 0;
+  for (auto lt : cfg.layer_types) {
+    if (lt == LayerType::LinearAttention)
+      ++num_gdn;
+    else
+      ++num_attn;
+  }
+  const int32_t total_kv_layers = num_attn + (has_mtp ? 1 : 0);
+
+  const size_t gdn_per_slot =
+      static_cast<size_t>(num_gdn) *
+          (static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float) +
+           static_cast<size_t>(dqkv_l) * 3 * sizeof(__nv_bfloat16) +
+           static_cast<size_t>(max_W) * dqkv_l * sizeof(__nv_bfloat16) +
+           static_cast<size_t>(max_W) * (2 * hk_l + hv_l) * 128 *
+               sizeof(float) +
+           static_cast<size_t>(max_W) * 2 * hv_l * sizeof(float) + 4096ULL) +
+      static_cast<size_t>(hc_dim) * (cfg.ple_conv_state_len() + 2) *
+          sizeof(__nv_bfloat16);
+
+  const size_t ring_per_slot =
+      static_cast<size_t>(total_kv_layers) *
+      (static_cast<size_t>(kRawIndexerRing) *
+           (128 * sizeof(float) + 3 * sizeof(int32_t)) +
+       1024ULL);
+
+  const size_t shared_kv_per_layer =
+      static_cast<size_t>(total_phys_pages) *
+          (static_cast<size_t>(hkv_l) * kKvPageSize *
+               (2ULL * cfg.head_dim + 2ULL * sizeof(float)) +
+           4ULL * (128ULL + sizeof(float))) +
+      4096ULL;
+
+  const size_t needed_kv_arena =
+      static_cast<size_t>(total_kv_layers) * shared_kv_per_layer +
+      static_cast<size_t>(num_slots) *
+          (gdn_per_slot + ring_per_slot +
+           static_cast<size_t>(max_logical_pages) * sizeof(int32_t) + 4096ULL) +
+      static_cast<size_t>(max_W) * max_comp_blocks * sizeof(float) +
+      8ULL * 1024 * 1024;
+
+  auto &a = rt.kv_arena;
+  auto st = a.init(rt.device_id, needed_kv_arena);
+  if (!st.is_ok())
+    return st;
+
+  // 1. Allocate ONE unified physical KV pool shared across ALL slots & prefix
+  //    cache on this GPU rank.
+  std::vector<FullAttnCacheSlot> shared_attn(static_cast<size_t>(num_attn));
+  for (int32_t i = 0; i < num_attn; ++i) {
+    st = alloc_shared_attn_kv_layer(a, total_phys_pages, hkv_l, cfg.head_dim,
+                                    shared_attn[static_cast<size_t>(i)]);
+    if (!st.is_ok())
+      return st;
+  }
+  FullAttnCacheSlot shared_mtp;
+  if (has_mtp) {
+    st = alloc_shared_attn_kv_layer(a, total_phys_pages, hkv_l, cfg.head_dim,
+                                    shared_mtp);
+    if (!st.is_ok())
+      return st;
+  }
+
+  // 2. Allocate per-slot recurrent states, per-slot tiny indexer rings, and
+  //    fixed-address per-slot device page tables (Graph-safe!).
+  rt.slots.resize(static_cast<size_t>(num_slots));
+  for (int32_t s = 0; s < num_slots; ++s) {
+    auto &sl = rt.slots[static_cast<size_t>(s)];
+    sl.gdn_states.resize(static_cast<size_t>(num_gdn));
+    sl.gdn_convs.resize(static_cast<size_t>(num_gdn));
+    sl.gdn_verify_buf.resize(static_cast<size_t>(num_gdn));
+    for (int32_t i = 0; i < num_gdn; ++i) {
+      sl.gdn_states[i] = a.alloc<float>(static_cast<size_t>(hv_l) * 128 * 128);
+      sl.gdn_convs[i] = a.alloc<__nv_bfloat16>(static_cast<size_t>(dqkv_l) * 3);
+      auto &vb = sl.gdn_verify_buf[i];
+      vb.qkv_raw = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_W) * dqkv_l);
+      vb.q_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hk_l * 128);
+      vb.k_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hk_l * 128);
+      vb.v_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hv_l * 128);
+      vb.alpha_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hv_l);
+      vb.beta_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hv_l);
+    }
+    sl.ple_conv_state = a.alloc<__nv_bfloat16>(static_cast<size_t>(hc_dim) *
+                                               cfg.ple_conv_state_len());
+    sl.last_hc = a.alloc<__nv_bfloat16>(static_cast<size_t>(hc_dim));
+    sl.mtp_hc_save = a.alloc<__nv_bfloat16>(static_cast<size_t>(hc_dim));
+    sl.d_page_table = a.alloc<int32_t>(static_cast<size_t>(max_logical_pages));
+    if (!sl.d_page_table) {
+      return Status::error(-1, "KV arena OOM allocating slot page_table");
+    }
+    EDGENG_CUDA_CHECK(cudaMemsetAsync(sl.d_page_table, 0,
+                                      static_cast<size_t>(max_logical_pages) *
+                                          sizeof(int32_t),
+                                      rt.stream.get()));
+
+    sl.attn_kv = shared_attn;
+    for (int32_t i = 0; i < num_attn; ++i) {
+      st = alloc_slot_indexer_rings(a, sl.attn_kv[static_cast<size_t>(i)]);
+      if (!st.is_ok())
+        return st;
+    }
+    if (has_mtp) {
+      sl.mtp_kv = shared_mtp;
+      st = alloc_slot_indexer_rings(a, sl.mtp_kv);
+      if (!st.is_ok())
+        return st;
+    }
+  }
+  rt.bind_slot(0);
+
+  rt.max_logical_pages = max_logical_pages;
+  EDGENG_TRY(rt.h_page_table_pin.allocate(static_cast<size_t>(num_slots) *
+                                          max_logical_pages));
+
+  rt.attn_ws.max_comp_blocks = max_comp_blocks;
+  rt.attn_ws.idx_scores =
+      a.alloc<float>(static_cast<size_t>(max_W) * max_comp_blocks);
+  if (!rt.attn_ws.idx_scores) {
+    return Status::oom("KV pool arena OOM allocating indexer buf");
+  }
+
+  EDGENG_TRY(rt.stream.synchronize());
+  return Status::ok();
+}
+
+// Coarse context-length bucket for device-length Whole-Step CUDA Graphs.
+
+Qwen4DualGpuEngine::Impl::DevKvBucket
+Qwen4DualGpuEngine::Impl::make_dev_kv_bucket(const int32_t *kv_lens_before,
+                                             int32_t B, int32_t W,
+                                             int32_t indexer_budget,
+                                             int32_t max_comp_blocks) {
+  DevKvBucket bkt;
+  int32_t sparse_mask = 0;
+  int32_t max_dense = 0;
+  int32_t max_sparse_comp = 0;
+  int32_t sparse_code = 0;
+  for (int32_t b = 0; b < B; ++b) {
+    const int32_t total_kv = kv_lens_before[b] + W;
+    if (total_kv > indexer_budget) {
+      bkt.is_sparse[b] = true;
+      sparse_mask |= (1 << b);
+      const int32_t comp = (total_kv + 3) / 4;
+      // Logarithmic buckets (4K, 8K, 16K, 32K, 64K, 128K, 256K, 512K, 1M)
+      // -> 4 bits (codes 1..9)!
+      int32_t code = 1;
+      int32_t cap = 1024;
+      while (cap < comp && code < 9) {
+        cap <<= 1;
+        ++code;
+      }
+      if (cap < comp) {
+        bkt.active = false;
+        return bkt;
+      }
+      const int32_t clamped = std::min(max_comp_blocks, cap);
+      if (code > sparse_code) {
+        sparse_code = code;
+        max_sparse_comp = clamped;
+      }
+    } else {
+      bkt.is_sparse[b] = false;
+      const int32_t rounded =
+          std::min(indexer_budget, ((total_kv + 255) / 256) * 256);
+      max_dense = std::max(max_dense, rounded);
+    }
+  }
+  const int32_t dense_code = max_dense / 256;
+  if (dense_code > 8 || sparse_code > 9) {
+    bkt.active = false;
+    return bkt;
+  }
+  bkt.active = true;
+  bkt.dense_kv_bucket = max_dense;
+  bkt.sparse_comp_bucket = max_sparse_comp;
+  bkt.bucket_key =
+      (sparse_mask & 15) | ((dense_code & 15) << 4) | ((sparse_code & 15) << 8);
+  return bkt;
+}
+
+// ============================================================================
+// Public Qwen4DualGpuEngine Methods
+// ============================================================================
+Qwen4DualGpuEngine::Qwen4DualGpuEngine() = default;
+
+Qwen4DualGpuEngine::~Qwen4DualGpuEngine() {
+  if (impl_) {
+    impl_->workers.stop();
+    impl_->ranks.clear();
+    impl_->pkt_exchange.release();
+    comm_groups_.release();
+    impl_.reset();
+  }
+}
+
+Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
+  eng_cfg_ = cfg;
+  mem_plan_ = Qwen4MemoryPlan{};
+  parallel_plan_ = Qwen4ResolvedParallelPlan{};
+  comm_groups_.release();
+  if (eng_cfg_.device_ids.empty() || eng_cfg_.device_ids.size() > 2) {
+    return Status::error(-1, "Qwen4DualGpuEngine supports 1 or 2 GPUs");
+  }
+  eng_cfg_.max_mtp_k =
+      std::clamp(eng_cfg_.max_mtp_k, 0, kMaxExchangeTokens - 1);
+  eng_cfg_.max_batch_slots =
+      std::clamp(eng_cfg_.max_batch_slots, 1, kMaxBatchSlots);
+  slots_.assign(static_cast<size_t>(eng_cfg_.max_batch_slots), HostSeqSlot{});
+
+  auto st = load_qwen4_config(eng_cfg_.model_dir, model_cfg_);
+  if (!st.is_ok())
+    return st;
+
+  impl_ = std::make_unique<Impl>();
+
+  // 1. Open safetensors archive (zero-copy mmap), probe DeviceMesh, and load
+  //    optional vision / DFlash2 configs before compiling ParallelPlan.
+  st = impl_->archive.open_dir(eng_cfg_.model_dir);
+  if (!st.is_ok())
+    return st;
+
+  st = DeviceMesh::probe(eng_cfg_.device_ids, device_mesh_);
+  if (!st.is_ok())
+    return st;
+
+  use_dflash2_ = false;
+  if (eng_cfg_.enable_mtp && !eng_cfg_.draft_model_dir.empty()) {
+    st = load_dflash2_config(eng_cfg_.draft_model_dir, dflash_cfg_);
+    if (!st.is_ok())
+      return st;
+    st = impl_->dflash_archive.open_dir(eng_cfg_.draft_model_dir);
+    if (!st.is_ok())
+      return st;
+    st = impl_->dflash_codebooks.load(impl_->dflash_archive, dflash_cfg_);
+    if (!st.is_ok())
+      return st;
+    use_dflash2_ = true;
+  }
+
+  const bool has_vis_weights =
+      eng_cfg_.enable_vision &&
+      impl_->archive.has("model.visual.patch_embed.proj.weight");
+  if (has_vis_weights) {
+    st = load_qwen4_vision_config(eng_cfg_.model_dir, vision_cfg_);
+    if (!st.is_ok())
+      return st;
+  }
+  const bool want_builtin_mtp = !use_dflash2_ && eng_cfg_.enable_mtp &&
+                                impl_->archive.has("mtp.fc_embedding.weight");
+
+  // 1b. Compile declarative ParallelPlan -> per-rank RankShardDesc (single
+  //     source of truth for weights, comm subgroups, vision stages, and KV).
+  st = Qwen4ParallelPlanner::resolve(
+      device_mesh_, model_cfg_, has_vis_weights ? &vision_cfg_ : nullptr,
+      use_dflash2_ ? &dflash_cfg_ : nullptr, has_vis_weights, want_builtin_mtp,
+      use_dflash2_, eng_cfg_.parallel_plan, parallel_plan_);
+  if (!st.is_ok())
+    return st;
+  std::fprintf(stderr, "[EdgeNG] Parallel Plan: %s\n",
+               parallel_plan_.summary.c_str());
+
+  st = impl_->host_tables.bind(impl_->archive, model_cfg_);
+  if (!st.is_ok())
+    return st;
+
+  // Pin & UVA-map embed_tokens (~970 MiB) when embed_mode == HostUva so GPUs
+  // read draft embeddings directly over PCIe inside Whole-Draft CUDA Graphs.
+  if (parallel_plan_.ranks[0].embed_mode == ParallelMode::HostUva &&
+      impl_->host_tables.embed_bf16_data() != nullptr) {
+    const size_t emb_elems = static_cast<size_t>(model_cfg_.vocab_size) *
+                             static_cast<size_t>(model_cfg_.hidden_size);
+    if (impl_->h_embed_uva
+            .allocate(emb_elems, cudaHostAllocMapped | cudaHostAllocPortable)
+            .is_ok()) {
+      std::memcpy(impl_->h_embed_uva.data(),
+                  impl_->host_tables.embed_bf16_data(),
+                  impl_->h_embed_uva.bytes());
+      impl_->host_tables.set_embed_bf16_override(impl_->h_embed_uva.data());
+    } else {
+      cudaGetLastError();
+      impl_->h_embed_uva.reset();
+    }
+  }
+
+  // 2. Materialize deduplicated per-component CommGroups via SPI registry &
+  //    optional LMHead TopK packet exchange.
+  const int world_size = parallel_plan_.world_size();
+  if (CommFactoryRegistry::instance().list_backends().empty()) {
+    CommFactoryRegistry::instance().register_backend(
+        "pcie_dual", comm::create_pcie_dual_communicator);
+  }
+  constexpr size_t kCommBufBytes = 32ULL * 1024 * 1024;
+  struct RankCommBindings {
+    const CommGroup *gdn = nullptr;
+    const CommGroup *attn = nullptr;
+    const CommGroup *moe = nullptr;
+    const CommGroup *lm = nullptr;
+    const CommGroup *dflash = nullptr;
+  };
+  std::vector<RankCommBindings> comm_bindings(static_cast<size_t>(world_size));
+  for (int r = 0; r < world_size; ++r) {
+    const auto &desc = parallel_plan_.ranks[static_cast<size_t>(r)];
+    auto &cb = comm_bindings[static_cast<size_t>(r)];
+    st = comm_groups_.get_or_create(desc.gdn_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.gdn);
+    if (!st.is_ok())
+      return st;
+    st = comm_groups_.get_or_create(desc.attn_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.attn);
+    if (!st.is_ok())
+      return st;
+    st = comm_groups_.get_or_create(desc.moe_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.moe);
+    if (!st.is_ok())
+      return st;
+    st = comm_groups_.get_or_create(desc.lm_group_ranks, device_mesh_,
+                                    kCommBufBytes, eng_cfg_.force_host_shm,
+                                    cb.lm);
+    if (!st.is_ok())
+      return st;
+    if (use_dflash2_) {
+      st = comm_groups_.get_or_create(desc.dflash_group_ranks, device_mesh_,
+                                      kCommBufBytes, eng_cfg_.force_host_shm,
+                                      cb.dflash);
+      if (!st.is_ok())
+        return st;
+    }
+  }
+
+  if (parallel_plan_.ranks[0].lm_out_op == TransitionOp::TpTopKPacket) {
+    std::vector<int> lm_devs;
+    for (int32_t mr : parallel_plan_.ranks[0].lm_group_ranks) {
+      lm_devs.push_back(device_mesh_.device_id(mr));
+    }
+    st = impl_->pkt_exchange.init(lm_devs);
+    if (!st.is_ok())
+      return st;
+  } else {
+    st = impl_->pkt_exchange.init({eng_cfg_.device_ids[0]});
+    if (!st.is_ok())
+      return st;
+  }
+
+  // 3. Start 1-thread-per-GPU worker pool.
+  st = impl_->workers.start(eng_cfg_.device_ids);
+  if (!st.is_ok())
+    return st;
+
+  // 4. Phase 1: Parallel weight loading + repacking + fixed compute scratch
+  //    strictly driven by each rank's compiled `Qwen4RankShardDesc`.
+  impl_->ranks.resize(static_cast<size_t>(world_size));
+  st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+    CudaDeviceGuard guard(dev_id);
+    auto rt = std::make_unique<RankRuntime>();
+    rt->rank = rank;
+    rt->device_id = dev_id;
+    rt->shard = parallel_plan_.ranks[static_cast<size_t>(rank)];
+    rt->gdn_comm = comm_bindings[static_cast<size_t>(rank)].gdn;
+    rt->attn_comm = comm_bindings[static_cast<size_t>(rank)].attn;
+    rt->moe_comm = comm_bindings[static_cast<size_t>(rank)].moe;
+    rt->lm_comm = comm_bindings[static_cast<size_t>(rank)].lm;
+    rt->dflash_comm = comm_bindings[static_cast<size_t>(rank)].dflash;
+
+    EDGENG_TRY(rt->stream.create(dev_id));
+    const size_t rank_weight_bytes =
+        (eng_cfg_.weight_arena_bytes > 0)
+            ? eng_cfg_.weight_arena_bytes
+            : Qwen4ParallelPlanner::estimate_rank_weight_arena_bytes(
+                  model_cfg_, use_dflash2_ ? &dflash_cfg_ : nullptr, rt->shard,
+                  want_builtin_mtp, use_dflash2_,
+                  eng_cfg_.dflash2_bf16_backbone);
+    EDGENG_TRY(rt->weight_arena.init(dev_id, rank_weight_bytes));
+
+    EDGENG_TRY(load_qwen4_rank_weights(
+        impl_->archive, model_cfg_, rt->shard, rt->weight_arena, rt->weights,
+        rt->stream.get(), /*load_builtin_mtp=*/want_builtin_mtp));
+
+    if (use_dflash2_) {
+      EDGENG_TRY(load_dflash2_rank_weights(
+          impl_->dflash_archive, dflash_cfg_, rt->shard.dflash_tp_rank,
+          rt->shard.dflash_tp_size, dev_id, eng_cfg_.dflash2_bf16_backbone,
+          rt->weight_arena, rt->dflash2.weights, rt->stream.get()));
+    }
+
+    EDGENG_TRY(impl_->init_rank_fixed_scratch(*rt, model_cfg_, eng_cfg_));
+
+    if (use_dflash2_) {
+      EDGENG_TRY(rt->dflash2.init_runtime(
+          dflash_cfg_, dev_id, rt->shard.dflash_tp_rank,
+          rt->shard.dflash_tp_size, eng_cfg_.max_batch_slots,
+          eng_cfg_.max_chunk_tokens, eng_cfg_.dflash2_bf16_backbone,
+          eng_cfg_.dflash2_int4_lm_head, rt->scratch_arena, rt->stream.get()));
+    }
+
+    if (impl_->h_embed_uva) {
+      uint16_t *dev_emb = nullptr;
+      EDGENG_TRY(impl_->h_embed_uva.device_ptr(dev_id, dev_emb));
+      rt->d_embed_uva = dev_emb;
+    }
+
+    impl_->ranks[static_cast<size_t>(rank)] = std::move(rt);
+    return Status::ok();
+  });
+  if (!st.is_ok())
+    return st;
+
+  has_builtin_mtp_ = !use_dflash2_ && eng_cfg_.enable_mtp &&
+                     impl_->ranks[0]->weights.mtp.present;
+  has_mtp_ = use_dflash2_ || has_builtin_mtp_;
+  if (use_dflash2_) {
+    const int32_t df_tp = parallel_plan_.ranks[0].dflash_tp_size;
+    std::fprintf(
+        stderr,
+        "[EdgeNG] DFlash2 Draft Enabled: layers=%d block_size=%d "
+        "sliding_window=%d backbone=%s lm_head=%s taps=%d "
+        "ring_kv=%.1f MiB/slot/GPU codebooks=HostUVA\n",
+        dflash_cfg_.num_hidden_layers, dflash_cfg_.block_size,
+        dflash_cfg_.sliding_window,
+        eng_cfg_.dflash2_bf16_backbone ? "BF16" : "W8A8",
+        eng_cfg_.dflash2_int4_lm_head ? "INT4-G64" : "W8A8",
+        dflash_cfg_.num_taps(),
+        static_cast<double>(dflash2_slot_kv_bytes(dflash_cfg_, df_tp)) /
+            (1024.0 * 1024.0));
+  }
+  has_vision_ = false;
+  if (parallel_plan_.vision.enabled) {
+    st = impl_->vision_encoder.init_stages(impl_->archive, vision_cfg_,
+                                           parallel_plan_.vision.stages,
+                                           /*max_patches=*/6400);
+    if (!st.is_ok())
+      return st;
+    has_vision_ = impl_->vision_encoder.is_initialized();
+  }
+
+  // 5. Real GPU VRAM probe & Two-Phase KV Pool / Auto max_seq_len planning.
+  const size_t runtime_headroom =
+      eng_cfg_.use_cuda_graph ? (512ULL * 1024 * 1024) : (192ULL * 1024 * 1024);
+  size_t min_total_vram = SIZE_MAX;
+  size_t min_target_vram = SIZE_MAX;
+  size_t max_fixed_used = 0;
+  size_t gpu_kv_budget = SIZE_MAX;
+
+  for (int r = 0; r < world_size; ++r) {
+    const int dev_id = eng_cfg_.device_ids[static_cast<size_t>(r)];
+    CudaDeviceGuard guard(dev_id);
+    size_t free_b = 0;
+    size_t total_b = 0;
+    EDGENG_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t used_b = total_b - free_b;
+
+    size_t target_b = 0;
+    if (static_cast<size_t>(r) < eng_cfg_.max_vram_bytes_per_gpu.size() &&
+        eng_cfg_.max_vram_bytes_per_gpu[static_cast<size_t>(r)] > 0) {
+      target_b = std::min(
+          total_b, eng_cfg_.max_vram_bytes_per_gpu[static_cast<size_t>(r)]);
+    } else if (eng_cfg_.max_vram_bytes > 0) {
+      target_b = std::min(total_b, eng_cfg_.max_vram_bytes);
+    } else {
+      const float util =
+          std::clamp(eng_cfg_.gpu_memory_utilization, 0.10f, 0.98f);
+      target_b = static_cast<size_t>(static_cast<double>(total_b) * util);
+    }
+
+    min_total_vram = std::min(min_total_vram, total_b);
+    min_target_vram = std::min(min_target_vram, target_b);
+    max_fixed_used = std::max(max_fixed_used, used_b);
+
+    if (target_b <= used_b + runtime_headroom) {
+      char msg[320];
+      std::snprintf(
+          msg, sizeof(msg),
+          "GPU %d VRAM budget %.2f GiB is insufficient after loading fixed "
+          "weights/ViT/scratch (%.2f GiB used + %.2f GiB runtime headroom). "
+          "Raise --max-vram / --gpu-memory-utilization or disable vision.",
+          dev_id, static_cast<double>(target_b) / (1024.0 * 1024.0 * 1024.0),
+          static_cast<double>(used_b) / (1024.0 * 1024.0 * 1024.0),
+          static_cast<double>(runtime_headroom) / (1024.0 * 1024.0 * 1024.0));
+      return Status::error(-1, msg);
+    }
+    const size_t budget_from_target = target_b - used_b - runtime_headroom;
+    const size_t budget_from_free =
+        (free_b > runtime_headroom) ? (free_b - runtime_headroom) : 0;
+    gpu_kv_budget =
+        std::min(gpu_kv_budget, std::min(budget_from_target, budget_from_free));
+  }
+
+  // Exact per-slot & per-page memory math matching `init_rank_kv_pool` and
+  // `Qwen4PrefixCache::init_multi_slot`, derived from `RankShardDesc`.
+  const int32_t num_slots = eng_cfg_.max_batch_slots;
+  const auto &shard0 = parallel_plan_.ranks[0];
+  const int32_t hk_l = shard0.gdn_k_head_count;
+  const int32_t hv_l = shard0.gdn_v_head_count;
+  const int32_t dqkv_l = (2 * hk_l + hv_l) * model_cfg_.linear_key_head_dim;
+  const int32_t hkv_l = shard0.attn_kv_head_count;
+  const int32_t hc_dim = model_cfg_.hc_hidden_size();
+
+  int32_t num_gdn = 0;
+  int32_t num_attn = 0;
+  for (auto lt : model_cfg_.layer_types) {
+    if (lt == LayerType::LinearAttention)
+      ++num_gdn;
+    else
+      ++num_attn;
+  }
+  const int32_t total_kv_layers = num_attn + (has_builtin_mtp_ ? 1 : 0);
+
+  const size_t gdn_per_slot =
+      static_cast<size_t>(num_gdn) *
+          (static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float) +
+           static_cast<size_t>(dqkv_l) * 3 * sizeof(__nv_bfloat16) +
+           static_cast<size_t>(kMaxExchangeTokens) * dqkv_l *
+               sizeof(__nv_bfloat16) +
+           static_cast<size_t>(kMaxExchangeTokens) * (2 * hk_l + hv_l) * 128 *
+               sizeof(float) +
+           static_cast<size_t>(kMaxExchangeTokens) * 2 * hv_l * sizeof(float) +
+           4096ULL) +
+      static_cast<size_t>(hc_dim) * (model_cfg_.ple_conv_state_len() + 2) *
+          sizeof(__nv_bfloat16);
+
+  const size_t fixed_ring_per_slot =
+      static_cast<size_t>(total_kv_layers) *
+      (static_cast<size_t>(kRawIndexerRing) *
+           (128 * sizeof(float) + 3 * sizeof(int32_t)) +
+       1024ULL);
+
+  // One physical 16-token KV page across all `total_kv_layers` (shared by ALL
+  // active batch slots and GPU prefix cache!).
+  const size_t shared_kv_bytes_per_page =
+      static_cast<size_t>(total_kv_layers) *
+      (static_cast<size_t>(hkv_l) * kKvPageSize *
+           (2ULL * model_cfg_.head_dim + 2ULL * sizeof(float)) +
+       4ULL * (128ULL + sizeof(float)));
+
+  const size_t raw_layer_page =
+      static_cast<size_t>(hkv_l) * kKvPageSize *
+          (2ULL * model_cfg_.head_dim + 2ULL * sizeof(float)) +
+      4ULL * (128ULL + sizeof(float));
+  const size_t layer_page_aligned = (raw_layer_page + 63ULL) & ~63ULL;
+  const size_t prefix_kv_page_bytes =
+      static_cast<size_t>(total_kv_layers) * layer_page_aligned;
+
+  // Per-snapshot GDN recurrent + conv + PLE + last_hc + rings + 1 tail page
+  // (+ fixed 5 MiB DFlash2 sliding KV ring when DFlash2 is enabled).
+  const size_t dflash2_ring_bytes =
+      use_dflash2_ ? dflash2_slot_kv_bytes(dflash_cfg_, shard0.dflash_tp_size)
+                   : 0ULL;
+  const size_t raw_rec_snap =
+      static_cast<size_t>(num_gdn) *
+          (static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float) +
+           static_cast<size_t>(dqkv_l) * 3 * sizeof(__nv_bfloat16)) +
+      (2ULL * 4 * 2048 * 2) + (4ULL * 2048 * 2) +
+      static_cast<size_t>(total_kv_layers) * 3ULL *
+          (128ULL * sizeof(float) + 3ULL * sizeof(int32_t)) +
+      prefix_kv_page_bytes;
+  const size_t rec_dflash2_off = (raw_rec_snap + 255ULL) & ~255ULL;
+  const size_t prefix_rec_snap_bytes =
+      (rec_dflash2_off + dflash2_ring_bytes + 255ULL) & ~255ULL;
+
+  // Tier-2 Pinned Host RAM KV Pool sizing (independent of GPU max_seq_len!).
+  int32_t plan_host_snaps = 0;
+  int32_t plan_host_kv_pages = 0;
+  if (eng_cfg_.enable_prefix_cache) {
+    size_t host_budget_total = 0;
+    const size_t avail_host = probe_host_mem_info().avail_bytes;
+    if (eng_cfg_.host_kv_cache_bytes == 0) {
+      host_budget_total = 0;
+    } else if (eng_cfg_.host_kv_cache_bytes > 0) {
+      host_budget_total = static_cast<size_t>(eng_cfg_.host_kv_cache_bytes);
+      constexpr size_t kMinOsHeadroom = 2ULL * 1024 * 1024 * 1024;
+      if (avail_host > 0 && host_budget_total + kMinOsHeadroom > avail_host) {
+        char msg[256];
+        std::snprintf(
+            msg, sizeof(msg),
+            "Requested --host-kv-cache-size=%.2f GiB exceeds available Host "
+            "RAM (%.2f GiB MemAvailable, need >= 2.00 GiB OS headroom).",
+            static_cast<double>(host_budget_total) / (1024.0 * 1024.0 * 1024.0),
+            static_cast<double>(avail_host) / (1024.0 * 1024.0 * 1024.0));
+        return Status::error(-1, msg);
+      }
+    } else {
+      // Auto mode: reserve 22 GiB for Host PLE/embed tables + 8 GiB OS margin.
+      constexpr size_t kHostReserve = 30ULL * 1024 * 1024 * 1024;
+      if (avail_host > kHostReserve + 512ULL * 1024 * 1024) {
+        const size_t spare = avail_host - kHostReserve;
+        host_budget_total =
+            std::min<size_t>(spare / 4, 8ULL * 1024 * 1024 * 1024);
+      }
+    }
+
+    const size_t host_budget_per_rank =
+        host_budget_total / static_cast<size_t>(world_size);
+    if (host_budget_per_rank >= prefix_rec_snap_bytes) {
+      const int32_t max_h_snaps =
+          static_cast<int32_t>(host_budget_per_rank / prefix_rec_snap_bytes);
+      if (eng_cfg_.prefix_cache_host_entries > 0) {
+        plan_host_snaps =
+            std::min(eng_cfg_.prefix_cache_host_entries, max_h_snaps);
+      } else {
+        const int32_t target_h_snaps = static_cast<int32_t>(
+            (host_budget_per_rank / 4) / prefix_rec_snap_bytes);
+        plan_host_snaps =
+            std::clamp(target_h_snaps, 1, std::min(128, max_h_snaps));
+      }
+      const size_t rem_h_pages_b =
+          host_budget_per_rank -
+          static_cast<size_t>(plan_host_snaps) * prefix_rec_snap_bytes;
+      const int32_t max_h_pages =
+          static_cast<int32_t>(rem_h_pages_b / prefix_kv_page_bytes);
+      if (eng_cfg_.prefix_cache_host_kv_pages > 0) {
+        plan_host_kv_pages =
+            std::min(eng_cfg_.prefix_cache_host_kv_pages, max_h_pages);
+      } else {
+        plan_host_kv_pages = max_h_pages;
+      }
+    }
+  }
+
+  // Per-slot page tables & shared indexer score workspace sized for the model's
+  // full logical context window (e.g. 1M tokens -> 1 MiB page tables + 8 MiB).
+  const int32_t max_logical_pages =
+      (model_cfg_.max_position_embeddings + kKvPageSize - 1) / kKvPageSize;
+  const size_t active_fixed_bytes =
+      static_cast<size_t>(num_slots) *
+          (gdn_per_slot + fixed_ring_per_slot +
+           static_cast<size_t>(max_logical_pages) * sizeof(int32_t) + 4096ULL) +
+      static_cast<size_t>(kMaxExchangeTokens) *
+          static_cast<size_t>(max_logical_pages) * 4ULL * sizeof(float) +
+      static_cast<size_t>(total_kv_layers) * 4096ULL + 8ULL * 1024 * 1024;
+
+  // Small fixed GPU GDN snapshot reservation (default 8 snapshots ~= 247 MiB;
+  // GPU KV pages themselves are 100% unified with active requests!).
+  const size_t host_stage_gpu_bytes =
+      (plan_host_kv_pages > 0) ? (64ULL * prefix_kv_page_bytes + 4096ULL) : 0;
+  int32_t plan_gpu_snaps = 0;
+  size_t gpu_snap_reserved = 0;
+  if (eng_cfg_.enable_prefix_cache &&
+      gpu_kv_budget > active_fixed_bytes + host_stage_gpu_bytes +
+                          prefix_rec_snap_bytes + 2ULL * 1024 * 1024) {
+    const size_t spare_for_snaps = gpu_kv_budget - active_fixed_bytes -
+                                   host_stage_gpu_bytes - 2ULL * 1024 * 1024;
+    const int32_t max_fit_snaps =
+        static_cast<int32_t>(spare_for_snaps / prefix_rec_snap_bytes);
+    if (eng_cfg_.prefix_cache_gpu_entries > 0) {
+      plan_gpu_snaps =
+          std::min(eng_cfg_.prefix_cache_gpu_entries, max_fit_snaps);
+    } else {
+      // Reserve up to 8 hot GDN snapshots (~247 MiB), or ~6% of KV budget if
+      // VRAM is tight, leaving ~94%+ of VRAM for the unified physical KV pool.
+      const int32_t auto_snaps =
+          static_cast<int32_t>((spare_for_snaps / 16) / prefix_rec_snap_bytes);
+      plan_gpu_snaps = std::clamp(auto_snaps, 1, std::min(8, max_fit_snaps));
+    }
+    gpu_snap_reserved =
+        static_cast<size_t>(plan_gpu_snaps) * prefix_rec_snap_bytes +
+        host_stage_gpu_bytes + 2ULL * 1024 * 1024;
+  }
+
+  if (gpu_kv_budget <= active_fixed_bytes + gpu_snap_reserved +
+                           16ULL * shared_kv_bytes_per_page) {
+    char msg[320];
+    std::snprintf(
+        msg, sizeof(msg),
+        "Available GPU KV budget (%.2f GiB/GPU) cannot hold per-slot GDN "
+        "states for max_batch_size=%d (%.2f GiB) plus minimum 256-token KV "
+        "pool. Raise --max-vram or reduce --max-batch-size.",
+        static_cast<double>(gpu_kv_budget) / (1024.0 * 1024.0 * 1024.0),
+        num_slots,
+        static_cast<double>(active_fixed_bytes + gpu_snap_reserved) /
+            (1024.0 * 1024.0 * 1024.0));
+    return Status::error(-1, msg);
+  }
+
+  // 100% of remaining GPU VRAM becomes ONE unified physical KV page pool shared
+  // across ALL active batch slots and cached prefixes!
+  const size_t avail_for_kv_pages =
+      gpu_kv_budget - active_fixed_bytes - gpu_snap_reserved;
+  int32_t total_gpu_pages =
+      static_cast<int32_t>(avail_for_kv_pages / shared_kv_bytes_per_page);
+  if (eng_cfg_.max_gpu_kv_pages_override > 0) {
+    total_gpu_pages =
+        std::min(total_gpu_pages, eng_cfg_.max_gpu_kv_pages_override);
+  }
+  const int32_t max_supported_tokens =
+      std::min(model_cfg_.max_position_embeddings,
+               ((total_gpu_pages * kKvPageSize) / 256) * 256);
+
+  const bool auto_max_seq = (eng_cfg_.max_seq_len <= 0);
+  int32_t effective_max_seq = 0;
+
+  if (!auto_max_seq) {
+    if (eng_cfg_.max_seq_len > model_cfg_.max_position_embeddings) {
+      char msg[256];
+      std::snprintf(
+          msg, sizeof(msg),
+          "Requested --max-seq-len=%d exceeds model max_position_embeddings=%d",
+          eng_cfg_.max_seq_len, model_cfg_.max_position_embeddings);
+      return Status::error(-1, msg);
+    }
+    const int32_t req_pages =
+        (eng_cfg_.max_seq_len + kKvPageSize - 1) / kKvPageSize;
+    if (req_pages > total_gpu_pages) {
+      const size_t req_kv_bytes =
+          static_cast<size_t>(req_pages) * shared_kv_bytes_per_page;
+      const double needed_gib =
+          static_cast<double>(max_fixed_used + runtime_headroom +
+                              active_fixed_bytes + gpu_snap_reserved +
+                              req_kv_bytes) /
+          (1024.0 * 1024.0 * 1024.0);
+      char msg[384];
+      std::snprintf(
+          msg, sizeof(msg),
+          "Requested max_seq_len=%d requires %d KV pages (%.2f GiB/GPU), but "
+          "unified GPU KV pool has %d pages (%.2f GiB/GPU). Reduce "
+          "--max-seq-len <= %d, use --max-seq-len auto, or raise --max-vram "
+          ">= %.2f GiB.",
+          eng_cfg_.max_seq_len, req_pages,
+          static_cast<double>(req_kv_bytes) / (1024.0 * 1024.0 * 1024.0),
+          total_gpu_pages,
+          static_cast<double>(avail_for_kv_pages) / (1024.0 * 1024.0 * 1024.0),
+          max_supported_tokens, needed_gib);
+      return Status::error(-1, msg);
+    }
+    effective_max_seq = eng_cfg_.max_seq_len;
+  } else {
+    if (max_supported_tokens < 256) {
+      return Status::error(
+          -1, "Insufficient GPU VRAM budget to derive effective max_seq_len");
+    }
+    effective_max_seq = max_supported_tokens;
+  }
+
+  eng_cfg_.max_seq_len = effective_max_seq;
+
+  // 6. Phase 2: Pre-allocate ONE unified physical GPU KV pool + per-slot GDN
+  //    states & page tables on all ranks.
+  st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+    CudaDeviceGuard guard(dev_id);
+    auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+    return impl_->init_rank_kv_pool(rt, model_cfg_, eng_cfg_, total_gpu_pages,
+                                    max_logical_pages, has_builtin_mtp_);
+  });
+  if (!st.is_ok())
+    return st;
+
+  // 7. Phase 2b: Bind unified physical GPU KV pool manager & optional Two-Tier
+  //    Prefix Cache snapshots + Pinned Host KV spill pool.
+  {
+    std::vector<std::vector<RankStatePointers>> rptrs(
+        static_cast<size_t>(world_size));
+    for (int r = 0; r < world_size; ++r) {
+      auto &rt = *impl_->ranks[static_cast<size_t>(r)];
+      rptrs[static_cast<size_t>(r)].reserve(rt.slots.size());
+      for (size_t s = 0; s < rt.slots.size(); ++s) {
+        const auto &sl = rt.slots[s];
+        RankStatePointers p;
+        p.rank = r;
+        p.device_id = rt.device_id;
+        p.num_gdn_layers = static_cast<int32_t>(sl.gdn_states.size());
+        p.gdn_hv_local = rt.gdn_cfg.num_v_heads;
+        p.gdn_dqkv_local =
+            (2 * rt.gdn_cfg.num_k_heads + rt.gdn_cfg.num_v_heads) *
+            rt.gdn_cfg.head_dim;
+        p.attn_hkv_local = rt.attn_cfg.num_kv_heads;
+        p.attn_head_dim = model_cfg_.head_dim;
+        p.has_mtp = has_builtin_mtp_;
+        p.gdn_states = sl.gdn_states;
+        p.gdn_convs = sl.gdn_convs;
+        p.ple_conv_state = sl.ple_conv_state;
+        p.last_hc = sl.last_hc;
+        for (const auto &kv_slot : sl.attn_kv) {
+          p.k_cache.push_back(kv_slot.kv.k_cache);
+          p.v_cache.push_back(kv_slot.kv.v_cache);
+          p.k_scales.push_back(kv_slot.kv.k_scales);
+          p.v_scales.push_back(kv_slot.kv.v_scales);
+          p.k_comp_i8.push_back(kv_slot.k_comp_i8);
+          p.k_comp_scale.push_back(kv_slot.k_comp_scale);
+          p.k_raw_ring.push_back(kv_slot.k_raw_ring);
+          p.k_pos_ring.push_back(kv_slot.k_pos_ring);
+        }
+        if (has_builtin_mtp_) {
+          p.k_cache.push_back(sl.mtp_kv.kv.k_cache);
+          p.v_cache.push_back(sl.mtp_kv.kv.v_cache);
+          p.k_scales.push_back(sl.mtp_kv.kv.k_scales);
+          p.v_scales.push_back(sl.mtp_kv.kv.v_scales);
+          p.k_comp_i8.push_back(sl.mtp_kv.k_comp_i8);
+          p.k_comp_scale.push_back(sl.mtp_kv.k_comp_scale);
+          p.k_raw_ring.push_back(sl.mtp_kv.k_raw_ring);
+          p.k_pos_ring.push_back(sl.mtp_kv.k_pos_ring);
+        }
+        p.num_attn_layers = static_cast<int32_t>(p.k_cache.size());
+        if (use_dflash2_ && rt.dflash2.active) {
+          p.dflash2_kv_ring = rt.dflash2.slot_kv_rings[s];
+          p.dflash2_kv_bytes = rt.dflash2.slot_kv_bytes;
+        }
+        rptrs[static_cast<size_t>(r)].push_back(std::move(p));
+      }
+    }
+    Qwen4PrefixCacheConfig pccfg;
+    pccfg.prefix_caching_enabled =
+        eng_cfg_.enable_prefix_cache && (plan_gpu_snaps > 0);
+    pccfg.total_gpu_kv_pages = total_gpu_pages;
+    pccfg.max_gpu_entries = plan_gpu_snaps;
+    pccfg.max_host_entries = pccfg.prefix_caching_enabled ? plan_host_snaps : 0;
+    pccfg.max_host_kv_pages =
+        pccfg.prefix_caching_enabled ? plan_host_kv_pages : 0;
+    st = impl_->prefix_cache.init_multi_slot(pccfg, rptrs);
+    if (!st.is_ok())
+      return st;
+    has_prefix_cache_ = impl_->prefix_cache.prefix_caching_enabled();
+  }
+
+  // Record finalized memory plan & emit concise startup summary.
+  const auto pc_stats = prefix_cache_stats();
+  mem_plan_.effective_max_seq_len = effective_max_seq;
+  mem_plan_.max_seq_len_auto = auto_max_seq;
+  mem_plan_.gpu_total_bytes_min = min_total_vram;
+  mem_plan_.gpu_target_bytes_min = min_target_vram;
+  mem_plan_.gpu_fixed_used_max = max_fixed_used;
+  mem_plan_.gpu_kv_pool_bytes_per_rank =
+      impl_->ranks[0]->kv_arena.used_bytes() +
+      pc_stats.gpu_snapshot_bytes_per_rank;
+  mem_plan_.gpu_total_kv_pages = total_gpu_pages;
+  mem_plan_.gpu_prefix_snapshots = has_prefix_cache_ ? plan_gpu_snaps : 0;
+  mem_plan_.host_kv_pool_bytes_total = pc_stats.host_bytes_total;
+  mem_plan_.host_prefix_snapshots = pc_stats.max_host_entries;
+  mem_plan_.host_prefix_kv_pages = pc_stats.max_host_kv_pages;
+
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  std::fprintf(
+      stderr,
+      "[EdgeNG] Qwen4 Memory Plan (%d GPU%s, target=%.2f/%.2f GiB, "
+      "fixed=%.2f GiB): effective_max_seq_len=%d (%s) | max_batch=%d | "
+      "Unified GPU KV Pool=%.2f GiB/GPU (%d pages / %dK tok shared, %d GDN "
+      "snapshots) | Host KV Pool=%.2f GiB (%d snapshots, %d pages / %dK tok)\n",
+      world_size, (world_size > 1 ? "s" : ""),
+      static_cast<double>(mem_plan_.gpu_target_bytes_min) / kGiB,
+      static_cast<double>(mem_plan_.gpu_total_bytes_min) / kGiB,
+      static_cast<double>(mem_plan_.gpu_fixed_used_max) / kGiB,
+      mem_plan_.effective_max_seq_len,
+      (mem_plan_.max_seq_len_auto ? "auto" : "explicit"), num_slots,
+      static_cast<double>(mem_plan_.gpu_kv_pool_bytes_per_rank) / kGiB,
+      mem_plan_.gpu_total_kv_pages,
+      (mem_plan_.gpu_total_kv_pages * kKvPageSize) / 1000,
+      mem_plan_.gpu_prefix_snapshots,
+      static_cast<double>(mem_plan_.host_kv_pool_bytes_total) / kGiB,
+      mem_plan_.host_prefix_snapshots, mem_plan_.host_prefix_kv_pages,
+      (mem_plan_.host_prefix_kv_pages * kKvPageSize) / 1000);
+
+  if (eng_cfg_.prefault_host_tables) {
+    // Release GPU-resident weight shards from OS page cache while preserving
+    // the Host PLE + embed_tokens shard so it stays hot in RAM.
+    impl_->archive.advise_dontneed_except({"ple_embedding", "embed_tokens"});
+    impl_->host_tables.prefault_tables(8);
+  }
+  for (int32_t s = 0; s < eng_cfg_.max_batch_slots; ++s) {
+    st = reset_sequence(s);
+    if (!st.is_ok())
+      return st;
+  }
+  return Status::ok();
+}
+
+Status Qwen4DualGpuEngine::warmup(int32_t default_mtp_k) {
+  if (!impl_ || slots_.empty()) {
+    return Status::error(-1, "Engine must be initialized before warmup");
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool saved_pc = has_prefix_cache_;
+  const uint64_t saved_rng = rng_state_;
+  has_prefix_cache_ = false;
+
+  auto cleanup = [&]() {
+    (void)reset_sequence(0);
+    slots_[0].in_use = false;
+    has_prefix_cache_ = saved_pc;
+    rng_state_ = saved_rng;
+  };
+
+  // 1. Prefill warmup (1 full chunk <= 512 tokens) to trigger lazy CUDA module
+  //    loading, dynamic SMEM attributes, PCIe AllReduce paths, and P0 clocks.
+  const int32_t warm_prefill = std::min(
+      eng_cfg_.max_chunk_tokens, std::max(16, eng_cfg_.max_seq_len - 32));
+  std::vector<int32_t> dummy_prompt(static_cast<size_t>(warm_prefill), 1);
+  int32_t first_tok = -1;
+  auto st = prefill_with_embeds(dummy_prompt.data(), nullptr, nullptr,
+                                warm_prefill, 0.0f, first_tok, nullptr, nullptr,
+                                /*slot_id=*/0);
+  if (!st.is_ok()) {
+    cleanup();
+    return st;
+  }
+
+  // 2. Pre-capture hot B=1 (slot 0) Whole-Step CUDA Graphs:
+  //    - Dense buckets: 256 (short prompts <=256) and 512 (257..512)
+  //    - Sparse buckets: 4K, 8K, 16K (covering typical 2K..16K agent prompts)
+  int32_t graphs_warmed = 0;
+  const int32_t max_spec_k =
+      use_dflash2_ ? std::min(eng_cfg_.max_mtp_k, dflash_cfg_.block_size - 1)
+                   : eng_cfg_.max_mtp_k;
+  const int32_t warm_k =
+      has_mtp_ ? std::clamp(default_mtp_k, 0, max_spec_k) : 0;
+  if (eng_cfg_.use_cuda_graph) {
+    auto &sl = slots_[0];
+    int32_t next_tok = -1;
+    // Short-prompt dense bucket (code 1: <= 256 tokens): K=0 and K=warm_k.
+    if (warm_prefill >= 64) {
+      sl.main_kv_len = 64;
+      sl.mtp_kv_len = has_builtin_mtp_ ? 63 : 0;
+      sl.next_text_pos = 64;
+      sl.mrope_pos_delta = 0;
+      sl.pending_tok = 1;
+    }
+    st = decode_step(0.0f, next_tok, nullptr, 0);
+    if (!st.is_ok()) {
+      cleanup();
+      return st;
+    }
+    ++graphs_warmed;
+
+    if (warm_k > 0) {
+      std::vector<int32_t> acc;
+      st = mtp_step(warm_k, 0.0f, acc, nullptr, 0);
+      if (!st.is_ok()) {
+        cleanup();
+        return st;
+      }
+      graphs_warmed += 2; // Whole-Draft + Whole-Verify (dense <=256)
+
+      // Medium-prompt dense bucket (code 2: 257..512 tokens) when pref >= 320.
+      if (warm_prefill >= 320) {
+        sl.main_kv_len = 320;
+        sl.mtp_kv_len = has_builtin_mtp_ ? 319 : 0;
+        sl.next_text_pos = 320;
+        sl.mrope_pos_delta = 0;
+        sl.pending_tok = 1;
+        st = mtp_step(warm_k, 0.0f, acc, nullptr, 0);
+        if (!st.is_ok()) {
+          cleanup();
+          return st;
+        }
+        graphs_warmed += 2;
+      }
+    }
+
+    const int32_t sparse_targets[] = {2064, 4112, 8208}; // 4K, 8K, 16K buckets
+    std::vector<int32_t> active_targets;
+    int32_t max_needed_pages = 0;
+    const int32_t total_free_pages =
+        static_cast<int32_t>(sl.page_table.size()) + available_kv_pages();
+    for (int32_t tkv : sparse_targets) {
+      if (tkv <= model_cfg_.indexer_budget)
+        continue;
+      const int32_t need_pg =
+          (tkv + warm_k + 32 + kKvPageSize - 1) / kKvPageSize;
+      if (tkv + warm_k + 32 <= eng_cfg_.max_seq_len &&
+          need_pg <= total_free_pages) {
+        active_targets.push_back(tkv);
+        max_needed_pages = std::max(max_needed_pages, need_pg);
+      }
+    }
+
+    if (!active_targets.empty()) {
+      st = ensure_slot_pages(0, max_needed_pages);
+      if (!st.is_ok()) {
+        cleanup();
+        return st;
+      }
+      int32_t max_phys = 0;
+      for (int32_t p : sl.page_table) {
+        max_phys = std::max(max_phys, p);
+      }
+      const int32_t zero_pages = max_phys + 1;
+      const int32_t hkv_l = parallel_plan_.ranks[0].attn_kv_head_count;
+      const size_t sc_bytes =
+          static_cast<size_t>(zero_pages) * hkv_l * kKvPageSize * sizeof(float);
+      const size_t kc_sc_bytes =
+          static_cast<size_t>(zero_pages) * 4 * sizeof(float);
+
+      // Zero KV & compressed-key scales for warmup pages so uninitialized VRAM
+      // never introduces NaN/Inf during sparse graph capture.
+      st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+        CudaDeviceGuard guard(dev_id);
+        auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+        auto &rsl = rt.slots[0];
+        for (auto &akv : rsl.attn_kv) {
+          EDGENG_CUDA_CHECK(
+              cudaMemsetAsync(akv.kv.k_scales, 0, sc_bytes, rt.stream.get()));
+          EDGENG_CUDA_CHECK(
+              cudaMemsetAsync(akv.kv.v_scales, 0, sc_bytes, rt.stream.get()));
+          EDGENG_CUDA_CHECK(cudaMemsetAsync(akv.k_comp_scale, 0, kc_sc_bytes,
+                                            rt.stream.get()));
+        }
+        if (has_builtin_mtp_ && rsl.mtp_kv.kv.k_scales != nullptr) {
+          EDGENG_CUDA_CHECK(cudaMemsetAsync(rsl.mtp_kv.kv.k_scales, 0, sc_bytes,
+                                            rt.stream.get()));
+          EDGENG_CUDA_CHECK(cudaMemsetAsync(rsl.mtp_kv.kv.v_scales, 0, sc_bytes,
+                                            rt.stream.get()));
+          EDGENG_CUDA_CHECK(cudaMemsetAsync(rsl.mtp_kv.k_comp_scale, 0,
+                                            kc_sc_bytes, rt.stream.get()));
+        }
+        return Status::ok();
+      });
+      if (!st.is_ok()) {
+        cleanup();
+        return st;
+      }
+
+      for (int32_t tkv : active_targets) {
+        sl.main_kv_len = tkv;
+        sl.mtp_kv_len = has_builtin_mtp_ ? (tkv - 1) : 0;
+        sl.next_text_pos = tkv;
+        sl.mrope_pos_delta = 0;
+        sl.pending_tok = 1;
+        if (warm_k > 0) {
+          std::vector<int32_t> acc;
+          st = mtp_step(warm_k, 0.0f, acc, nullptr, 0);
+          if (!st.is_ok()) {
+            cleanup();
+            return st;
+          }
+          graphs_warmed += 2;
+        } else {
+          st = decode_step(0.0f, next_tok, nullptr, 0);
+          if (!st.is_ok()) {
+            cleanup();
+            return st;
+          }
+          ++graphs_warmed;
+        }
+      }
+    }
+  }
+
+  // 3. Minimal ViT warmup (image_hash = 0 bypasses LRU cache) to initialize
+  //    cuBLAS handles and vision kernels once before serving.
+  bool vision_warmed = false;
+  if (has_vision_) {
+    const int32_t m = std::max(2, vision_cfg_.spatial_merge_size);
+    const std::array<int32_t, 3> g = {1, m, m};
+    std::vector<uint16_t> dummy_px(
+        static_cast<size_t>(m * m) * vision_cfg_.patch_input_dim(), 0);
+    std::vector<uint16_t> vis_emb;
+    st = impl_->vision_encoder.encode_image(dummy_px.data(), g,
+                                            /*image_hash=*/0, vis_emb);
+    if (!st.is_ok()) {
+      cleanup();
+      return st;
+    }
+    vision_warmed = true;
+  }
+
+  cleanup();
+  const auto t1 = std::chrono::steady_clock::now();
+  const double warm_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  std::fprintf(stderr,
+               "[EdgeNG] Warmup complete in %.1f ms (prefill=%d, graphs=%d, "
+               "mtp_k=%d, vision=%d)\n",
+               warm_ms, warm_prefill, graphs_warmed, warm_k,
+               vision_warmed ? 1 : 0);
+  return Status::ok();
+}
+
+int32_t Qwen4DualGpuEngine::available_kv_pages() const {
+  return impl_ ? impl_->prefix_cache.available_gpu_pages() : 0;
+}
+
+Status Qwen4DualGpuEngine::upload_slot_page_table_range(int32_t slot_id,
+                                                        int32_t start_lp,
+                                                        int32_t count) {
+  if (count <= 0)
+    return Status::ok();
+  const auto &sl = slots_[static_cast<size_t>(slot_id)];
+  const int32_t *src = sl.page_table.data() + start_lp;
+  const size_t bytes = static_cast<size_t>(count) * sizeof(int32_t);
+  return impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+    CudaDeviceGuard guard(dev_id);
+    auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+    int32_t *h_pin = rt.h_page_table_pin.data() +
+                     static_cast<size_t>(slot_id) * rt.max_logical_pages +
+                     start_lp;
+    std::memcpy(h_pin, src, bytes);
+    int32_t *dst =
+        rt.slots[static_cast<size_t>(slot_id)].d_page_table + start_lp;
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(dst, h_pin, bytes, cudaMemcpyHostToDevice,
+                                      rt.stream.get()));
+    return Status::ok();
+  });
+}
+
+Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
+                                             int32_t needed_pages) {
+  auto &sl = slots_[static_cast<size_t>(slot_id)];
+  const int32_t cur = static_cast<int32_t>(sl.page_table.size());
+  if (needed_pages <= cur)
+    return Status::ok();
+  const int32_t add = needed_pages - cur;
+  std::vector<int32_t> new_phys;
+  auto st = impl_->prefix_cache.allocate_pages(add, new_phys);
+  if (!st.is_ok())
+    return st;
+  sl.page_table.insert(sl.page_table.end(), new_phys.begin(), new_phys.end());
+  return upload_slot_page_table_range(slot_id, cur, add);
+}
+
+Status Qwen4DualGpuEngine::acquire_slot(int32_t &slot_id_out) {
+  for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+    if (!slots_[static_cast<size_t>(s)].in_use) {
+      slots_[static_cast<size_t>(s)].in_use = true;
+      slot_id_out = s;
+      return reset_sequence(s);
+    }
+  }
+  return Status::error(-1, "No free batch slot available");
+}
+
+Status Qwen4DualGpuEngine::release_slot(int32_t slot_id) {
+  if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+    return Status::error(-1, "Invalid slot_id");
+  }
+  auto &sl = slots_[static_cast<size_t>(slot_id)];
+  if (has_prefix_cache_ && sl.main_kv_len >= 32 &&
+      static_cast<int32_t>(sl.active_tokens.size()) == sl.main_kv_len) {
+    (void)save_prefix_checkpoint(slot_id);
+  }
+  // Ensure any in-flight async host-prefix restore is synchronized before
+  // releasing the slot's physical KV pages or recurrent buffers.
+  if (impl_ && sl.pending_prefill.active && sl.pending_prefill.cursor == 0) {
+    (void)impl_->prefix_cache.finalize_async_restore(-1);
+    for (auto &rt : impl_->ranks) {
+      rt->async_restore_evts = LayerRestoreEvents{};
+    }
+  }
+  // Release physical KV pages immediately back to the unified pool (indexed
+  // full pages remain hot in GPU VRAM as evictable prefix cache!).
+  if (impl_ && !sl.page_table.empty()) {
+    impl_->prefix_cache.release_pages(sl.page_table);
+    sl.page_table.clear();
+  }
+  sl.in_use = false;
+  sl.lazy_reset_pending = false;
+  sl.main_kv_len = 0;
+  sl.mtp_kv_len = 0;
+  sl.pending_tok = -1;
+  sl.active_tokens.clear();
+  sl.active_img_sigs.clear();
+  sl.pending_prefill.clear();
+  return Status::ok();
+}
+
+Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
+  if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+    return Status::error(-1, "Invalid slot_id in reset_sequence");
+  }
+  auto &sl = slots_[static_cast<size_t>(slot_id)];
+  if (impl_ && !sl.page_table.empty()) {
+    impl_->prefix_cache.release_pages(sl.page_table);
+    sl.page_table.clear();
+  }
+  sl.main_kv_len = 0;
+  sl.mtp_kv_len = 0;
+  sl.next_text_pos = 0;
+  sl.mrope_pos_delta = 0;
+  sl.pending_tok = -1;
+  sl.lazy_reset_pending = false;
+  sl.active_tokens.clear();
+  sl.active_img_sigs.clear();
+  sl.pending_prefill.clear();
+  sl.ple_ctx = {model_cfg_.eos_token_id, model_cfg_.eos_token_id};
+
+  return impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+    CudaDeviceGuard guard(dev_id);
+    auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+    rt.bind_slot(slot_id);
+    const int32_t hv_l = rt.gdn_cfg.num_v_heads;
+    const int32_t dqkv_l =
+        (2 * rt.gdn_cfg.num_k_heads + hv_l) * rt.gdn_cfg.head_dim;
+
+    for (size_t i = 0; i < rt.gdn_states.size(); ++i) {
+      EDGENG_CUDA_CHECK(
+          cudaMemsetAsync(rt.gdn_states[i], 0,
+                          static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float),
+                          rt.stream.get()));
+      EDGENG_CUDA_CHECK(cudaMemsetAsync(rt.gdn_convs[i], 0,
+                                        static_cast<size_t>(dqkv_l) * 3 *
+                                            sizeof(__nv_bfloat16),
+                                        rt.stream.get()));
+    }
+    EDGENG_CUDA_CHECK(cudaMemsetAsync(
+        rt.ple_conv_state, 0,
+        static_cast<size_t>(model_cfg_.hc_hidden_size()) *
+            model_cfg_.ple_conv_state_len() * sizeof(__nv_bfloat16),
+        rt.stream.get()));
+    if (rt.dflash2.active) {
+      auto dst = rt.dflash2.clear_slot(slot_id, rt.stream.get());
+      if (!dst.is_ok())
+        return dst;
+    }
+    EDGENG_CUDA_CHECK(cudaStreamSynchronize(rt.stream.get()));
+    return Status::ok();
+  });
+}
+
+Status Qwen4DualGpuEngine::prepare_next_request_lazy(int32_t slot_id) {
+  auto &sl = slots_[static_cast<size_t>(slot_id)];
+  if (has_prefix_cache_ && sl.main_kv_len >= 32 &&
+      static_cast<int32_t>(sl.active_tokens.size()) == sl.main_kv_len) {
+    auto st = save_prefix_checkpoint(slot_id);
+    if (!st.is_ok())
+      return st;
+  }
+  return reset_sequence(slot_id);
+}
+
+Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
+  auto &sl = slots_[static_cast<size_t>(slot_id)];
+  if (!has_prefix_cache_ || sl.main_kv_len < 32 ||
+      static_cast<int32_t>(sl.active_tokens.size()) != sl.main_kv_len) {
+    return Status::ok();
+  }
+  if (has_builtin_mtp_ && sl.mtp_kv_len != sl.main_kv_len - 1) {
+    return Status::ok();
+  }
+  const int32_t eid = impl_->prefix_cache.begin_save_paged(
+      sl.active_tokens.data(), sl.main_kv_len, sl.active_img_sigs,
+      sl.page_table, sl.next_text_pos, sl.mrope_pos_delta, sl.ple_ctx);
+  if (eid < 0)
+    return Status::ok();
+
+  auto st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
+    CudaDeviceGuard guard(dev_id);
+    auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+    return impl_->prefix_cache.save_rank(rank, eid, rt.stream.get(), slot_id);
+  });
+  if (!st.is_ok())
+    return st;
+  // Non-blocking commit: kicks off proactive background D2H on all ranks'
+  // `d2h_stream` (ordered in hardware behind `save_rank` via event)!
+  impl_->prefix_cache.commit_save(eid);
+  return Status::ok();
+}
+
+void Qwen4DualGpuEngine::clear_prefix_cache() {
+  if (impl_)
+    impl_->prefix_cache.clear();
+}
+
+Qwen4PrefixCacheStats Qwen4DualGpuEngine::prefix_cache_stats() const {
+  return impl_ ? impl_->prefix_cache.stats() : Qwen4PrefixCacheStats{};
+}
+
+size_t Qwen4DualGpuEngine::weight_bytes_used(int rank) const {
+  if (!impl_ || rank < 0 || rank >= static_cast<int>(impl_->ranks.size()))
+    return 0;
+  return impl_->ranks[static_cast<size_t>(rank)]->weight_arena.used_bytes();
+}
+
+size_t Qwen4DualGpuEngine::scratch_bytes_used(int rank) const {
+  if (!impl_ || rank < 0 || rank >= static_cast<int>(impl_->ranks.size()))
+    return 0;
+  const auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+  return rt.scratch_arena.used_bytes() + rt.kv_arena.used_bytes();
+}
+
+CommBackendKind Qwen4DualGpuEngine::comm_backend() const {
+  for (size_t i = 0; i < comm_groups_.num_groups(); ++i) {
+    const CommGroup *g = comm_groups_.group_by_id(static_cast<int32_t>(i));
+    if (g != nullptr && g->comm != nullptr) {
+      return g->comm->active_kind();
+    }
+  }
+  return CommBackendKind::Unknown;
+}
+
+size_t Qwen4DualGpuEngine::vision_weight_bytes_used(int rank) const {
+  if (!impl_)
+    return 0;
+  if (rank < 0)
+    return impl_->vision_encoder.weight_bytes_used(-1);
+  if (rank >= static_cast<int>(eng_cfg_.device_ids.size()))
+    return 0;
+  return impl_->vision_encoder.weight_bytes_for_device(
+      eng_cfg_.device_ids[static_cast<size_t>(rank)]);
+}
+
+} // namespace edgeng::models::qwen4_moe

@@ -1,13 +1,17 @@
 add_library(edgeng_model_qwen4_moe SHARED
   src/config.cpp
+  src/decode_step.cu
   src/dflash2.cu
+  src/forward_layers.cu
   src/parallel_plan.cpp
   src/ple_host_table.cpp
+  src/prefill.cu
   src/prefix_cache.cu
   src/qwen4_ops.cu
+  src/rank_runtime.cu
+  src/serving_backend.cpp
   src/vision_encoder.cu
   src/weight_loader.cu
-  src/runner.cu
 )
 add_library(edgeng::model_qwen4_moe ALIAS edgeng_model_qwen4_moe)
 

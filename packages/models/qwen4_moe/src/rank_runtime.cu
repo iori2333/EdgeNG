@@ -679,6 +679,7 @@ Qwen4DualGpuEngine::Qwen4DualGpuEngine() = default;
 
 Qwen4DualGpuEngine::~Qwen4DualGpuEngine() {
   if (impl_) {
+    cancel_pending_offload_for_slot(-1);
     impl_->workers.stop();
     impl_->ranks.clear();
     impl_->pkt_exchange.release();
@@ -1638,23 +1639,176 @@ Status Qwen4DualGpuEngine::upload_slot_page_table_range(int32_t slot_id,
   });
 }
 
+Status Qwen4DualGpuEngine::poll_and_commit_pending_offload(bool force_wait) {
+  if (!pending_offload_.active || !impl_)
+    return Status::ok();
+  if (!force_wait &&
+      !impl_->prefix_cache.is_offload_epoch_ready(pending_offload_.epoch)) {
+    return Status::ok();
+  }
+  if (force_wait && pending_offload_.epoch > 0) {
+    std::vector<cudaStream_t> rank_streams;
+    rank_streams.reserve(impl_->ranks.size());
+    for (const auto &rt : impl_->ranks) {
+      rank_streams.push_back(rt->stream.get());
+    }
+    EDGENG_TRY(impl_->prefix_cache.wait_offload_epoch(pending_offload_.epoch,
+                                                      &rank_streams));
+  }
+
+  std::vector<int32_t> min_lp(slots_.size(), INT_MAX);
+  std::vector<int32_t> max_lp(slots_.size(), -1);
+  const size_t n = pending_offload_.slots.size();
+  for (size_t k = 0; k < n; ++k) {
+    const int32_t s = pending_offload_.slots[k];
+    const int32_t lp = pending_offload_.lps[k];
+    auto &tsl = slots_[static_cast<size_t>(s)];
+    tsl.page_table[static_cast<size_t>(lp)] =
+        pending_offload_.neg_host_pages[k];
+    tsl.has_host_pages = true;
+    tsl.num_host_pages += 1;
+    min_lp[static_cast<size_t>(s)] =
+        std::min(min_lp[static_cast<size_t>(s)], lp);
+    max_lp[static_cast<size_t>(s)] =
+        std::max(max_lp[static_cast<size_t>(s)], lp);
+  }
+  for (size_t s = 0; s < slots_.size(); ++s) {
+    if (max_lp[s] >= min_lp[s]) {
+      EDGENG_TRY(upload_slot_page_table_range(
+          static_cast<int32_t>(s), min_lp[s], max_lp[s] - min_lp[s] + 1));
+    }
+  }
+  impl_->prefix_cache.complete_offload_active_pages(pending_offload_.gpu_phys);
+  pending_offload_.clear();
+  return Status::ok();
+}
+
+void Qwen4DualGpuEngine::cancel_pending_offload_for_slot(int32_t slot_id) {
+  if (!pending_offload_.active || !impl_)
+    return;
+  if (slot_id >= 0) {
+    bool touches = false;
+    for (int32_t s : pending_offload_.slots) {
+      if (s == slot_id) {
+        touches = true;
+        break;
+      }
+    }
+    if (!touches)
+      return;
+  }
+  impl_->prefix_cache.cancel_offload_active_pages(
+      pending_offload_.epoch, pending_offload_.neg_host_pages);
+  pending_offload_.clear();
+}
+
+Status
+Qwen4DualGpuEngine::maybe_start_proactive_offload(int32_t prefer_slot_id) {
+  if (pending_offload_.active || !impl_ ||
+      !eng_cfg_.enable_active_uva_offload ||
+      impl_->prefix_cache.max_host_kv_pages() <= 0 ||
+      eng_cfg_.offload_low_watermark_pages <= 0) {
+    return Status::ok();
+  }
+  const int32_t low_wm =
+      std::min(std::max(16, eng_cfg_.offload_low_watermark_pages),
+               std::max(16, mem_plan_.gpu_total_kv_pages / 8));
+  const int32_t avail_gpu = impl_->prefix_cache.available_gpu_pages();
+  if (avail_gpu >= low_wm)
+    return Status::ok();
+
+  const int32_t per_slot_budget =
+      mem_plan_.gpu_total_kv_pages / std::max(1, eng_cfg_.max_batch_slots);
+  const int32_t eff_sink =
+      std::max(0, std::min(eng_cfg_.sink_gpu_kv_pages, per_slot_budget / 8));
+  const int32_t default_hot =
+      std::max(4, std::min(eng_cfg_.hot_gpu_kv_window_pages,
+                           std::max(4, per_slot_budget / 2)));
+  const int32_t target = std::clamp(low_wm - avail_gpu + 16, 16, 64);
+
+  std::vector<int32_t> v_slots, v_lps, v_phys;
+  v_slots.reserve(static_cast<size_t>(target));
+  v_lps.reserve(static_cast<size_t>(target));
+  v_phys.reserve(static_cast<size_t>(target));
+
+  for (size_t idx = 0;
+       idx < slots_.size() && static_cast<int32_t>(v_phys.size()) < target;
+       ++idx) {
+    const int32_t s = static_cast<int32_t>(
+        (static_cast<size_t>(std::max(0, prefer_slot_id)) + idx) %
+        slots_.size());
+    const auto &cand = slots_[static_cast<size_t>(s)];
+    if (cand.page_table.empty())
+      continue;
+    int32_t sealed_end = cand.main_kv_len / kKvPageSize;
+    if (has_builtin_mtp_) {
+      sealed_end = std::min(sealed_end,
+                            std::max(0, (cand.mtp_kv_len / kKvPageSize) - 1));
+    }
+    sealed_end =
+        std::min(sealed_end, static_cast<int32_t>(cand.page_table.size()));
+    const int32_t evict_end = std::max(eff_sink, sealed_end - default_hot);
+    for (int32_t lp = eff_sink;
+         lp < evict_end && static_cast<int32_t>(v_phys.size()) < target; ++lp) {
+      const int32_t phys = cand.page_table[static_cast<size_t>(lp)];
+      if (phys >= 0) {
+        v_slots.push_back(s);
+        v_lps.push_back(lp);
+        v_phys.push_back(phys);
+      }
+    }
+  }
+  if (v_phys.empty())
+    return Status::ok();
+
+  std::vector<cudaStream_t> rank_streams;
+  rank_streams.reserve(impl_->ranks.size());
+  for (const auto &rt : impl_->ranks) {
+    rank_streams.push_back(rt->stream.get());
+  }
+
+  std::vector<int32_t> neg_host;
+  uint64_t ep = 0;
+  auto st = impl_->prefix_cache.begin_offload_active_pages_async(
+      v_phys, rank_streams, neg_host, ep);
+  if (!st.is_ok()) {
+    return Status::ok();
+  }
+  pending_offload_.active = true;
+  pending_offload_.epoch = ep;
+  pending_offload_.slots = std::move(v_slots);
+  pending_offload_.lps = std::move(v_lps);
+  pending_offload_.gpu_phys = std::move(v_phys);
+  pending_offload_.neg_host_pages = std::move(neg_host);
+  return Status::ok();
+}
+
 Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
                                              int32_t needed_pages) {
+  // 1. Poll & commit any already-finished proactive background offload with
+  //    zero stream stall, even when this step does not cross a page boundary.
+  EDGENG_TRY(poll_and_commit_pending_offload(/*force_wait=*/false));
+
   auto &sl = slots_[static_cast<size_t>(slot_id)];
   const int32_t cur = static_cast<int32_t>(sl.page_table.size());
-  if (needed_pages <= cur)
-    return Status::ok();
+  if (needed_pages <= cur) {
+    return maybe_start_proactive_offload(slot_id);
+  }
   const int32_t add = needed_pages - cur;
 
-  // When the unified GPU KV pool cannot satisfy `add` new pages, offload oldest
-  // sealed historical pages from active slots to Host UVA (keeping each slot's
-  // local hot window + appending tail 100% in GPU VRAM).
-  const int32_t avail_gpu = impl_->prefix_cache.available_gpu_pages();
+  // 2. If GPU pool cannot satisfy `add` yet and a proactive offload is already
+  //    in flight on `d2h_stream`, order compute behind it and commit first.
+  int32_t avail_gpu = impl_->prefix_cache.available_gpu_pages();
+  if (avail_gpu < add && pending_offload_.active) {
+    EDGENG_TRY(poll_and_commit_pending_offload(/*force_wait=*/true));
+    avail_gpu = impl_->prefix_cache.available_gpu_pages();
+  }
+
+  // 3. Reactive fallback when immediate deficit remains: offload sealed cold
+  //    middle pages (preserving leading Sink pages + trailing Local Window).
   if (avail_gpu < add && eng_cfg_.enable_active_uva_offload &&
       impl_->prefix_cache.max_host_kv_pages() > 0) {
     const int32_t deficit = add - avail_gpu;
-    // Batch-offload at least 64..128 pages when possible so Copy Engine DMA
-    // runs amortize PCIe overhead.
     const int32_t target_offload =
         std::max(deficit, std::min(128, deficit + 64));
 
@@ -1666,7 +1820,8 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
     std::vector<VictimRef> victims;
     victims.reserve(static_cast<size_t>(target_offload));
 
-    auto collect_victims = [&](int32_t hot_win_pages, int32_t cap) {
+    auto collect_victims = [&](int32_t sink_pages, int32_t hot_win_pages,
+                               int32_t cap) {
       for (size_t idx = 0;
            idx < slots_.size() && static_cast<int32_t>(victims.size()) < cap;
            ++idx) {
@@ -1682,8 +1837,10 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
         }
         sealed_end =
             std::min(sealed_end, static_cast<int32_t>(cand.page_table.size()));
-        const int32_t evict_end = std::max(0, sealed_end - hot_win_pages);
-        for (int32_t lp = 0;
+        const int32_t evict_begin = std::max(0, sink_pages);
+        const int32_t evict_end =
+            std::max(evict_begin, sealed_end - hot_win_pages);
+        for (int32_t lp = evict_begin;
              lp < evict_end && static_cast<int32_t>(victims.size()) < cap;
              ++lp) {
           const int32_t phys = cand.page_table[static_cast<size_t>(lp)];
@@ -1703,14 +1860,22 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
       }
     };
 
-    const int32_t default_hot = std::max(
-        4, std::min(eng_cfg_.hot_gpu_kv_window_pages,
-                    std::max(4, (mem_plan_.gpu_total_kv_pages /
-                                 std::max(1, eng_cfg_.max_batch_slots)) /
-                                    2)));
-    collect_victims(default_hot, target_offload);
+    const int32_t per_slot_budget =
+        mem_plan_.gpu_total_kv_pages / std::max(1, eng_cfg_.max_batch_slots);
+    const int32_t eff_sink =
+        std::max(0, std::min(eng_cfg_.sink_gpu_kv_pages, per_slot_budget / 8));
+    const int32_t default_hot =
+        std::max(4, std::min(eng_cfg_.hot_gpu_kv_window_pages,
+                             std::max(4, per_slot_budget / 2)));
+    // Tier 1: middle cold band [eff_sink .. sealed_end - default_hot).
+    collect_victims(eff_sink, default_hot, target_offload);
+    // Tier 2: relax local hot window to 4 while keeping attention sinks.
     if (static_cast<int32_t>(victims.size()) < deficit && default_hot > 4) {
-      collect_victims(4, deficit);
+      collect_victims(eff_sink, 4, deficit);
+    }
+    // Tier 3 (last resort): relax sink pages only if hard deficit remains.
+    if (static_cast<int32_t>(victims.size()) < deficit && eff_sink > 0) {
+      collect_victims(0, 4, deficit);
     }
 
     if (!victims.empty()) {
@@ -1756,7 +1921,11 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
   if (!st.is_ok())
     return st;
   sl.page_table.insert(sl.page_table.end(), new_phys.begin(), new_phys.end());
-  return upload_slot_page_table_range(slot_id, cur, add);
+  EDGENG_TRY(upload_slot_page_table_range(slot_id, cur, add));
+
+  // 4. Kick off next background D2H proactively when free GPU pool drops below
+  //    low watermark so D2H overlaps with upcoming GPU forward passes.
+  return maybe_start_proactive_offload(slot_id);
 }
 
 Status Qwen4DualGpuEngine::acquire_slot(int32_t &slot_id_out) {
@@ -1787,6 +1956,9 @@ Status Qwen4DualGpuEngine::release_slot(int32_t slot_id) {
       rt->async_restore_evts = LayerRestoreEvents{};
     }
   }
+  // Cancel any in-flight proactive offload referencing this slot before
+  // releasing its physical KV pages.
+  cancel_pending_offload_for_slot(slot_id);
   // Release physical KV pages immediately back to the unified pool (indexed
   // full pages remain hot in GPU VRAM as evictable prefix cache!).
   if (impl_ && !sl.page_table.empty()) {
@@ -1818,6 +1990,7 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
     return Status::error(-1, "Invalid slot_id in reset_sequence");
   }
   auto &sl = slots_[static_cast<size_t>(slot_id)];
+  cancel_pending_offload_for_slot(slot_id);
   if (impl_ && !sl.page_table.empty()) {
     impl_->prefix_cache.release_pages(sl.page_table);
     sl.page_table.clear();
@@ -1889,6 +2062,21 @@ Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
   if (has_builtin_mtp_ && sl.mtp_kv_len != sl.main_kv_len - 1) {
     return Status::ok();
   }
+  // Commit any in-flight proactive offload touching this slot first so newly
+  // offloaded pages register directly in host_hash_to_page with 0 duplicate
+  // D2H.
+  if (pending_offload_.active) {
+    bool touches = false;
+    for (int32_t s : pending_offload_.slots) {
+      if (s == slot_id) {
+        touches = true;
+        break;
+      }
+    }
+    if (touches) {
+      EDGENG_TRY(poll_and_commit_pending_offload(/*force_wait=*/true));
+    }
+  }
   const int32_t eid = impl_->prefix_cache.begin_save_paged(
       sl.active_tokens.data(), sl.main_kv_len, sl.active_img_sigs,
       sl.page_table, sl.next_text_pos, sl.mrope_pos_delta, sl.ple_ctx);
@@ -1909,6 +2097,7 @@ Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
 }
 
 void Qwen4DualGpuEngine::clear_prefix_cache() {
+  cancel_pending_offload_for_slot(-1);
   if (impl_)
     impl_->prefix_cache.clear();
 }

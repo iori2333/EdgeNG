@@ -29,6 +29,7 @@ struct Qwen4PrefixCacheStats {
   uint64_t host_hits = 0;
   uint64_t saves = 0;
   uint64_t evictions = 0;
+  uint64_t zombie_entries_reclaimed = 0;
   uint64_t proactive_d2h_pages = 0;
   uint64_t lazy_d2h_pages = 0;
   uint64_t active_offload_pages = 0;
@@ -104,11 +105,29 @@ struct PrefixMatchResult {
   bool from_host_tier = false;
   bool async_pending = false;   // True when H2D layer-wise restore is deferred
   int32_t direct_uva_pages = 0; // Pages bound directly as Host UVA (`-(hp+1)`)
+  int32_t promoted_host_pages = 0; // Host pages promoted H2D back to GPU HBM
   int32_t entry_id = -1;
   int32_t matched_tokens = 0;
   int32_t next_text_pos = 0;
   int32_t mrope_pos_delta = 0;
   std::array<int32_t, 2> ple_ctx = {248044, 248044};
+};
+
+// Controls Tier-2 Host prefix hit promotion vs Direct-UVA binding.
+struct PrefixLookupOptions {
+  bool defer_host_h2d = false;
+  bool force_direct_uva = false;
+  // When true (and GPU k_comp mirror slots are provisioned), automatically
+  // keeps cold middle Host-only pages in Host UVA and promotes only sink +
+  // trailing local window pages back to GPU HBM whenever full promotion would
+  // consume > `max_promote_pool_fraction` of the GPU KV pool or when a long
+  // Host prefix (> 256 pages) has a short suffix (<
+  // `min_suffix_for_full_promote`).
+  bool enable_adaptive_direct_uva = false;
+  int32_t keep_sink_pages = 8;
+  int32_t keep_hot_tail_pages = 32;
+  float max_promote_pool_fraction = 0.50f;
+  int32_t min_suffix_for_full_promote = 128;
 };
 
 // Per-rank hardware event handles recorded on `h2d_stream` during an
@@ -185,24 +204,57 @@ public:
                        const std::vector<cudaStream_t> &rank_compute_streams,
                        std::vector<int32_t> &host_neg_pages_out);
 
+  // Non-blocking proactive active offload primitives:
+  //   1. `begin_offload_active_pages_async` pins Host UVA destinations and
+  //      enqueues D2H + GPU k_comp mirroring on `d2h_stream` AFTER
+  //      `rank_compute_streams` without stalling compute or releasing GPU
+  //      pages.
+  //   2. `is_offload_epoch_ready` polls completion with zero host blocking.
+  //   3. `wait_offload_epoch` either orders `rank_compute_streams` behind the
+  //      D2H event in hardware (non-null streams) or waits on host (nullptr).
+  //   4. `complete_offload_active_pages` releases the GPU pages once page
+  //      tables have flipped to `host_neg_pages_out`.
+  //   5. `cancel_offload_active_pages` waits for D2H to drain and releases the
+  //      pinned Host UVA pages without releasing GPU pages (used on slot
+  //      reset).
+  Status begin_offload_active_pages_async(
+      const std::vector<int32_t> &gpu_phys_in,
+      const std::vector<cudaStream_t> &rank_compute_streams,
+      std::vector<int32_t> &host_neg_pages_out, uint64_t &offload_epoch_out);
+  bool is_offload_epoch_ready(uint64_t epoch) const;
+  Status wait_offload_epoch(
+      uint64_t epoch,
+      const std::vector<cudaStream_t> *rank_compute_streams = nullptr);
+  void complete_offload_active_pages(const std::vector<int32_t> &gpu_phys_in);
+  void cancel_offload_active_pages(uint64_t epoch,
+                                   const std::vector<int32_t> &host_neg_pages);
+
   // Releases physical pages held by a slot (`>= 0` GPU pages or `< 0` pinned
   // Host UVA pages).
   void release_pages(const std::vector<int32_t> &phys_pages);
 
-  // Looks up the longest strictly-shorter cached prefix (< num_tokens).
-  // When `defer_host_h2d == true`, Host-tier promotions are NOT executed
-  // synchronously here; instead, call `restore_rank_async()` per rank (in
-  // parallel) to stream layers asynchronously onto `h2d_stream`, followed by
-  // `finalize_async_restore()` once compute finishes consuming `all_done`.
-  // When `force_direct_uva == true` (or when GPU KV capacity cannot hold all
-  // Host-only prefix pages), Host-only pages are bound directly as `-(hp + 1)`
-  // with zero KV H2D copy (requires GPU-resident k_comp mirror slots).
+  // Looks up the longest strictly-shorter cached prefix (< num_tokens) using
+  // explicit `PrefixLookupOptions` (including adaptive partial Direct-UVA).
+  PrefixMatchResult lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
+                                   const std::vector<PrefixImageSig> &img_sigs,
+                                   std::vector<int32_t> &pinned_full_pages_out,
+                                   int32_t &tail_phys_page_out,
+                                   const PrefixLookupOptions &opts);
+
+  // Convenience overload with explicit defer / force_direct_uva flags.
   PrefixMatchResult lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
                                    const std::vector<PrefixImageSig> &img_sigs,
                                    std::vector<int32_t> &pinned_full_pages_out,
                                    int32_t &tail_phys_page_out,
                                    bool defer_host_h2d = false,
-                                   bool force_direct_uva = false);
+                                   bool force_direct_uva = false) {
+    PrefixLookupOptions opts;
+    opts.defer_host_h2d = defer_host_h2d;
+    opts.force_direct_uva = force_direct_uva;
+    opts.enable_adaptive_direct_uva = false;
+    return lookup_and_pin(tokens, num_tokens, img_sigs, pinned_full_pages_out,
+                          tail_phys_page_out, opts);
+  }
 
   // Synchronous / GPU-resident restore on `stream` (zero full-page KV copies!).
   Status restore_rank(int rank, int32_t entry_id, int32_t tail_phys_page,

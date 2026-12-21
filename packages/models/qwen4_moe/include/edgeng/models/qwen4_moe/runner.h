@@ -73,10 +73,16 @@ struct Qwen4EngineConfig {
   int32_t prefix_cache_host_entries = 0;
   int32_t prefix_cache_host_kv_pages = 0;
   int32_t max_gpu_kv_pages_override = 0; // 0 = use full VRAM budget
+  int32_t sink_gpu_kv_pages = 8;         // Leading sink pages kept in GPU HBM
   int32_t hot_gpu_kv_window_pages = 32;  // Min local GPU pages kept per slot
+  int32_t offload_low_watermark_pages =
+      32; // Free GPU pages triggering proactive async D2H
   bool enable_active_uva_offload =
       true; // Offload sealed cold pages to Host UVA
   bool prefer_direct_uva_prefix_hit = false;
+  bool enable_adaptive_direct_uva_prefix = true;
+  float prefix_promote_max_pool_fraction = 0.50f;
+  int32_t prefix_promote_min_suffix_tokens = 128;
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
   ParallelPlan parallel_plan; // Empty => Qwen4ParallelPlanner auto-plan
@@ -306,6 +312,24 @@ private:
     PendingPrefillState pending_prefill;
   };
 
+  struct PendingActiveOffload {
+    bool active = false;
+    uint64_t epoch = 0;
+    std::vector<int32_t> slots;
+    std::vector<int32_t> lps;
+    std::vector<int32_t> gpu_phys;
+    std::vector<int32_t> neg_host_pages;
+
+    void clear() {
+      active = false;
+      epoch = 0;
+      slots.clear();
+      lps.clear();
+      gpu_phys.clear();
+      neg_host_pages.clear();
+    }
+  };
+
   Status prefill_chunks_impl(
       const int32_t *token_ids, const uint16_t *override_embeds_bf16,
       const int32_t *pos_ids_3xT, int32_t num_tokens, float temperature,
@@ -314,6 +338,9 @@ private:
       int32_t slot_id, int32_t &cursor_inout, size_t &cp_idx_inout,
       int32_t max_chunks, bool &done_out);
 
+  Status poll_and_commit_pending_offload(bool force_wait);
+  void cancel_pending_offload_for_slot(int32_t slot_id);
+  Status maybe_start_proactive_offload(int32_t prefer_slot_id);
   Status ensure_slot_pages(int32_t slot_id, int32_t needed_pages);
   Status upload_slot_page_table_range(int32_t slot_id, int32_t start_lp,
                                       int32_t count);
@@ -324,6 +351,7 @@ private:
   Qwen4VisionConfig vision_cfg_;
   DFlash2Config dflash_cfg_;
   std::vector<HostSeqSlot> slots_;
+  PendingActiveOffload pending_offload_;
   bool has_mtp_ = false;
   bool has_builtin_mtp_ = false;
   bool use_dflash2_ = false;

@@ -76,6 +76,7 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
   double restore_ms = 0.0;
   const bool fresh_request = (sl.main_kv_len == 0 || sl.lazy_reset_pending);
   if (fresh_request && has_prefix_cache_ && num_tokens > 1) {
+    cancel_pending_offload_for_slot(slot_id);
     if (!sl.page_table.empty()) {
       impl_->prefix_cache.release_pages(sl.page_table);
       sl.page_table.clear();
@@ -83,9 +84,18 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
     const auto tr0 = std::chrono::steady_clock::now();
     std::vector<int32_t> pinned_full;
     int32_t tail_phys = -1;
+    PrefixLookupOptions lopts;
+    lopts.defer_host_h2d = true;
+    lopts.force_direct_uva = eng_cfg_.prefer_direct_uva_prefix_hit;
+    lopts.enable_adaptive_direct_uva =
+        eng_cfg_.enable_adaptive_direct_uva_prefix;
+    lopts.keep_sink_pages = eng_cfg_.sink_gpu_kv_pages;
+    lopts.keep_hot_tail_pages = eng_cfg_.hot_gpu_kv_window_pages;
+    lopts.max_promote_pool_fraction = eng_cfg_.prefix_promote_max_pool_fraction;
+    lopts.min_suffix_for_full_promote =
+        eng_cfg_.prefix_promote_min_suffix_tokens;
     PrefixMatchResult match = impl_->prefix_cache.lookup_and_pin(
-        token_ids, num_tokens, img_sigs, pinned_full, tail_phys,
-        /*defer_host_h2d=*/true, eng_cfg_.prefer_direct_uva_prefix_hit);
+        token_ids, num_tokens, img_sigs, pinned_full, tail_phys, lopts);
     if (match.hit && match.matched_tokens > 0 &&
         match.matched_tokens < num_tokens) {
       const int32_t L = match.matched_tokens;

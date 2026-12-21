@@ -1992,9 +1992,10 @@ bool test_hybrid_uva_offload_and_direct_hit(std::mt19937 &rng) {
                                   /*defer_host_h2d=*/true,
                                   /*force_direct_uva=*/true);
   bool ok_direct = hit.hit && hit.from_host_tier && hit.matched_tokens == 90 &&
-                   hit.direct_uva_pages == 4 && hit_full.size() == 5 &&
-                   hit_full[0] < 0 && hit_full[3] < 0 && hit_full[4] >= 0 &&
-                   hit_tail >= 0 && cache.stats().active_host_kv_pages == 4;
+                   hit.direct_uva_pages == 4 && hit.promoted_host_pages == 0 &&
+                   hit_full.size() == 5 && hit_full[0] < 0 && hit_full[3] < 0 &&
+                   hit_full[4] >= 0 && hit_tail >= 0 &&
+                   cache.stats().active_host_kv_pages == 4;
   if (hit.hit) {
     LayerRestoreEvents evts{};
     ok_direct &=
@@ -2006,16 +2007,120 @@ bool test_hybrid_uva_offload_and_direct_hit(std::mt19937 &rng) {
     rel.push_back(hit_tail);
     cache.release_pages(rel);
   }
+
+  // 4. Adaptive Partial Direct-UVA + Sink/Tail promotion:
+  //    Evict page 4 from GPU so all 5 full pages live on Host only; lookup
+  //    with adaptive policy (keep_sink=1, keep_hot_tail=2, max_frac=0.50 ->
+  //    5 > 4 triggers adaptive partial promotion: promotes page 0 [sink] +
+  //    pages 3,4 [tail] = 3 pages to GPU, keeps cold middle pages 1,2 in UVA!).
+  std::vector<int32_t> flush_gpu;
+  bool ok_adaptive = cache.allocate_pages(kGpuPages, flush_gpu).is_ok();
+  cache.release_pages(flush_gpu);
+  std::vector<int32_t> adapt_full;
+  int32_t adapt_tail = -1;
+  PrefixLookupOptions aopts;
+  aopts.defer_host_h2d = true;
+  aopts.enable_adaptive_direct_uva = true;
+  aopts.keep_sink_pages = 1;
+  aopts.keep_hot_tail_pages = 2;
+  aopts.max_promote_pool_fraction = 0.50f;
+  auto ahit =
+      cache.lookup_and_pin(toks.data(), 100, {}, adapt_full, adapt_tail, aopts);
+  ok_adaptive &= ahit.hit && ahit.from_host_tier &&
+                 ahit.promoted_host_pages == 3 && ahit.direct_uva_pages == 2 &&
+                 adapt_full.size() == 5 && adapt_full[0] >= 0 &&
+                 adapt_full[1] < 0 && adapt_full[2] < 0 && adapt_full[3] >= 0 &&
+                 adapt_full[4] >= 0 && adapt_tail >= 0;
+  if (ahit.hit) {
+    LayerRestoreEvents evts{};
+    ok_adaptive &= cache
+                       .restore_rank_async(0, ahit.entry_id, adapt_tail,
+                                           cmp_stream, 0, evts)
+                       .is_ok();
+    if (evts.active && evts.all_done) {
+      cudaStreamWaitEvent(cmp_stream, evts.all_done, 0);
+    }
+    cudaStreamSynchronize(cmp_stream);
+    ok_adaptive &= cache.finalize_async_restore(ahit.entry_id).is_ok();
+    // Verify promoted sink page 0 K bytes match original ref_k[0] bit-exact!
+    std::vector<int8_t> got_sink_k(kv_page_elems);
+    cudaMemcpy(got_sink_k.data(),
+               shared_k[0] + static_cast<size_t>(adapt_full[0]) * kv_page_elems,
+               kv_page_elems, cudaMemcpyDeviceToHost);
+    ok_adaptive &= (got_sink_k == ref_k[0]);
+    std::vector<int32_t> rel = adapt_full;
+    rel.push_back(adapt_tail);
+    cache.release_pages(rel);
+  }
+
+  // 5. Proactive non-blocking async offload + cancel + Host eviction cascade
+  //    cleanup of orphaned (zombie) PrefixEntry snapshots!
+  //    First flush GPU so the saved entry relies solely on Host pages.
+  flush_gpu.clear();
+  bool ok_async = cache.allocate_pages(kGpuPages, flush_gpu).is_ok();
+  cache.release_pages(flush_gpu);
+
+  std::vector<int32_t> ap;
+  ok_async &= cache.allocate_pages(3, ap).is_ok();
+  const int32_t avail_before_async = cache.available_gpu_pages();
+  std::vector<int32_t> async_neg;
+  uint64_t async_ep = 0;
+  ok_async &= cache
+                  .begin_offload_active_pages_async(
+                      {ap[0], ap[1]}, {cmp_stream}, async_neg, async_ep)
+                  .is_ok();
+  // GPU pages must remain held until `complete_offload_active_pages`!
+  ok_async &= (cache.available_gpu_pages() == avail_before_async &&
+               async_neg.size() == 2);
+  ok_async &= cache.wait_offload_epoch(async_ep, nullptr).is_ok();
+  ok_async &= cache.is_offload_epoch_ready(async_ep);
+  cache.complete_offload_active_pages({ap[0], ap[1]});
+  ok_async &= (cache.available_gpu_pages() == avail_before_async + 2);
+
+  // Test cancel path on ap[2]: releases Host page while keeping GPU page held.
+  std::vector<int32_t> cancel_neg;
+  uint64_t cancel_ep = 0;
+  const int32_t active_host_before_cancel = cache.stats().active_host_kv_pages;
+  ok_async &= cache
+                  .begin_offload_active_pages_async({ap[2]}, {cmp_stream},
+                                                    cancel_neg, cancel_ep)
+                  .is_ok();
+  cache.cancel_offload_active_pages(cancel_ep, cancel_neg);
+  ok_async &=
+      (cache.stats().active_host_kv_pages == active_host_before_cancel &&
+       cache.available_gpu_pages() == avail_before_async + 2);
+  cache.release_pages({ap[2]});
+  cache.release_pages(async_neg);
+
+  // Overflow kHostPages=16 with pinned anonymous offloads so at least one page
+  // of the saved Host-only entry is evicted -> entry must be cascade-reclaimed
+  // IMMEDIATELY (before any lookup)!
+  bool ok_cascade = (cache.stats().active_entries == 1);
+  std::vector<int32_t> held_host;
+  for (int batch = 0; batch < 3; ++batch) {
+    std::vector<int32_t> gp, hp;
+    ok_cascade &= cache.allocate_pages(5, gp).is_ok();
+    ok_cascade &= cache.offload_active_pages(gp, {cmp_stream}, hp).is_ok();
+    held_host.insert(held_host.end(), hp.begin(), hp.end());
+  }
+  cudaStreamSynchronize(cmp_stream);
+  const auto st_after_overflow = cache.stats();
+  ok_cascade &= (st_after_overflow.zombie_entries_reclaimed >= 1 &&
+                 st_after_overflow.active_entries == 0);
+  cache.release_pages(held_host);
+
   cache.clear();
   const bool ok_clean = (cache.stats().active_host_kv_pages == 0 &&
                          cache.stats().free_gpu_kv_pages == kGpuPages);
 
   std::printf("[Test 10] Hybrid UVA Offload & Direct-UVA Hit "
-              "(offload=%d mirror=%d slab=%d save=%d direct_hit=%d clean=%d)\n",
-              ok_offload, ok_mirror, ok_uva_slab, ok_save, ok_direct, ok_clean);
+              "(offload=%d mirror=%d slab=%d save=%d direct=%d adaptive=%d "
+              "async=%d cascade=%d clean=%d)\n",
+              ok_offload, ok_mirror, ok_uva_slab, ok_save, ok_direct,
+              ok_adaptive, ok_async, ok_cascade, ok_clean);
   cleanup();
   return ok_offload && ok_mirror && ok_uva_slab && ok_save && ok_direct &&
-         ok_clean;
+         ok_adaptive && ok_async && ok_cascade && ok_clean;
 }
 
 } // namespace

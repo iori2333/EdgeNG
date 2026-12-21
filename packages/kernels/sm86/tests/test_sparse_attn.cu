@@ -1335,47 +1335,108 @@ void test_hybrid_uva_indexer_and_prefill() {
         "hyb prefill");
   EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
 
-  // 2b. Verify Strip-Staged Hybrid GPU+Host-UVA Prefill (5 strips x 32 pages)!
+  // 2b. Verify Double-Buffered Async Strip-Staged Hybrid GPU+Host-UVA Prefill
+  //     (5 strips x 32 pages across 2 streams) + Sparse Page Hit Recording!
   constexpr int32_t kStagePages = 32;
-  edgeng::DeviceBuffer<int8_t> d_stk, d_stv;
-  edgeng::DeviceBuffer<float> d_stks, d_stvs, d_acco, d_accm, d_accl;
+  edgeng::DeviceBuffer<int8_t> d_stk0, d_stv0, d_stk1, d_stv1;
+  edgeng::DeviceBuffer<float> d_stks0, d_stvs0, d_stks1, d_stvs1, d_acco,
+      d_accm, d_accl;
   edgeng::DeviceBuffer<__nv_bfloat16> d_out_staged;
-  check(d_stk.allocate(0, static_cast<size_t>(kStagePages) * H_kv *
-                              kKvPageSize * D)
-                .is_ok() &&
-            d_stv
-                .allocate(0, static_cast<size_t>(kStagePages) * H_kv *
-                                 kKvPageSize * D)
-                .is_ok() &&
-            d_stks
-                .allocate(0,
-                          static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
-                .is_ok() &&
-            d_stvs
-                .allocate(0,
-                          static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
-                .is_ok() &&
-            d_acco.allocate(0, static_cast<size_t>(kT) * H_q * D).is_ok() &&
-            d_accm.allocate(0, static_cast<size_t>(kT) * H_q).is_ok() &&
-            d_accl.allocate(0, static_cast<size_t>(kT) * H_q).is_ok() &&
-            d_out_staged.allocate(0, static_cast<size_t>(kT) * H_q * D).is_ok(),
-        "alloc staged prefill bufs");
+  edgeng::DeviceBuffer<uint32_t> d_page_hits;
+  check(
+      d_stk0.allocate(0,
+                      static_cast<size_t>(kStagePages) * H_kv * kKvPageSize * D)
+              .is_ok() &&
+          d_stv0
+              .allocate(0, static_cast<size_t>(kStagePages) * H_kv *
+                               kKvPageSize * D)
+              .is_ok() &&
+          d_stk1
+              .allocate(0, static_cast<size_t>(kStagePages) * H_kv *
+                               kKvPageSize * D)
+              .is_ok() &&
+          d_stv1
+              .allocate(0, static_cast<size_t>(kStagePages) * H_kv *
+                               kKvPageSize * D)
+              .is_ok() &&
+          d_stks0
+              .allocate(0,
+                        static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
+              .is_ok() &&
+          d_stvs0
+              .allocate(0,
+                        static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
+              .is_ok() &&
+          d_stks1
+              .allocate(0,
+                        static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
+              .is_ok() &&
+          d_stvs1
+              .allocate(0,
+                        static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
+              .is_ok() &&
+          d_acco.allocate(0, static_cast<size_t>(kT) * H_q * D).is_ok() &&
+          d_accm.allocate(0, static_cast<size_t>(kT) * H_q).is_ok() &&
+          d_accl.allocate(0, static_cast<size_t>(kT) * H_q).is_ok() &&
+          d_out_staged.allocate(0, static_cast<size_t>(kT) * H_q * D).is_ok() &&
+          d_page_hits.allocate_zeroed(0, kPages).is_ok(),
+      "alloc staged prefill bufs");
+  edgeng::CudaStream pstream;
+  edgeng::CudaEvent g_ev[2], m_ev[2];
+  check(pstream.create(0).is_ok() && g_ev[0].create(0).is_ok() &&
+            g_ev[1].create(0).is_ok() && m_ev[0].create(0).is_ok() &&
+            m_ev[1].create(0).is_ok(),
+        "create double-buf stream/events");
   SparseAttnWorkspace stg_ws{};
-  stg_ws.prefill_stage_k = d_stk.data();
-  stg_ws.prefill_stage_v = d_stv.data();
-  stg_ws.prefill_stage_ks = d_stks.data();
-  stg_ws.prefill_stage_vs = d_stvs.data();
+  stg_ws.prefill_stage_k[0] = d_stk0.data();
+  stg_ws.prefill_stage_v[0] = d_stv0.data();
+  stg_ws.prefill_stage_ks[0] = d_stks0.data();
+  stg_ws.prefill_stage_vs[0] = d_stvs0.data();
+  stg_ws.prefill_stage_k[1] = d_stk1.data();
+  stg_ws.prefill_stage_v[1] = d_stv1.data();
+  stg_ws.prefill_stage_ks[1] = d_stks1.data();
+  stg_ws.prefill_stage_vs[1] = d_stvs1.data();
   stg_ws.prefill_acc_o = d_acco.data();
   stg_ws.prefill_acc_m = d_accm.data();
   stg_ws.prefill_acc_l = d_accl.data();
   stg_ws.prefill_stage_pages = kStagePages;
   stg_ws.prefill_max_tokens = kT;
+  stg_ws.prefill_prefetch_stream = pstream.get();
+  stg_ws.prefill_gather_done[0] = g_ev[0].get();
+  stg_ws.prefill_gather_done[1] = g_ev[1].get();
+  stg_ws.prefill_mma_done[0] = m_ev[0].get();
+  stg_ws.prefill_mma_done[1] = m_ev[1].get();
   check(launch_int8_kv_prefill_attn(
             d_q.data(), d_qs.data(), nullptr, kv_hyb, d_pt_hyb.data(), kKvLen,
             kT, d_out_staged.data(), nullptr, nullptr, cfg, nullptr, &stg_ws)
             .is_ok(),
         "staged hyb prefill");
+  check(launch_indexer_topk_blocks({.q_idx_i8 = d_qidx.data(),
+                                    .q_idx_scales = d_qidxs.data(),
+                                    .k_comp_i8 = d_kc_hyb.data(),
+                                    .k_comp_scale = d_kcs_hyb.data(),
+                                    .num_tokens = 1,
+                                    .num_comp_blocks = kPages * 4,
+                                    .top_k_blocks = 512,
+                                    .local_keep_blocks = 32,
+                                    .ws = &ws_hyb,
+                                    .cfg = &cfg,
+                                    .page_table = d_pt_hyb.data(),
+                                    .gpu_kv_pages = kGpuPages,
+                                    .page_hit_counts = d_page_hits.data(),
+                                    .page_hit_capacity = kPages},
+                                   nullptr)
+            .is_ok(),
+        "indexer page hits");
   EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+  std::vector<uint32_t> h_hits(kPages, 0);
+  EDGENG_CUDA_ABORT(cudaMemcpy(h_hits.data(), d_page_hits.data(),
+                               kPages * sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost));
+  uint32_t sum_hits = 0;
+  for (uint32_t c : h_hits)
+    sum_hits += c;
+  check(sum_hits == 512u, "sparse page hit count sum != 512");
 
   std::vector<__nv_bfloat16> oref(kT * H_q * D), ohyb(kT * H_q * D),
       ostg(kT * H_q * D);

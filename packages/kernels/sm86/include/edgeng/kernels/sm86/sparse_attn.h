@@ -74,17 +74,21 @@ struct SparseAttnWorkspace {
       nullptr; // Optional [max_T * 272] zero-init scratch for multi-SM Top-K
   int32_t max_comp_blocks = 0;
 
-  // Optional GPU HBM strip-staging scratch for Host-UVA prefill (eliminates
-  // redundant uncached PCIe reads across Q-tiles and GQA Q-heads).
-  int8_t *prefill_stage_k = nullptr; // [prefill_stage_pages, H_kv, 16, D]
-  int8_t *prefill_stage_v = nullptr; // [prefill_stage_pages, H_kv, 16, D]
-  float *prefill_stage_ks = nullptr; // [prefill_stage_pages, H_kv, 16]
-  float *prefill_stage_vs = nullptr; // [prefill_stage_pages, H_kv, 16]
-  float *prefill_acc_o = nullptr;    // [prefill_max_tokens, H_q, D]
-  float *prefill_acc_m = nullptr;    // [prefill_max_tokens, H_q]
-  float *prefill_acc_l = nullptr;    // [prefill_max_tokens, H_q]
-  int32_t prefill_stage_pages = 0;   // Multiple of 8 (e.g. 256 = 4096 tokens)
-  int32_t prefill_max_tokens = 0;    // Max chunk tokens for prefill_acc_*
+  // Optional double-buffered GPU HBM strip-staging scratch for Host-UVA prefill
+  // (eliminates redundant uncached PCIe reads across Q-tiles and GQA Q-heads,
+  // and overlaps strip gather on `prefill_prefetch_stream` with TC MMA).
+  int8_t *prefill_stage_k[2] = {nullptr, nullptr};
+  int8_t *prefill_stage_v[2] = {nullptr, nullptr};
+  float *prefill_stage_ks[2] = {nullptr, nullptr};
+  float *prefill_stage_vs[2] = {nullptr, nullptr};
+  float *prefill_acc_o = nullptr;  // [prefill_max_tokens, H_q, D]
+  float *prefill_acc_m = nullptr;  // [prefill_max_tokens, H_q]
+  float *prefill_acc_l = nullptr;  // [prefill_max_tokens, H_q]
+  int32_t prefill_stage_pages = 0; // Multiple of 8 (e.g. 256 = 4096 tokens)
+  int32_t prefill_max_tokens = 0;  // Max chunk tokens for prefill_acc_*
+  cudaStream_t prefill_prefetch_stream = nullptr;
+  cudaEvent_t prefill_gather_done[2] = {nullptr, nullptr};
+  cudaEvent_t prefill_mma_done[2] = {nullptr, nullptr};
 };
 
 // Stage 1: Fused Q/K Per-Head RMSNorm + 25% Interleaved MRoPE + Per-Token/Head
@@ -132,6 +136,10 @@ struct IndexerTopKArgs {
   // Number of physical GPU KV pages; negative page_table entries `-(hp + 1)`
   // map to GPU-resident mirrored `k_comp` slots `gpu_kv_pages + hp`.
   int32_t gpu_kv_pages = 0;
+  // Optional device counter array [page_hit_capacity] incremented per selected
+  // logical page (`blk >> 2`) for sparse-aware hot-page promotion / eviction.
+  uint32_t *page_hit_counts = nullptr;
+  int32_t page_hit_capacity = 0;
 };
 
 Status launch_indexer_topk_blocks(const IndexerTopKArgs &args,
@@ -163,6 +171,10 @@ struct IndexerTopKBatchArgs {
   const SparseAttnConfig *cfg = nullptr;
   const int32_t *d_kv_lens_before = nullptr;
   int32_t gpu_kv_pages = 0;
+  // Optional per-slot device counter arrays [page_hit_capacity] for
+  // sparse-aware hot-page promotion / eviction.
+  uint32_t *page_hit_counts[4] = {nullptr, nullptr, nullptr, nullptr};
+  int32_t page_hit_capacity = 0;
 };
 
 Status launch_indexer_topk_blocks_batch(const IndexerTopKBatchArgs &args,
@@ -186,7 +198,6 @@ struct Int8KvFlashDecodeBatchArgs {
   SparseAttnWorkspace *ws = nullptr;
   const SparseAttnConfig *cfg = nullptr;
   const int32_t *d_kv_lens_before = nullptr;
-  int32_t gpu_kv_pages = 0;
 };
 
 Status launch_int8_kv_flash_decode_batch(const Int8KvFlashDecodeBatchArgs &args,

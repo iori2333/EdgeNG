@@ -2114,6 +2114,35 @@ __global__ void __launch_bounds__(256, 4)
 //     cp.async.cg K prefetch overlapped with Softmax+PV, 4x less FP32 O-update
 //     overhead per KV token, and LPT causal block scheduling!
 // ============================================================================
+struct SparsePageHitTargets {
+  uint32_t *counts[4] = {nullptr, nullptr, nullptr, nullptr};
+  int32_t capacity = 0;
+  int32_t batch_size = 1;
+};
+
+__global__ void
+record_sparse_page_hits_kernel(const int32_t *__restrict__ selected_blocks,
+                               int32_t top_k_blocks,
+                               SparsePageHitTargets targets) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  if (b >= targets.batch_size)
+    return;
+  uint32_t *dst = targets.counts[b];
+  if (dst == nullptr)
+    return;
+  const int32_t *sel = selected_blocks + static_cast<size_t>(b) * top_k_blocks;
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < top_k_blocks;
+       i += static_cast<int32_t>(blockDim.x)) {
+    const int32_t blk = sel[i];
+    if (blk >= 0) {
+      const int32_t lp = blk >> 2;
+      if (lp < targets.capacity) {
+        atomicAdd(dst + lp, 1u);
+      }
+    }
+  }
+}
+
 // Gathers one contiguous KV strip (`strip_pages` pages) from hybrid GPU+Host
 // UVA KV cache into GPU HBM staging memory ONCE over PCIe so all prefill Q-tile
 // and GQA Q-head CTAs read the strip from HBM/L2 instead of repeating uncached
@@ -3132,6 +3161,15 @@ Status launch_indexer_topk_blocks(const IndexerTopKArgs &a,
         ws.idx_scores, ws.idx_scratch, ws.selected_blocks, a.num_comp_blocks,
         a.top_k_blocks, hist_end, hist_k, keep_local, kChunkSize, num_chunks);
     EDGENG_CUDA_CHECK(cudaGetLastError());
+    if (a.page_hit_counts != nullptr && a.page_hit_capacity > 0) {
+      SparsePageHitTargets tgt{};
+      tgt.counts[0] = a.page_hit_counts;
+      tgt.capacity = a.page_hit_capacity;
+      tgt.batch_size = 1;
+      record_sparse_page_hits_kernel<<<1, 256, 0, stream>>>(
+          ws.selected_blocks, a.top_k_blocks, tgt);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+    }
     return Status::ok();
   }
 
@@ -3149,6 +3187,15 @@ Status launch_indexer_topk_blocks(const IndexerTopKArgs &a,
         a.local_keep_blocks, a.d_kv_len_before, a.num_tokens);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
+  if (a.page_hit_counts != nullptr && a.page_hit_capacity > 0) {
+    SparsePageHitTargets tgt{};
+    tgt.counts[0] = a.page_hit_counts;
+    tgt.capacity = a.page_hit_capacity;
+    tgt.batch_size = 1;
+    record_sparse_page_hits_kernel<<<1, 256, 0, stream>>>(ws.selected_blocks,
+                                                          a.top_k_blocks, tgt);
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+  }
   return Status::ok();
 }
 
@@ -3357,6 +3404,22 @@ Status launch_indexer_topk_blocks_batch(const IndexerTopKBatchArgs &a,
         a.tokens_per_slot, batch);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
+  if (a.page_hit_capacity > 0) {
+    bool any_hits = false;
+    SparsePageHitTargets tgt{};
+    tgt.capacity = a.page_hit_capacity;
+    tgt.batch_size = B;
+    for (int32_t b = 0; b < B; ++b) {
+      tgt.counts[b] = a.page_hit_counts[b];
+      any_hits = any_hits || (tgt.counts[b] != nullptr);
+    }
+    if (any_hits) {
+      record_sparse_page_hits_kernel<<<static_cast<unsigned int>(B), 256, 0,
+                                       stream>>>(ws.selected_blocks,
+                                                 a.top_k_blocks, tgt);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+    }
+  }
   return Status::ok();
 }
 
@@ -3502,9 +3565,9 @@ Status launch_int8_kv_prefill_attn(
   const bool has_host_uva =
       (kv.host_kv_uva != nullptr && kv.host_page_stride > 0);
   const bool use_staged_strips =
-      has_host_uva && ws != nullptr && ws->prefill_stage_k != nullptr &&
-      ws->prefill_stage_v != nullptr && ws->prefill_stage_ks != nullptr &&
-      ws->prefill_stage_vs != nullptr && ws->prefill_acc_o != nullptr &&
+      has_host_uva && ws != nullptr && ws->prefill_stage_k[0] != nullptr &&
+      ws->prefill_stage_v[0] != nullptr && ws->prefill_stage_ks[0] != nullptr &&
+      ws->prefill_stage_vs[0] != nullptr && ws->prefill_acc_o != nullptr &&
       ws->prefill_acc_m != nullptr && ws->prefill_acc_l != nullptr &&
       ws->prefill_stage_pages >= 8 && (ws->prefill_stage_pages % 8) == 0 &&
       num_tokens <= ws->prefill_max_tokens;
@@ -3512,30 +3575,90 @@ Status launch_int8_kv_prefill_attn(
     const int32_t strip_cap_pages = ws->prefill_stage_pages;
     const int32_t strip_cap_toks = strip_cap_pages * kKvPageSize;
     const int32_t num_strips = (kv_len + strip_cap_toks - 1) / strip_cap_toks;
-    for (int32_t s = 0; s < num_strips; ++s) {
-      const int32_t start_page = s * strip_cap_pages;
+    const bool use_double_buf =
+        (num_strips > 1 && ws->prefill_prefetch_stream != nullptr &&
+         ws->prefill_stage_k[1] != nullptr &&
+         ws->prefill_stage_v[1] != nullptr &&
+         ws->prefill_stage_ks[1] != nullptr &&
+         ws->prefill_stage_vs[1] != nullptr &&
+         ws->prefill_gather_done[0] != nullptr &&
+         ws->prefill_gather_done[1] != nullptr &&
+         ws->prefill_mma_done[0] != nullptr &&
+         ws->prefill_mma_done[1] != nullptr);
+    auto launch_gather = [&](int32_t strip_idx, int32_t buf_idx,
+                             cudaStream_t gstream) -> Status {
+      const int32_t start_page = strip_idx * strip_cap_pages;
       const int32_t kv_start = start_page * kKvPageSize;
       const int32_t kv_end = std::min(kv_len, kv_start + strip_cap_toks);
       const int32_t strip_pages =
           (kv_end - kv_start + kKvPageSize - 1) / kKvPageSize;
       dim3 ggrid(static_cast<unsigned int>(strip_pages),
                  static_cast<unsigned int>(cfg.num_kv_heads));
-      gather_hybrid_kv_strip_kernel<<<ggrid, 256, 0, stream>>>(
+      gather_hybrid_kv_strip_kernel<<<ggrid, 256, 0, gstream>>>(
           kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales, kv.host_kv_uva,
           kv.host_page_stride, page_table, start_page, cfg.num_kv_heads,
-          ws->prefill_stage_k, ws->prefill_stage_ks, ws->prefill_stage_v,
-          ws->prefill_stage_vs);
+          ws->prefill_stage_k[buf_idx], ws->prefill_stage_ks[buf_idx],
+          ws->prefill_stage_v[buf_idx], ws->prefill_stage_vs[buf_idx]);
       EDGENG_CUDA_CHECK(cudaGetLastError());
-      int8_kv_prefill_mma_kernel<false, true>
-          <<<grid, 512, kPrefillSmemBytes, stream>>>(
-              q_i8, q_scales, q_gate, ws->prefill_stage_k, ws->prefill_stage_ks,
-              ws->prefill_stage_v, ws->prefill_stage_vs, nullptr, kv_len,
-              num_tokens, cfg.num_q_heads, cfg.num_kv_heads, gate_stride,
-              cfg.softmax_scale, out_bf16, nullptr, 0, kv_start, kv_end,
-              ws->prefill_acc_o, ws->prefill_acc_m, ws->prefill_acc_l,
-              /*is_first_strip=*/(s == 0),
-              /*is_last_strip=*/(s + 1 == num_strips));
-      EDGENG_CUDA_CHECK(cudaGetLastError());
+      return Status::ok();
+    };
+
+    if (use_double_buf) {
+      cudaStream_t pstream = ws->prefill_prefetch_stream;
+      EDGENG_CUDA_CHECK(cudaEventRecord(ws->prefill_mma_done[0], stream));
+      EDGENG_CUDA_CHECK(
+          cudaStreamWaitEvent(pstream, ws->prefill_mma_done[0], 0));
+      EDGENG_TRY(launch_gather(0, 0, pstream));
+      EDGENG_CUDA_CHECK(cudaEventRecord(ws->prefill_gather_done[0], pstream));
+
+      for (int32_t s = 0; s < num_strips; ++s) {
+        const int32_t buf = s & 1;
+        if (s + 1 < num_strips) {
+          const int32_t nbuf = (s + 1) & 1;
+          if (s + 1 >= 2) {
+            EDGENG_CUDA_CHECK(
+                cudaStreamWaitEvent(pstream, ws->prefill_mma_done[nbuf], 0));
+          }
+          EDGENG_TRY(launch_gather(s + 1, nbuf, pstream));
+          EDGENG_CUDA_CHECK(
+              cudaEventRecord(ws->prefill_gather_done[nbuf], pstream));
+        }
+        const int32_t kv_start = s * strip_cap_toks;
+        const int32_t kv_end = std::min(kv_len, kv_start + strip_cap_toks);
+        EDGENG_CUDA_CHECK(
+            cudaStreamWaitEvent(stream, ws->prefill_gather_done[buf], 0));
+        int8_kv_prefill_mma_kernel<false, true>
+            <<<grid, 512, kPrefillSmemBytes, stream>>>(
+                q_i8, q_scales, q_gate, ws->prefill_stage_k[buf],
+                ws->prefill_stage_ks[buf], ws->prefill_stage_v[buf],
+                ws->prefill_stage_vs[buf], nullptr, kv_len, num_tokens,
+                cfg.num_q_heads, cfg.num_kv_heads, gate_stride,
+                cfg.softmax_scale, out_bf16, nullptr, 0, kv_start, kv_end,
+                ws->prefill_acc_o, ws->prefill_acc_m, ws->prefill_acc_l,
+                /*is_first_strip=*/(s == 0),
+                /*is_last_strip=*/(s + 1 == num_strips));
+        EDGENG_CUDA_CHECK(cudaGetLastError());
+        if (s + 2 < num_strips) {
+          EDGENG_CUDA_CHECK(cudaEventRecord(ws->prefill_mma_done[buf], stream));
+        }
+      }
+    } else {
+      for (int32_t s = 0; s < num_strips; ++s) {
+        const int32_t kv_start = s * strip_cap_toks;
+        const int32_t kv_end = std::min(kv_len, kv_start + strip_cap_toks);
+        EDGENG_TRY(launch_gather(s, 0, stream));
+        int8_kv_prefill_mma_kernel<false, true>
+            <<<grid, 512, kPrefillSmemBytes, stream>>>(
+                q_i8, q_scales, q_gate, ws->prefill_stage_k[0],
+                ws->prefill_stage_ks[0], ws->prefill_stage_v[0],
+                ws->prefill_stage_vs[0], nullptr, kv_len, num_tokens,
+                cfg.num_q_heads, cfg.num_kv_heads, gate_stride,
+                cfg.softmax_scale, out_bf16, nullptr, 0, kv_start, kv_end,
+                ws->prefill_acc_o, ws->prefill_acc_m, ws->prefill_acc_l,
+                /*is_first_strip=*/(s == 0),
+                /*is_last_strip=*/(s + 1 == num_strips));
+        EDGENG_CUDA_CHECK(cudaGetLastError());
+      }
     }
   } else if (has_host_uva) {
     int8_kv_prefill_mma_kernel<true, false>

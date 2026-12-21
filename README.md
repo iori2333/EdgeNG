@@ -17,20 +17,22 @@ EdgeNG is a C++20 and CUDA LLM inference engine designed for consumer GPUs (`sm_
   - All active batch slots and GPU prefix cache share one unified physical 16-token paged KV pool (zero-copy GPU prefix hits); cold pages and recurrent snapshots spill to Tier-2 pinned Host RAM via async dual-stream D2H/H2D pipelining.
   - Pipeline-split (PP2) 27-layer ViT vision encoder balancing VRAM across dual GPUs while avoiding PCIe AllReduce overhead.
 - **Multi-Protocol Async Serving Frontend (`packages/serve/`)**
-  - `nanobind` + Linux `eventfd` bridge into FastAPI/Uvicorn with zero GIL contention on the C++ GPU execution thread.
+  - Pure-Rust (`axum` + `tokio`) frontend with a `cxx` C++20 bridge and Linux `eventfd` (`tokio::io::unix::AsyncFd`) notification — zero Python runtime dependencies and zero host polling overhead.
   - Compatible with Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`), OpenAI Chat Completions (`/v1/chat/completions`), and OpenAI Responses (`/v1/responses`), including reasoning/effort controls, streaming tool calls, multimodal image inputs, and Claude Code harness integration.
-  - Continuous batching (`B = 1..4`), chunked-prefill interleaving with active decode steps, startup prefill/graph/ViT warmup, immediate cancellation on client disconnect, and graceful `SIGINT` shutdown.
+  - Native Hugging Face Hub resolution in `edgeng serve` / `edgeng inspect`: accepts local paths or repo IDs (`org/repo`, `org/repo@rev`, `hf://org/repo`) with resumable downloads sharing the standard HF Hub cache layout.
+  - Continuous batching (`B = 1..4`), chunked-prefill interleaving with active decode steps, startup prefill/graph/ViT warmup, immediate RAII cancellation on client disconnect, and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ---
 
 ## Architecture & Workspace Layout
 
 ```text
+Cargo.toml / bin/edgeng.rs # Workspace root & feature-gated `edgeng` binary assembly
 packages/
-├── serve/                # [L1] FastAPI adapters, nanobind + eventfd bridge, grouped `edgeng` CLI
+├── serve/                # [L1] Rust Axum adapters, cxx + eventfd bridge (`ffi/`), grouped CLI & bench
 ├── core/                 # [L2] C++20 runtime, SPI headers, AsyncServingEngine, WorkerGroup, GraphPool
 ├── models/
-│   └── qwen4_moe/        # [L3] Qwen4-35B-A3B-NVFP4 C++ backend, PP2 ViT, prefix cache, Python codec
+│   └── qwen4_moe/        # [L3] Qwen4-35B-A3B-NVFP4 C++ backend, PP2 ViT, prefix cache, Rust codec (`rust/`)
 ├── kernels/
 │   └── sm86/             # [L4] sm_86 CUDA/PTX kernels (NVFP4 MoE, INT8 Linear, GDN, SparseAttn, mHC)
 └── comm/
@@ -40,7 +42,7 @@ recipes/                  # Ready-to-run per-(model, platform) launch, inspect, 
 docs/                     # Architecture, runtime, serving, parallelism, and per-SM profiling docs
 ```
 
-Shared packages (`packages/core/`, `packages/serve/`) never depend on model-, architecture-, or comm-specific code. Extensions plug in through `IServingBackend`, `IModelRunner`, `ICommunicator`, and `BaseModelCodec`.
+Shared packages (`packages/core/`, `packages/serve/`) never depend on model-, architecture-, or comm-specific code. Extensions plug in through `IServingBackend`, `IModelRunner`, `ICommunicator`, and `ModelCodecPlugin` / `ModelCodec`.
 
 ---
 
@@ -68,21 +70,16 @@ Measured on `2 x RTX 3080 20GB` (`sm_86`, PCIe 4.0 x8 without P2P, 62.3 GiB Host
 
 - Linux x86_64 with NVIDIA Driver and CUDA Toolkit (`>= 12.x`; tested on CUDA 13.5)
 - CMake `>= 3.24`, Ninja, C++20 compiler, `clang-format` (optional, for formatting targets)
-- Python `>= 3.11` with `fastapi`, `uvicorn`, `pydantic`, `nanobind`, `numpy`, `pillow`, `httpx`, `tiktoken`
+- Rust toolchain (`rustc` / `cargo`, edition 2021)
 
-### 1. Set Up Python Environment & Build
+### 1. Build C++/CUDA Runtime & Rust Serving Binary
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install fastapi uvicorn pydantic nanobind numpy pillow httpx tiktoken pytest anyio
-pip install -e packages/serve
-
-cmake --preset p0-sm86 \
-  -DEDGENG_BUILD_SERVE=ON \
-  -DPython_EXECUTABLE="$(which python)"
+cmake --preset p0-sm86 -DEDGENG_BUILD_SERVE=ON
 cmake --build build/p0-sm86 -j"$(nproc)"
 ```
+
+This builds `libedgeng_core.so`, the `sm_86` kernels, `pcie_dual` comm backend, `libedgeng_model_qwen4_moe.so`, and the native Rust `edgeng` binary (`target/release/edgeng`, symlinked to `build/p0-sm86/packages/serve/edgeng`). You can also rebuild only the Rust serving layer directly with `cargo build --release --bin edgeng`.
 
 ### 2. Inspect Hardware Budget & Launch Server
 
@@ -92,15 +89,16 @@ Use the platform recipe for `Qwen4-35B-A3B-NVFP4` on dual RTX 3080 20GB (see [`r
 # Dry-run VRAM / Host KV Pool and auto max_seq_len inspection (no weight load)
 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/inspect.sh
 
-# Launch server (set MODEL_DIR if not under the default HF cache path)
+# Launch server (set MODEL_DIR to a local path or HF repo ID if not under the default HF cache)
 MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 \
   ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/serve.sh
 ```
 
-Or invoke `edgeng` directly:
+Or invoke `edgeng` directly with either a local directory or a Hugging Face repo ID (automatically cached under `HF_HUB_CACHE` / `~/.cache/huggingface/hub`):
 
 ```bash
-edgeng inspect --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --max-vram 18G
+edgeng inspect --model nvidia/Qwen4-35B-A3B-NVFP4 --max-vram 18G
+edgeng serve --model nvidia/Qwen4-35B-A3B-NVFP4 --max-vram 18G --max-batch-size 4 --mtp-k 3
 edgeng serve --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --max-vram 18G --max-batch-size 4 --mtp-k 3
 ```
 
@@ -145,11 +143,11 @@ claude --model qwen4-35b-a3b-nvfp4 --effort high -p "Summarize CMakeLists.txt."
 ## Testing, Formatting & Profiling
 
 ```bash
-# C++/CUDA unit tests
+# C++/CUDA + Rust unit and integration tests
 ctest --test-dir build/p0-sm86 --output-on-failure
 
-# Python serve and codec tests
-pytest packages/serve/tests
+# Rust serve, cxx FFI, and Qwen4 codec tests directly
+cargo test --workspace
 
 # Low-concurrency live HTTP benchmark (with server running)
 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/bench.sh
@@ -171,7 +169,7 @@ cmake --build build/p0-sm86 --target format
 - **Design & Optimization Docs (Chinese)**:
   - [`docs/architecture.md`](docs/architecture.md) — Layered workspace structure and package boundaries
   - [`docs/runtime.md`](docs/runtime.md) — C++20 runtime, SPI, KV Pool pre-allocation, offloading, CUDA Graph
-  - [`docs/serving.md`](docs/serving.md) — `nanobind` + `eventfd` bridge, API adapters, grouped CLI, harness compatibility
+  - [`docs/serving.md`](docs/serving.md) — Rust `cxx` + `eventfd` bridge, Axum API adapters, HF Hub CLI, harness compatibility
   - [`docs/parallelism.md`](docs/parallelism.md) — Planned component-scoped `ParallelPlan` and `DeviceMesh` architecture
   - [`docs/qwen4_moe/architecture.md`](docs/qwen4_moe/architecture.md) — Qwen4-35B-A3B-NVFP4 model layout, memory plan, and prefix cache
   - [`docs/qwen4_moe/codec.md`](docs/qwen4_moe/codec.md) — Tokenizer, chat templates, tool parser, and multimodal preprocessing

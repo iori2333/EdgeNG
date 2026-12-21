@@ -65,7 +65,7 @@ Environment variables supported by `serve.sh` (and `inspect.sh` where applicable
 
 | Variable | Default | Notes |
 | :--- | :--- | :--- |
-| `MODEL_DIR` | Auto-detected HF snapshot | Path containing `config.json` and safetensors shards |
+| `MODEL_DIR` | Auto-detected HF snapshot or `nvidia/Qwen4-35B-A3B-NVFP4` | Local checkpoint directory or Hugging Face repo ID (`org/repo[@rev]`) |
 | `MODEL_NAME` | `qwen4-35b-a3b-nvfp4` | Public model ID returned by `/v1/models` |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | HTTP bind address and listen port |
 | `DEVICES` | `0,1` | CUDA device IDs |

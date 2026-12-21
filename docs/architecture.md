@@ -1,6 +1,6 @@
 # EdgeNG 总体架构
 
-EdgeNG 是面向消费级 GPU 的 C++20 + CUDA LLM 推理引擎，运行时不依赖 PyTorch 或 NCCL。系统将稳定的通用基础设施（Serving 前端与 Runtime Core）与可独立替换、重写的专化扩展（模型实现、硬件算子、通信后端）分离，通过单向 SPI 降低耦合。
+EdgeNG 是面向消费级 GPU 的 C++20 + CUDA + Rust LLM 推理引擎，运行时不依赖 PyTorch、NCCL 或 Python。系统将稳定的通用基础设施（Rust Serving 前端与 C++20 Runtime Core）与可独立替换、重写的专化扩展（模型实现、硬件算子、通信后端）分离，通过单向 SPI 降低耦合。
 
 ---
 
@@ -8,16 +8,16 @@ EdgeNG 是面向消费级 GPU 的 C++20 + CUDA LLM 推理引擎，运行时不�
 
 ```text
 +---------------------------------------------------------------------------------+
-| L1: Python Serving Frontend (packages/serve, FastAPI/Starlette + AsyncIO)       |
+| L1: Rust Serving Frontend (packages/serve, Axum + Tokio)                        |
 |  - Protocol Adapters:                                                           |
 |      * Anthropic Messages API (/v1/messages, /v1/messages/count_tokens)         |
 |      * OpenAI Chat Completions API (/v1/chat/completions)                       |
 |      * OpenAI Responses API (/v1/responses)                                     |
-|  - CanonicalRequest / CanonicalDelta IR & SSE state machine                     |
-|  - Grouped plugin-aware CLI (`edgeng serve | inspect | bench`)                  |
-|  - Model Codec SPI (`BaseModelCodec` / `BaseStreamParser`)                      |
+|  - CanonicalRequest / CanonicalDelta IR, RAII disconnect cancel & SSE driver    |
+|  - Grouped plugin-aware CLI (`edgeng serve | inspect | bench`) + HF Hub loader  |
+|  - Model Codec SPI (`ModelCodecPlugin` / `ModelCodec` / `StreamParser`)         |
 +---------------------------------------------------------------------------------+
-                                       | nanobind (zero-copy ndarray / Linux eventfd)
+                                       | cxx crate (C++20 bridge / Tokio AsyncFd eventfd)
 +---------------------------------------------------------------------------------+
 | L2: C++20 Runtime Core (packages/core, libedgeng_core.so)                       |
 |  +-----------------------+  +------------------------+  +---------------------+ |
@@ -37,7 +37,7 @@ EdgeNG 是面向消费级 GPU 的 C++20 + CUDA LLM 推理引擎，运行时不�
 | L3: Model Packages (packages/models/<model>/)                                   |
 |  - C++ model backend (`libedgeng_model_<model>.so`, dlopen or static register)  |
 |  - Parallel topology, weight repacking, prefix cache, and KV memory planner     |
-|  - Python codec plugin (tokenizer, chat template, tool parser, CLI options)     |
+|  - Rust codec crate (`rust/`, tokenizer, chat template, tool parser, CLI opts)  |
 +---------------------------------------------------------------------------------+
                                        |
 +---------------------------------------------------------------------------------+
@@ -51,30 +51,30 @@ EdgeNG 是面向消费级 GPU 的 C++20 + CUDA LLM 推理引擎，运行时不�
 
 ## 2. 多包组织与依赖方向
 
-EdgeNG 采用多包 workspace 与单向 SPI 依赖反转：
+EdgeNG 采用多包 workspace（CMake + Cargo）与单向 SPI 依赖反转：
 
 ```text
   [Shared layers L1 / L2]                           [Specialized layers L3 / L4]
 
   packages/serve (L1) ──────▶ packages/core (L2 + SPI)
-  (FastAPI + nanobind               ▲
-   + API adapters + CLI             │  implement & register SPI:
-   + BaseModelCodec SPI)            │  IServingBackend / IModelRunner / ICommunicator
-                                    │
-                ┌───────────────────┴───────────────────┐
+  (Axum + cxx + CLI                 ▲
+   + ModelCodec SPI)                │  implement & register SPI:
+       ▲                            │  IServingBackend / IModelRunner / ICommunicator
+       │ (Rust codec trait)         │
+       └────────┬───────────────────┴───────────────────┐
                 │                                       │
-     packages/comm/<backend>                 packages/models/<model>
-     (e.g. pcie_dual: Direct P2P /           (C++ runner + memory planner + weight repack
-      host-mapped SHM)                        + Python codec & model-specific CLI options)
-                                                        │
-                                                        ▼
-                                             packages/kernels/<arch>
-                                             (e.g. sm86)
+     packages/models/<model>                 packages/comm/<backend>
+     (C++ runner + memory planner +          (e.g. pcie_dual: Direct P2P /
+      Rust codec crate under rust/)           host-mapped SHM)
+                │
+                ▼
+     packages/kernels/<arch>
+     (e.g. sm86)
 ```
 
 包边界约束如下：
-1. **单向依赖**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端，交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`BaseModelCodec`）与 `model_options` 字符串键值表内。
-2. **模型内聚**：单个模型包同时包含 C++ 推理后端与对应的 Python Codec（tokenizer、chat template、tool call 解析、多模态预处理、模型专属 CLI 参数及内存估算器），新增模型无需修改 L1/L2。
+1. **单向依赖**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `bin/edgeng.rs` 仅负责按 Cargo feature（对应根 `CMakeLists.txt` 的 `EDGENG_MODELS`）装配注册启用的模型插件。
+2. **模型内聚**：单个模型包同时包含 C++ 推理后端与对应的 Rust Codec crate（`packages/models/<model>/rust/`，包含 tokenizer、chat template、tool call 解析、多模态预处理、模型专属 CLI 参数及内存估算器），新增模型无需修改 L1/L2。
 3. **编译隔离**：修改 `packages/kernels/<arch>/` 仅重新编译对应的共享库与单算子测试/基准，不触发 `core` 或 `serve` 重编。
 
 ---
@@ -85,12 +85,14 @@ EdgeNG 采用多包 workspace 与单向 SPI 依赖反转：
 edgeng/
 ├── CMakeLists.txt                           # 顶层构建编排与 LLVM clang-format 目标
 ├── CMakePresets.json                        # CMake 预设（如 p0-sm86）
+├── Cargo.toml                               # Rust Workspace 与顶层薄 `edgeng` 二进制装配
+├── bin/edgeng.rs                            # 按 Cargo feature 注册模型插件并启动 CLI
 ├── AGENTS.md                                # 语言、包边界、profiling 与提交规范
 ├── docs/                                    # 通用文档（根目录）+ 模型专项文档（子目录）
 │   ├── architecture.md                      # 总体架构、多包边界与文档索引
 │   ├── parallelism.md                       # 组件级并行规划、DeviceMesh 与边界转换设计
 │   ├── runtime.md                           # 通用 C++20 Runtime、KV Pool 预分配与 CUDA Graph
-│   ├── serving.md                           # 通用 nanobind 绑定、API 协议与分组 CLI
+│   ├── serving.md                           # 通用 Rust Serving、cxx 绑定、API 协议与分组 CLI
 │   └── <model>/                             # 模型专项目录（如 qwen4_moe/）
 │       ├── architecture.md                  # 模型结构、并行方案、状态管理与内存模型（架构无关）
 │       ├── codec.md                         # 模板编码、流式解析与多模态预处理（架构无关）
@@ -99,30 +101,32 @@ edgeng/
 └── packages/
     ├── core/                                # [L2] libedgeng_core.so（Runtime Core + SPI）
     │   ├── include/edgeng/
-    │   │   ├── spi/                         # types.h, comm.h, model_runner.h, serving_engine.h
+    │   │   ├── spi/                         # types.h, comm.h, model_runner.h, serving_engine.h, parallel.h
     │   │   ├── memory/                      # StaticArena, UnifiedStatePool
-    │   │   ├── runtime/                     # AsyncServingEngine, Scheduler, MtpController, WorkerGroup, GraphPool
+    │   │   ├── runtime/                     # AsyncServingEngine, Scheduler, WorkerGroup, GraphPool
     │   │   └── io/                          # Safetensors mmap reader
     │   ├── src/
     │   └── tests/
-    ├── serve/                               # [L1] _edgeng_ext + edgeng_serve + `edgeng` CLI
-    │   ├── pyproject.toml                   # console_scripts: edgeng = edgeng_serve.cli:main
-    │   ├── csrc/nanobind_module.cpp         # nanobind + eventfd 绑定（仅链接 edgeng_core）
-    │   ├── python/edgeng_serve/
-    │   │   ├── app.py                       # FastAPI 应用与路由注册
-    │   │   ├── async_engine.py              # AsyncIO eventfd 桥接封装
-    │   │   ├── cli.py                       # 分组子命令 CLI (`serve | inspect | bench`)
-    │   │   ├── codec_base.py                # BaseModelCodec / BaseStreamParser SPI 与插件发现
-    │   │   ├── ir.py                        # CanonicalRequest / CanonicalDelta IR
-    │   │   └── adapters/                    # anthropic.py, openai_chat.py, openai_responses.py
-    │   ├── benchmarks/                      # 低并发端到端与 prefix cache 基准
+    ├── serve/                               # [L1] edgeng-serve + edgeng-core-ffi (`cxx`)
+    │   ├── CMakeLists.txt                   # 触发 Cargo release 构建并注册 test_serve_rust
+    │   ├── ffi/                             # edgeng-core-ffi：cxx + C++20 shim（仅链接 edgeng_core）
+    │   ├── src/
+    │   │   ├── app.rs                       # Axum 应用与路由注册
+    │   │   ├── engine.rs                    # Tokio AsyncFd(eventfd) 桥接与 RAII 取消流
+    │   │   ├── runner.rs                    # CanonicalRequest -> CanonicalDelta 流式驱动
+    │   │   ├── codec.rs                     # ModelCodecPlugin / ModelCodec / StreamParser SPI 与注册表
+    │   │   ├── hf.rs                        # Hugging Face Hub 模型解析与断点续传下载器
+    │   │   ├── ir.rs                        # CanonicalRequest / CanonicalDelta IR
+    │   │   ├── adapters/                    # anthropic.rs, openai_chat.rs, openai_responses.rs
+    │   │   ├── cli/                         # 分组子命令 CLI (`serve | inspect | bench`)
+    │   │   └── bench.rs                     # 纯 Rust 低并发端到端与 prefix cache 基准
     │   └── tests/
     ├── comm/
     │   └── pcie_dual/                       # [L4] 消费级双卡通信后端（无 NCCL 依赖）
     ├── kernels/
     │   └── sm86/                            # [L4] sm_86 CUDA/PTX 算子库
     └── models/
-        └── qwen4_moe/                       # [L3] Qwen4-MoE C++ 后端与 Python Codec 插件
+        └── qwen4_moe/                       # [L3] Qwen4-MoE C++ 后端与 Rust Codec crate (`rust/`)
 ```
 
 ---
@@ -131,7 +135,7 @@ edgeng/
 
 ### 通用文档（`docs/`）
 1. [runtime.md](file:///home/iori/workspace/edgeng/docs/runtime.md) — C++20 Runtime Core、`IServingBackend` / `ICommunicator` SPI、连续批处理与自适应 MTP 调度、双阶段 GPU/Host KV Pool 预分配与自动 `max_seq_len` 推导、分层 offloading 与 `CudaGraphPool`。
-2. [serving.md](file:///home/iori/workspace/edgeng/docs/serving.md) — `nanobind` + `eventfd` 异步桥接、Anthropic Messages / OpenAI Chat / OpenAI Responses 协议适配、`BaseModelCodec` 插件 SPI、分组子命令 CLI（`edgeng serve | inspect | bench`）及 agent harness 协议行为。
+2. [serving.md](file:///home/iori/workspace/edgeng/docs/serving.md) — Rust `cxx` + Tokio `AsyncFd(eventfd)` 异步桥接、Anthropic Messages / OpenAI Chat / OpenAI Responses 协议适配、`ModelCodecPlugin` 插件 SPI、Hugging Face Hub 自动下载、分组子命令 CLI（`edgeng serve | inspect | bench`）及 agent harness 协议行为。
 3. [parallelism.md](file:///home/iori/workspace/edgeng/docs/parallelism.md) — 组件级并行规划（`ParallelPlan`）、`DeviceMesh` / `CommGroup`、Init 期静态解析为 `RankShardDesc` 以及零热路径开销的边界转换演进设计。
 
 ### 模型专项文档（`docs/<model>/`）

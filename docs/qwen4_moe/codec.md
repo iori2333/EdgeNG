@@ -1,6 +1,6 @@
 # Qwen4-MoE Codec 插件：模板编码、流式解析与多模态预处理
 
-本文档说明 `packages/models/qwen4_moe/python/edgeng_model_qwen4/` 的实现（遵循 `edgeng_serve.codec_base.BaseModelCodec` 与 `BaseStreamParser`），包括特殊 token 表、分段 chat encoder、基于 token ID 的 `<think>` 与 XML `<tool_call>` 流式 JSON 解析器，以及图像预处理与 3D MRoPE 协同。
+本文档说明 `packages/models/qwen4_moe/rust/`（crate `edgeng-model-qwen4`）的实现（遵循 `edgeng_serve::codec::{ModelCodecPlugin, ModelCodec, StreamParser}`），包括特殊 token 表、分段 chat encoder、基于 token ID 的 `<think>` 与 XML `<tool_call>` 流式 JSON 解析器，以及图像预处理与 3D MRoPE 协同。
 
 ---
 
@@ -92,7 +92,7 @@ int a = 1;
 ## 4. 多模态图像预处理与 3D MRoPE（`image_processor.py`）
 
 1. **像素预处理与尺寸对齐**：
-   - 对齐 `preprocessor_config.json`（`patch_size=16, merge_size=2, temporal_patch_size=2`），在后台线程完成 Base64/URL 解码、按 32 像素倍数缩放及归一化，生成紧凑 BF16 `pixel_values` 与 `grid_thw = [1, H_p, W_p]`，经 `nanobind` 零拷贝传入 C++。
+   - 对齐 `preprocessor_config.json`（`patch_size=16, merge_size=2, temporal_patch_size=2`），在 `tokio::task::spawn_blocking` 后台线程池完成 Base64/URL 解码、按 32 像素倍数缩放及归一化，生成紧凑 BF16 `pixel_values` 与 `grid_thw = [1, H_p, W_p]`，经 `cxx` 桥接传入 C++。
 2. **占位展开与 `image_hash` 隔离**：
    - 单图产出 `N_vis = (H_p // 2) * (W_p // 2)` 个视觉 token，在 prompt 中展开为 `<|vision_start|>(248053)` + `N_vis × <|image_pad|>(248056)` + `<|vision_end|>(248054)`。
    - 计算预处理像素的 64-bit `image_hash` 写入 `OwnedImageInput`：

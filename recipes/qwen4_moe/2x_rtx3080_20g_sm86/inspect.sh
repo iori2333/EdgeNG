@@ -4,27 +4,35 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 
-EDGENG_BIN="${EDGENG_BIN:-${REPO_ROOT}/.venv/bin/edgeng}"
-if [[ ! -x "${EDGENG_BIN}" ]]; then
+if [[ -z "${EDGENG_BIN:-}" ]]; then
+  for cand in \
+    "${REPO_ROOT}/target/release/edgeng" \
+    "${REPO_ROOT}/build/p0-sm86/packages/serve/edgeng" \
+    "${REPO_ROOT}/target/debug/edgeng"; do
+    if [[ -x "${cand}" ]]; then
+      EDGENG_BIN="${cand}"
+      break
+    fi
+  done
+fi
+if [[ -z "${EDGENG_BIN:-}" || ! -x "${EDGENG_BIN}" ]]; then
   if command -v edgeng >/dev/null 2>&1; then
     EDGENG_BIN="$(command -v edgeng)"
   else
-    echo "error: edgeng executable not found (checked ${EDGENG_BIN} and PATH)" >&2
+    echo "error: edgeng executable not found (checked target/release/edgeng, build/p0-sm86/packages/serve/edgeng, and PATH)" >&2
     exit 1
   fi
 fi
 
 HF_HUB_CACHE="${HF_HUB_CACHE:-/data/models/huggingface/hub}"
+export HF_HUB_CACHE
 if [[ -z "${MODEL_DIR:-}" ]]; then
   SNAP_ROOT="${HF_HUB_CACHE}/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots"
   if [[ -d "${SNAP_ROOT}" ]]; then
     MODEL_DIR="$(find "${SNAP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+  else
+    MODEL_DIR="nvidia/Qwen4-35B-A3B-NVFP4"
   fi
-fi
-if [[ -z "${MODEL_DIR:-}" || ! -f "${MODEL_DIR}/config.json" ]]; then
-  echo "error: MODEL_DIR not set or missing config.json." >&2
-  echo "Set MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 before running this script." >&2
-  exit 1
 fi
 
 DEVICES="${DEVICES:-0,1}"

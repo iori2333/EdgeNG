@@ -15,7 +15,7 @@ recipes/
 ```
 
 All recipe scripts follow a shared interface:
-- Resolve the repository root and `.venv/bin/edgeng` automatically (override via `EDGENG_BIN`).
+- Resolve the repository root and the Rust `edgeng` binary (`target/release/edgeng`, `build/p0-sm86/packages/serve/edgeng`, or `PATH`; override via `EDGENG_BIN`).
 - Accept configuration overrides via environment variables (e.g., `MODEL_DIR`, `MAX_VRAM`, `PORT`) or trailing CLI arguments forwarded directly via `"$@"`.
 - Support `--dry-run` in `serve.sh` to print the resolved `edgeng serve` command without starting the server.
 

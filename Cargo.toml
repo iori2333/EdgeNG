@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "packages/serve/ffi",
+    "packages/serve",
+    "packages/models/qwen4_moe/rust",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[package]
+name = "edgeng"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EdgeNG consumer-GPU LLM inference server and CLI"
+
+[[bin]]
+name = "edgeng"
+path = "bin/edgeng.rs"
+
+[features]
+default = ["model-qwen4-moe"]
+model-qwen4-moe = ["dep:edgeng-model-qwen4"]
+
+[dependencies]
+edgeng-core-ffi = { path = "packages/serve/ffi" }
+edgeng-serve = { path = "packages/serve" }
+edgeng-model-qwen4 = { path = "packages/models/qwen4_moe/rust", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

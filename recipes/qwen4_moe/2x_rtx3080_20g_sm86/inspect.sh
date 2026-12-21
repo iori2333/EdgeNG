@@ -7,7 +7,6 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 if [[ -z "${EDGENG_BIN:-}" ]]; then
   for cand in \
     "${REPO_ROOT}/target/release/edgeng" \
-    "${REPO_ROOT}/build/p0-sm86/packages/serve/edgeng" \
     "${REPO_ROOT}/target/debug/edgeng"; do
     if [[ -x "${cand}" ]]; then
       EDGENG_BIN="${cand}"
@@ -19,7 +18,7 @@ if [[ -z "${EDGENG_BIN:-}" || ! -x "${EDGENG_BIN}" ]]; then
   if command -v edgeng >/dev/null 2>&1; then
     EDGENG_BIN="$(command -v edgeng)"
   else
-    echo "error: edgeng executable not found (checked target/release/edgeng, build/p0-sm86/packages/serve/edgeng, and PATH)" >&2
+    echo "error: edgeng executable not found (checked target/release/edgeng, target/debug/edgeng, and PATH; build with 'cargo build --release')" >&2
     exit 1
   fi
 fi

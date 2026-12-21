@@ -1,4 +1,4 @@
-add_library(edgeng_model_qwen4_moe SHARED
+add_library(edgeng_model_qwen4_moe
   src/config.cpp
   src/decode_step.cu
   src/dflash2.cu

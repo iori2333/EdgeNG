@@ -1,4 +1,4 @@
-add_library(edgeng_comm_pcie SHARED
+add_library(edgeng_comm_pcie
   src/pcie_dual_comm.cu
 )
 add_library(edgeng::comm_pcie ALIAS edgeng_comm_pcie)

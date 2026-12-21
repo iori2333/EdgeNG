@@ -1,4 +1,4 @@
-add_library(edgeng_kernels_sm86 SHARED
+add_library(edgeng_kernels_sm86
   src/nvfp4_moe.cu
   src/int8_linear.cu
   src/gdn.cu

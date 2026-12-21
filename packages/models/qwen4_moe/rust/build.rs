@@ -1,35 +1,164 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn find_cuda_lib_dir() -> Option<PathBuf> {
+    if let Ok(dir) = env::var("CUDA_LIB_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    for var in ["CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"] {
+        if let Ok(root) = env::var(var) {
+            for sub in ["lib64", "targets/x86_64-linux/lib", "lib"] {
+                let p = PathBuf::from(&root).join(sub);
+                if p.join("libcudart.so").exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("which").arg("nvcc").output() {
+        if out.status.success() {
+            let nvcc_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Some(root) = Path::new(&nvcc_str).parent().and_then(Path::parent) {
+                for sub in ["lib64", "targets/x86_64-linux/lib", "lib"] {
+                    let p = root.join(sub);
+                    if p.join("libcudart.so").exists() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    for cand in ["/usr/local/cuda/lib64", "/usr/lib/x86_64-linux-gnu"] {
+        let p = PathBuf::from(cand);
+        if p.join("libcudart.so").exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn target_root(repo_root: &Path) -> PathBuf {
+    if let Ok(dir) = env::var("CARGO_TARGET_DIR") {
+        return PathBuf::from(dir);
+    }
+    repo_root.join("target")
+}
+
+fn emit_rerun_recursive(path: &Path) {
+    if path.is_file() {
+        println!("cargo:rerun-if-changed={}", path.display());
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(path) {
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for child in children {
+            emit_rerun_recursive(&child);
+        }
+    }
+}
+
+fn has_ninja() -> bool {
+    Command::new("ninja")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     // packages/models/qwen4_moe/rust -> repo root is 4 levels up.
-    if let Some(repo_root) = manifest_dir.ancestors().nth(4) {
-        let candidate = env::var("EDGENG_CORE_LIB_DIR")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var("EDGENG_BUILD_DIR")
-                    .ok()
-                    .map(|b| PathBuf::from(b).join("packages/core"))
-            })
-            .or_else(|| {
-                for rel in [
-                    "build/p0-sm86/packages/core",
-                    "build/debug-sm86/packages/core",
-                    "build/packages/core",
-                ] {
-                    let p = repo_root.join(rel);
-                    if p.join("libedgeng_core.so").is_file() {
-                        return Some(p);
-                    }
-                }
-                None
-            });
-        if let Some(dir) = candidate {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
-        }
+    let repo_root = manifest_dir
+        .ancestors()
+        .nth(4)
+        .expect("Failed to locate EdgeNG repository root")
+        .to_path_buf();
+
+    let cuda_archs = env::var("EDGENG_CUDA_ARCHS").unwrap_or_else(|_| "86".to_string());
+    let cmake_build_type =
+        env::var("EDGENG_CMAKE_BUILD_TYPE").unwrap_or_else(|_| "Release".to_string());
+    let arch_slug = cuda_archs.replace(';', "_");
+    let build_dir = target_root(&repo_root)
+        .join("cmake-build")
+        .join(format!("qwen4-{}-sm{}", cmake_build_type.to_lowercase(), arch_slug));
+
+    let mut cfg = Command::new("cmake");
+    cfg.arg("-S")
+        .arg(&repo_root)
+        .arg("-B")
+        .arg(&build_dir)
+        .arg(format!("-DCMAKE_BUILD_TYPE={cmake_build_type}"))
+        .arg("-DBUILD_SHARED_LIBS=OFF")
+        .arg(format!("-DEDGENG_CUDA_ARCHS={cuda_archs}"))
+        .arg("-DEDGENG_COMM_BACKENDS=pcie_dual")
+        .arg("-DEDGENG_KERNEL_ARCHS=sm86")
+        .arg("-DEDGENG_MODELS=qwen4_moe")
+        .arg("-DEDGENG_BUILD_TESTS=OFF")
+        .arg("-DEDGENG_BUILD_BENCHMARKS=OFF");
+    if has_ninja() {
+        cfg.arg("-G").arg("Ninja");
     }
-    println!("cargo:rerun-if-env-changed=EDGENG_BUILD_DIR");
-    println!("cargo:rerun-if-env-changed=EDGENG_CORE_LIB_DIR");
+
+    let status = cfg
+        .status()
+        .expect("Failed to invoke cmake configure for qwen4_moe");
+    assert!(status.success(), "CMake configure for qwen4_moe failed");
+
+    let build_status = Command::new("cmake")
+        .arg("--build")
+        .arg(&build_dir)
+        .arg("--target")
+        .arg("edgeng_model_qwen4_moe")
+        .arg("edgeng_kernels_sm86")
+        .arg("edgeng_comm_pcie")
+        .arg("--parallel")
+        .status()
+        .expect("Failed to invoke cmake build for qwen4_moe");
+    assert!(build_status.success(), "CMake build for qwen4_moe failed");
+
+    let qwen4_dir = build_dir.join("packages/models/qwen4_moe");
+    let kernels_dir = build_dir.join("packages/kernels/sm86");
+    let comm_dir = build_dir.join("packages/comm/pcie_dual");
+    let cuda_lib =
+        find_cuda_lib_dir().expect("CUDA lib64 directory containing libcudart.so not found");
+
+    println!("cargo:rustc-link-search=native={}", qwen4_dir.display());
+    println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+    println!("cargo:rustc-link-search=native={}", comm_dir.display());
+    println!("cargo:rustc-link-search=native={}", cuda_lib.display());
+
+    // Link model backend and comm backend with `+whole-archive` so C++ static
+    // registrars (ServingBackendRegistry / CommFactoryRegistry) and CUDA fatbin
+    // constructors are preserved inside the single self-contained binary.
+    println!("cargo:rustc-link-lib=static:+whole-archive,-bundle=edgeng_model_qwen4_moe");
+    println!("cargo:rustc-link-lib=static:+whole-archive,-bundle=edgeng_comm_pcie");
+    println!("cargo:rustc-link-lib=static:-bundle=edgeng_kernels_sm86");
+    println!("cargo:rustc-link-lib=dylib=cublas");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
+
+    println!("cargo:rerun-if-env-changed=EDGENG_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=EDGENG_CMAKE_BUILD_TYPE");
+    println!("cargo:rerun-if-env-changed=CUDA_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    for rel in [
+        "CMakeLists.txt",
+        "packages/models/qwen4_moe/CMakeLists.txt",
+        "packages/models/qwen4_moe/include",
+        "packages/models/qwen4_moe/src",
+        "packages/kernels/sm86/CMakeLists.txt",
+        "packages/kernels/sm86/include",
+        "packages/kernels/sm86/src",
+        "packages/comm/pcie_dual/CMakeLists.txt",
+        "packages/comm/pcie_dual/include",
+        "packages/comm/pcie_dual/src",
+    ] {
+        emit_rerun_recursive(&repo_root.join(rel));
+    }
 }

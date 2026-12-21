@@ -73,7 +73,7 @@ EdgeNG 采用多包 workspace（CMake + Cargo）与单向 SPI 依赖反转：
 ```
 
 包边界约束如下：
-1. **单向依赖**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `bin/edgeng.rs` 仅负责按 Cargo feature（对应根 `CMakeLists.txt` 的 `EDGENG_MODELS`）装配注册启用的模型插件。
+1. **单向依赖与单二进制装配**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `bin/edgeng.rs` 作为统一构建入口，由 `build.rs` 驱动 CMake + Ninja 将各层静态编译为 `.a` 并按 Cargo feature 链接为单一自包含 `target/release/edgeng` 二进制（运行时零 `libedgeng_*.so` 依赖）。
 2. **模型内聚**：单个模型包同时包含 C++ 推理后端与对应的 Rust Codec crate（`packages/models/<model>/rust/`，包含 tokenizer、chat template、tool call 解析、多模态预处理、模型专属 CLI 参数及内存估算器），新增模型无需修改 L1/L2。
 3. **编译隔离**：修改 `packages/kernels/<arch>/` 仅重新编译对应的共享库与单算子测试/基准，不触发 `core` 或 `serve` 重编。
 
@@ -108,8 +108,7 @@ edgeng/
     │   ├── src/
     │   └── tests/
     ├── serve/                               # [L1] edgeng-serve + edgeng-core-ffi (`cxx`)
-    │   ├── CMakeLists.txt                   # 触发 Cargo release 构建并注册 test_serve_rust
-    │   ├── ffi/                             # edgeng-core-ffi：cxx + C++20 shim（仅链接 edgeng_core）
+    │   ├── ffi/                             # edgeng-core-ffi：cxx + C++20 shim（build.rs 静态构建并链接 edgeng_core）
     │   ├── src/
     │   │   ├── app.rs                       # Axum 应用与路由注册
     │   │   ├── engine.rs                    # Tokio AsyncFd(eventfd) 桥接与 RAII 取消流

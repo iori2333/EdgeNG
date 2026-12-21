@@ -117,11 +117,6 @@ pub fn find_model_plugin_so(model_type: &str) -> String {
     if let Ok(dir) = env::var("EDGENG_BUILD_DIR") {
         candidates.push(PathBuf::from(dir).join(&rel_from_build));
     }
-    if let Some(core_dir) = option_env!("EDGENG_DEFAULT_CORE_LIB_DIR") {
-        if let Some(pkgs_dir) = Path::new(core_dir).parent() {
-            candidates.push(pkgs_dir.join(&rel_from_packages));
-        }
-    }
     if let Ok(exe) = env::current_exe() {
         // Case 1: <build_dir>/packages/serve/edgeng
         if let Some(pkgs_dir) = exe.parent().and_then(Path::parent) {
@@ -223,10 +218,19 @@ impl NativeAsyncEngine {
     /// Start the C++ GPU engine synchronously (before binding the Tokio loop).
     pub fn start_sync(cfg: &NativeEngineConfig) -> Result<Self> {
         let ffi_cfg = cfg.to_ffi();
-        let plugin_so = if cfg.plugin_so_path.is_empty() {
-            find_model_plugin_so(&cfg.model_type)
-        } else {
+        // Prefer statically linked C++ backends already registered in
+        // `ServingBackendRegistry` (single-binary deployment); fall back to
+        // dynamic `.so` discovery only when `--plugin-so` is specified or the
+        // backend is not statically linked into this binary.
+        let plugin_so = if !cfg.plugin_so_path.is_empty() {
             cfg.plugin_so_path.clone()
+        } else if edgeng_core_ffi::list_backends()
+            .iter()
+            .any(|b| b == &cfg.model_type)
+        {
+            String::new()
+        } else {
+            find_model_plugin_so(&cfg.model_type)
         };
 
         let mut cpp = CppEngine::new();

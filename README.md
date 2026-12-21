@@ -72,14 +72,19 @@ Measured on `2 x RTX 3080 20GB` (`sm_86`, PCIe 4.0 x8 without P2P, 62.3 GiB Host
 - CMake `>= 3.24`, Ninja, C++20 compiler, `clang-format` (optional, for formatting targets)
 - Rust toolchain (`rustc` / `cargo`, edition 2021)
 
-### 1. Build C++/CUDA Runtime & Rust Serving Binary
+### 1. Build Single-Binary `edgeng` (Unified Cargo Entrypoint)
 
 ```bash
-cmake --preset p0-sm86 -DEDGENG_BUILD_SERVE=ON
-cmake --build build/p0-sm86 -j"$(nproc)"
+cargo build --release
 ```
 
-This builds `libedgeng_core.so`, the `sm_86` kernels, `pcie_dual` comm backend, `libedgeng_model_qwen4_moe.so`, and the native Rust `edgeng` binary (`target/release/edgeng`, symlinked to `build/p0-sm86/packages/serve/edgeng`). You can also rebuild only the Rust serving layer directly with `cargo build --release --bin edgeng`.
+Cargo drives CMake + Ninja under the hood to compile the static C++/CUDA libraries (`libedgeng_core.a`, `libedgeng_comm_pcie.a`, `libedgeng_kernels_sm86.a`, `libedgeng_model_qwen4_moe.a`) and links everything into a single self-contained binary at `target/release/edgeng` (zero `libedgeng_*.so` runtime dependencies; override CUDA target archs via `EDGENG_CUDA_ARCHS=86`).
+
+For C++/CUDA kernel microbenchmarks, unit tests, and `clang-format` targets, CMake presets remain available directly:
+
+```bash
+cmake --preset p0-sm86 && cmake --build build/p0-sm86 -j"$(nproc)"
+```
 
 ### 2. Inspect Hardware Budget & Launch Server
 
@@ -143,11 +148,12 @@ claude --model qwen4-35b-a3b-nvfp4 --effort high -p "Summarize CMakeLists.txt."
 ## Testing, Formatting & Profiling
 
 ```bash
-# C++/CUDA + Rust unit and integration tests
-ctest --test-dir build/p0-sm86 --output-on-failure
-
-# Rust serve, cxx FFI, and Qwen4 codec tests directly
+# Rust serve, cxx FFI, and Qwen4 codec tests (builds static C++/CUDA automatically)
 cargo test --workspace
+
+# C++/CUDA unit tests (via CMake preset)
+cmake --preset p0-sm86 && cmake --build build/p0-sm86 -j"$(nproc)"
+ctest --test-dir build/p0-sm86 --output-on-failure
 
 # Low-concurrency live HTTP benchmark (with server running)
 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/bench.sh

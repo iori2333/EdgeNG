@@ -1,4 +1,4 @@
-add_library(edgeng_core SHARED
+add_library(edgeng_core
   src/common/cuda_utils.cu
   src/io/safetensors.cpp
   src/memory/arena.cu

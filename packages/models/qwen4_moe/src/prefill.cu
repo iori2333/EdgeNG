@@ -85,7 +85,7 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
     int32_t tail_phys = -1;
     PrefixMatchResult match = impl_->prefix_cache.lookup_and_pin(
         token_ids, num_tokens, img_sigs, pinned_full, tail_phys,
-        /*defer_host_h2d=*/true);
+        /*defer_host_h2d=*/true, eng_cfg_.prefer_direct_uva_prefix_hit);
     if (match.hit && match.matched_tokens > 0 &&
         match.matched_tokens < num_tokens) {
       const int32_t L = match.matched_tokens;
@@ -95,9 +95,16 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
           prefix_imgs.push_back(s);
       }
 
-      // Bind zero-copy full pages + COW private tail page to this slot!
+      // Bind zero-copy full pages (GPU or Direct-UVA Host) + COW private tail!
       sl.page_table = std::move(pinned_full);
       sl.page_table.push_back(tail_phys);
+      int32_t host_cnt = 0;
+      for (int32_t p : sl.page_table) {
+        if (p < 0)
+          ++host_cnt;
+      }
+      sl.has_host_pages = (host_cnt > 0);
+      sl.num_host_pages = host_cnt;
       auto ust = upload_slot_page_table_range(
           slot_id, 0, static_cast<int32_t>(sl.page_table.size()));
       if (!ust.is_ok())

@@ -91,13 +91,15 @@ struct DeviceLayerTable {
 
   int32_t num_attn_layers;
   int32_t num_gdn_layers;
-  size_t kv_page_bytes;   // h_kv_l * 16 * head_dim
-  size_t sc_page_bytes;   // h_kv_l * 16 * 4
-  size_t comp_i8_bytes;   // 4 * 128 = 512
-  size_t comp_sc_bytes;   // 4 * 4 = 16
-  size_t layer_page_size; // aligned to 64B
-  size_t gdn_state_bytes; // H_v_l * 128 * 128 * 4
-  size_t gdn_conv_bytes;  // D_qkv_l * 3 * 2
+  int32_t gpu_num_pages;   // Base GPU KV page count
+  int32_t host_comp_pages; // Mirrored GPU k_comp slots for Host UVA pages
+  size_t kv_page_bytes;    // h_kv_l * 16 * head_dim
+  size_t sc_page_bytes;    // h_kv_l * 16 * 4
+  size_t comp_i8_bytes;    // 4 * 128 = 512
+  size_t comp_sc_bytes;    // 4 * 4 = 16
+  size_t layer_page_size;  // aligned to 64B
+  size_t gdn_state_bytes;  // H_v_l * 128 * 128 * 4
+  size_t gdn_conv_bytes;   // D_qkv_l * 3 * 2
 };
 
 __device__ __forceinline__ void copy_16b(uint8_t *dst, const uint8_t *src,
@@ -130,9 +132,11 @@ copy_16b_cs_src(uint8_t *dst, const uint8_t *src, size_t nbytes) {
 // contiguous staging buffer (used with Hardware Copy Engine DMA on contiguous
 // Host runs). Grid = num_pages, Block = 256.
 template <bool kPack>
-__global__ void prefix_layer_stage_kernel(
-    DeviceLayerTable tbl, int32_t layer, uint8_t *__restrict__ stage_base,
-    const int32_t *__restrict__ gpu_phys_ids, int32_t num_pages) {
+__global__ void
+prefix_layer_stage_kernel(DeviceLayerTable tbl, int32_t layer,
+                          uint8_t *__restrict__ stage_base,
+                          const int32_t *__restrict__ gpu_phys_ids,
+                          int32_t num_pages, int32_t host_start = -1) {
   const int32_t idx = static_cast<int32_t>(blockIdx.x);
   if (idx >= num_pages)
     return;
@@ -169,6 +173,18 @@ __global__ void prefix_layer_stage_kernel(
     copy_16b(slot + off, act_kc, tbl.comp_i8_bytes);
     off += tbl.comp_i8_bytes;
     copy_16b(slot + off, act_kcs, tbl.comp_sc_bytes);
+    // Mirror compressed indexer keys into GPU HBM slot `gpu_num_pages + hp`
+    // so Indexer Top-K never crosses PCIe.
+    const int32_t hp = host_start + idx;
+    if (host_start >= 0 && hp < tbl.host_comp_pages) {
+      const size_t dst_p = static_cast<size_t>(tbl.gpu_num_pages + hp);
+      uint8_t *dst_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
+                        dst_p * tbl.comp_i8_bytes;
+      uint8_t *dst_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
+                         dst_p * tbl.comp_sc_bytes;
+      copy_16b(dst_kc, act_kc, tbl.comp_i8_bytes);
+      copy_16b(dst_kcs, act_kcs, tbl.comp_sc_bytes);
+    }
   } else {
     copy_16b(act_k, slot + off, tbl.kv_page_bytes);
     off += tbl.kv_page_bytes;
@@ -229,6 +245,16 @@ __global__ void prefix_layer_uva_xfer_kernel(
       copy_16b(hslot + off, act_kc, tbl.comp_i8_bytes);
       off += tbl.comp_i8_bytes;
       copy_16b(hslot + off, act_kcs, tbl.comp_sc_bytes);
+      if (hp < tbl.host_comp_pages) {
+        const size_t dst_p = static_cast<size_t>(tbl.gpu_num_pages + hp);
+        uint8_t *dst_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
+                          dst_p * tbl.comp_i8_bytes;
+        uint8_t *dst_kcs =
+            reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
+            dst_p * tbl.comp_sc_bytes;
+        copy_16b(dst_kc, act_kc, tbl.comp_i8_bytes);
+        copy_16b(dst_kcs, act_kcs, tbl.comp_sc_bytes);
+      }
     } else {
       copy_16b_cs_src(act_k, hslot + off, tbl.kv_page_bytes);
       off += tbl.kv_page_bytes;
@@ -738,7 +764,7 @@ Status enqueue_layer_xfer(RankCacheStorage &rs, int32_t layer,
         if constexpr (kD2H) {
           prefix_layer_stage_kernel<true>
               <<<static_cast<unsigned int>(chunk), 256, 0, stream>>>(
-                  tbl, layer, stage_buf, gptr, chunk);
+                  tbl, layer, stage_buf, gptr, chunk, run.h_start + off);
           EDGENG_CUDA_CHECK(cudaGetLastError());
           EDGENG_CUDA_CHECK(cudaMemcpyAsync(hptr, stage_buf, cbytes,
                                             cudaMemcpyDeviceToHost, stream));
@@ -788,6 +814,8 @@ struct Qwen4PrefixCache::Impl {
   std::vector<int32_t> free_host_pages;
   std::unordered_map<uint64_t, int32_t> host_hash_to_page;
   std::list<int32_t> host_lru; // front = MRU, back = LRU
+  int32_t active_host_pages_count = 0;
+  bool has_gpu_k_comp_mirror = false;
 
   // Prefix breakpoint snapshot entries (GDN + conv + PLE + 1 boundary tail).
   std::vector<std::unique_ptr<PrefixEntry>> entries;
@@ -1244,7 +1272,26 @@ struct Qwen4PrefixCache::Impl {
 
   void release_pages_internal(const std::vector<int32_t> &phys_pages) {
     for (int32_t p : phys_pages) {
-      if (p < 0 || p >= static_cast<int32_t>(gpu_pages.size()))
+      if (p < 0) {
+        const int32_t hp = -(p + 1);
+        if (hp < 0 || hp >= static_cast<int32_t>(host_pages.size()))
+          continue;
+        auto &h = host_pages[static_cast<size_t>(hp)];
+        if (h.pin_count <= 0)
+          continue;
+        --h.pin_count;
+        if (active_host_pages_count > 0)
+          --active_host_pages_count;
+        if (h.pin_count == 0 && !h.valid) {
+          if (h.in_lru) {
+            host_lru.erase(h.lru_it);
+            h.in_lru = false;
+          }
+          free_host_pages.push_back(hp);
+        }
+        continue;
+      }
+      if (p >= static_cast<int32_t>(gpu_pages.size()))
         continue;
       auto &rec = gpu_pages[static_cast<size_t>(p)];
       if (rec.active_ref <= 0)
@@ -1429,7 +1476,6 @@ Status Qwen4PrefixCache::init_multi_slot(
   if (!cfg_.prefix_caching_enabled) {
     cfg_.max_gpu_entries = 0;
     cfg_.max_host_entries = 0;
-    cfg_.max_host_kv_pages = 0;
   }
 
   impl_ = std::make_unique<Impl>();
@@ -1439,14 +1485,20 @@ Status Qwen4PrefixCache::init_multi_slot(
   impl_->gpu_rec_d2h_epoch.assign(
       static_cast<size_t>(std::max(0, cfg_.max_gpu_entries)), 0);
 
-  auto build_table = [](const RankStatePointers &rp,
-                        DeviceLayerTable &tbl) -> Status {
+  auto build_table = [&](const RankStatePointers &rp,
+                         DeviceLayerTable &tbl) -> Status {
     if (rp.num_attn_layers > kMaxLayers || rp.num_gdn_layers > kMaxGdnLayers) {
       return Status::error(-1, "PrefixCache layer count exceeds limit");
     }
     std::memset(&tbl, 0, sizeof(tbl));
     tbl.num_attn_layers = rp.num_attn_layers;
     tbl.num_gdn_layers = rp.num_gdn_layers;
+    tbl.gpu_num_pages = cfg_.total_gpu_kv_pages;
+    tbl.host_comp_pages =
+        (rp.k_comp_capacity_pages > cfg_.total_gpu_kv_pages)
+            ? std::min(cfg_.max_host_kv_pages,
+                       rp.k_comp_capacity_pages - cfg_.total_gpu_kv_pages)
+            : 0;
     tbl.kv_page_bytes = static_cast<size_t>(rp.attn_hkv_local) * kPageTokens *
                         static_cast<size_t>(rp.attn_head_dim);
     tbl.sc_page_bytes =
@@ -1614,6 +1666,10 @@ Status Qwen4PrefixCache::init_multi_slot(
     impl_->ranks[r] = std::move(stg);
   }
 
+  impl_->has_gpu_k_comp_mirror =
+      (cfg_.max_host_kv_pages > 0 && !impl_->ranks.empty() &&
+       impl_->ranks[0]->slot_tbls[0].host_comp_pages >= cfg_.max_host_kv_pages);
+
   // Initialize unified GPU physical page free stack (ascending pop: 0, 1, ...).
   impl_->gpu_pages.resize(static_cast<size_t>(cfg_.total_gpu_kv_pages));
   impl_->free_gpu_pages.reserve(static_cast<size_t>(cfg_.total_gpu_kv_pages));
@@ -1658,6 +1714,17 @@ int32_t Qwen4PrefixCache::available_gpu_pages() const {
          static_cast<int32_t>(impl_->gpu_evict_lru.size());
 }
 
+int32_t Qwen4PrefixCache::available_host_kv_pages() const {
+  if (!initialized_ || cfg_.max_host_kv_pages <= 0)
+    return 0;
+  int32_t evictable = 0;
+  for (int32_t hp : impl_->host_lru) {
+    if (impl_->host_pages[static_cast<size_t>(hp)].pin_count == 0)
+      ++evictable;
+  }
+  return static_cast<int32_t>(impl_->free_host_pages.size()) + evictable;
+}
+
 const uint8_t *
 Qwen4PrefixCache::host_kv_uva_layer_ptr(int rank, int32_t attn_layer) const {
   if (!initialized_ || rank < 0 || rank >= impl_->world_size)
@@ -1686,6 +1753,189 @@ Status Qwen4PrefixCache::allocate_pages(int32_t count,
   return impl_->allocate_pages_internal(count, phys_out);
 }
 
+Status Qwen4PrefixCache::offload_active_pages(
+    const std::vector<int32_t> &gpu_phys_in,
+    const std::vector<cudaStream_t> &rank_compute_streams,
+    std::vector<int32_t> &host_neg_pages_out) {
+  host_neg_pages_out.clear();
+  if (!initialized_)
+    return Status::error(-1, "Unified KV pool not initialized");
+  if (gpu_phys_in.empty())
+    return Status::ok();
+  if (cfg_.max_host_kv_pages <= 0) {
+    return Status::oom("Host KV pool disabled; cannot offload active pages");
+  }
+  if (static_cast<int>(rank_compute_streams.size()) < impl_->world_size) {
+    return Status::invalid_arg(
+        "offload_active_pages requires one compute stream per rank");
+  }
+
+  const size_t N = gpu_phys_in.size();
+  std::vector<int32_t> assigned_hp(N, -1);
+  std::vector<int32_t> newly_allocated_hp;
+  std::vector<int32_t> reused_hp;
+  std::vector<int32_t> to_gpu;
+  std::vector<int32_t> to_host;
+  newly_allocated_hp.reserve(N);
+  to_gpu.reserve(N);
+  to_host.reserve(N);
+  uint64_t reuse_wait_ep = 0;
+
+  auto rollback = [&]() {
+    for (int32_t hp : reused_hp) {
+      auto &h = impl_->host_pages[static_cast<size_t>(hp)];
+      if (h.pin_count > 0)
+        --h.pin_count;
+    }
+    for (int32_t hp : newly_allocated_hp) {
+      auto &h = impl_->host_pages[static_cast<size_t>(hp)];
+      if (h.valid) {
+        impl_->host_hash_to_page.erase(h.page_hash);
+        h.valid = false;
+      }
+      if (h.in_lru) {
+        impl_->host_lru.erase(h.lru_it);
+        h.in_lru = false;
+      }
+      h.pin_count = 0;
+      h.page_hash = 0;
+      impl_->free_host_pages.push_back(hp);
+    }
+  };
+
+  for (size_t i = 0; i < N; ++i) {
+    const int32_t gp = gpu_phys_in[i];
+    if (gp < 0 || gp >= static_cast<int32_t>(impl_->gpu_pages.size())) {
+      rollback();
+      return Status::invalid_arg("Invalid GPU physical page in offload");
+    }
+    const auto &grec = impl_->gpu_pages[static_cast<size_t>(gp)];
+    if (grec.in_hash) {
+      auto hit = impl_->host_hash_to_page.find(grec.page_hash);
+      if (hit != impl_->host_hash_to_page.end()) {
+        const int32_t hp = hit->second;
+        auto &h = impl_->host_pages[static_cast<size_t>(hp)];
+        ++h.pin_count;
+        if (h.d2h_epoch > reuse_wait_ep)
+          reuse_wait_ep = h.d2h_epoch;
+        impl_->touch_host_page_lru(hp);
+        assigned_hp[i] = hp;
+        reused_hp.push_back(hp);
+        continue;
+      }
+    }
+    const int32_t hp = impl_->acquire_host_kv_slot();
+    if (hp < 0) {
+      rollback();
+      return Status::oom("Host KV pool exhausted during active page offload");
+    }
+    auto &h = impl_->host_pages[static_cast<size_t>(hp)];
+    h.pin_count = 1;
+    if (grec.in_hash) {
+      // Preserve prefix-cache identity so reclaiming `gp` from gpu_evict_lru is
+      // an O(1) zero-copy eviction instead of a duplicate D2H spill.
+      h.valid = true;
+      h.page_hash = grec.page_hash;
+      impl_->host_hash_to_page[h.page_hash] = hp;
+      impl_->touch_host_page_lru(hp);
+    } else {
+      h.valid = false;
+      h.in_lru = false;
+      h.page_hash = 0;
+    }
+    assigned_hp[i] = hp;
+    newly_allocated_hp.push_back(hp);
+    to_gpu.push_back(gp);
+    to_host.push_back(hp);
+  }
+
+  if (reuse_wait_ep > impl_->completed_d2h_epoch) {
+    const int32_t rslot = static_cast<int32_t>(reuse_wait_ep % kD2hEvtRing);
+    for (int r = 0; r < impl_->world_size; ++r) {
+      auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+      if (rs.d2h_evt_epochs[rslot] >= reuse_wait_ep) {
+        CudaDeviceGuard guard(rs.device_id);
+        EDGENG_CUDA_CHECK(cudaStreamWaitEvent(rank_compute_streams[r],
+                                              rs.d2h_evts[rslot].get(), 0));
+      }
+    }
+  }
+
+  // Parallel dual-GPU D2H copy + GPU k_comp mirroring on `d2h_stream`,
+  // ordered with `rank_compute_streams` via hardware events (0 host stalls).
+  if (!to_gpu.empty()) {
+    for (int r = 0; r < impl_->world_size; ++r) {
+      auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+      CudaDeviceGuard guard(rs.device_id);
+      EDGENG_CUDA_CHECK(
+          cudaEventRecord(rs.save_ready_evt.get(), rank_compute_streams[r]));
+      EDGENG_CUDA_CHECK(
+          cudaStreamWaitEvent(rs.d2h_stream.get(), rs.save_ready_evt.get(), 0));
+    }
+
+    int32_t last_rslot = 0;
+    for (size_t base = 0; base < to_gpu.size(); base += kMaxD2hDescPages) {
+      const size_t cnt =
+          std::min<size_t>(kMaxD2hDescPages, to_gpu.size() - base);
+      std::vector<int32_t> batch_h(to_host.begin() + base,
+                                   to_host.begin() + base + cnt);
+      std::vector<int32_t> batch_g(to_gpu.begin() + base,
+                                   to_gpu.begin() + base + cnt);
+      std::vector<XferRun> runs;
+      build_xfer_runs(batch_h, batch_g, runs);
+
+      int32_t rslot = 0;
+      const uint64_t ep = impl_->acquire_d2h_ring_epoch(rslot);
+      last_rslot = rslot;
+      const size_t desc_bytes = cnt * sizeof(int32_t);
+
+      for (int r = 0; r < impl_->world_size; ++r) {
+        auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+        CudaDeviceGuard guard(rs.device_id);
+        std::memcpy(rs.h_d2h_host_ids[rslot].data(), batch_h.data(),
+                    desc_bytes);
+        std::memcpy(rs.h_d2h_gpu_ids[rslot].data(), batch_g.data(), desc_bytes);
+        EDGENG_CUDA_CHECK(cudaMemcpyAsync(
+            rs.d_d2h_host_ids[rslot].data(), rs.h_d2h_host_ids[rslot].data(),
+            desc_bytes, cudaMemcpyHostToDevice, rs.d2h_stream.get()));
+        EDGENG_CUDA_CHECK(cudaMemcpyAsync(
+            rs.d_d2h_gpu_ids[rslot].data(), rs.h_d2h_gpu_ids[rslot].data(),
+            desc_bytes, cudaMemcpyHostToDevice, rs.d2h_stream.get()));
+        const int32_t n_layers = rs.slot_tbls[0].num_attn_layers;
+        for (int32_t l = 0; l < n_layers; ++l) {
+          EDGENG_TRY(enqueue_layer_xfer<true>(
+              rs, l, runs, rs.d_d2h_host_ids[rslot].data(),
+              rs.d_d2h_gpu_ids[rslot].data(), rs.d2h_stream.get()));
+        }
+        EDGENG_CUDA_CHECK(
+            cudaEventRecord(rs.d2h_evts[rslot].get(), rs.d2h_stream.get()));
+        rs.d2h_evt_epochs[rslot] = ep;
+      }
+      for (size_t k = 0; k < cnt; ++k) {
+        impl_->host_pages[static_cast<size_t>(batch_h[k])].d2h_epoch = ep;
+        impl_->gpu_pages[static_cast<size_t>(batch_g[k])].d2h_epoch = ep;
+      }
+    }
+
+    for (int r = 0; r < impl_->world_size; ++r) {
+      auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+      CudaDeviceGuard guard(rs.device_id);
+      EDGENG_CUDA_CHECK(cudaStreamWaitEvent(rank_compute_streams[r],
+                                            rs.d2h_evts[last_rslot].get(), 0));
+    }
+    impl_->stats.active_offload_pages += to_gpu.size();
+  }
+
+  impl_->release_pages_internal(gpu_phys_in);
+  impl_->active_host_pages_count += static_cast<int32_t>(N);
+
+  host_neg_pages_out.resize(N);
+  for (size_t i = 0; i < N; ++i) {
+    host_neg_pages_out[i] = -(assigned_hp[i] + 1);
+  }
+  return Status::ok();
+}
+
 void Qwen4PrefixCache::release_pages(const std::vector<int32_t> &phys_pages) {
   if (!initialized_)
     return;
@@ -1697,7 +1947,7 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
                                  const std::vector<PrefixImageSig> &img_sigs,
                                  std::vector<int32_t> &pinned_full_pages_out,
                                  int32_t &tail_phys_page_out,
-                                 bool defer_host_h2d) {
+                                 bool defer_host_h2d, bool force_direct_uva) {
   PrefixMatchResult res;
   pinned_full_pages_out.clear();
   tail_phys_page_out = -1;
@@ -1767,7 +2017,13 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
     }
 
     const int32_t non_overlap_avail = available_gpu_pages() - gpu_evict_overlap;
-    if (non_overlap_avail < host_only_count + 1) {
+    const bool use_direct_uva =
+        (host_only_count > 0 && impl_->has_gpu_k_comp_mirror &&
+         (force_direct_uva || non_overlap_avail < host_only_count + 1));
+    if (use_direct_uva) {
+      if (non_overlap_avail < 1)
+        continue;
+    } else if (non_overlap_avail < host_only_count + 1) {
       continue;
     }
 
@@ -1835,36 +2091,51 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
       entry.gpu_rec_slot = acquired_gpu_rec;
     }
 
-    // Phase C: Allocate destination GPU physical pages for Host-only pages.
+    // Phase C: Allocate destination GPU physical pages for Host-only pages
+    // (or bind them directly as negative Host UVA pages when direct UVA is
+    // active).
     std::vector<int32_t> alloc_phys;
     if (!missing_indices.empty()) {
-      auto ast = impl_->allocate_pages_internal(
-          static_cast<int32_t>(missing_indices.size()), alloc_phys);
-      if (!ast.is_ok()) {
-        if (rec_on_host) {
-          impl_->free_gpu_rec_slots.push_back(acquired_gpu_rec);
-          entry.gpu_rec_slot = -1;
+      if (use_direct_uva) {
+        for (size_t k = 0; k < missing_indices.size(); ++k) {
+          resolved_phys[missing_indices[k]] = -(pinned_host_ids[k] + 1);
         }
-        rollback_pins();
-        return PrefixMatchResult{};
-      }
-      pinned_gpu_so_far.insert(pinned_gpu_so_far.end(), alloc_phys.begin(),
-                               alloc_phys.end());
-      for (size_t k = 0; k < missing_indices.size(); ++k) {
-        const size_t idx = missing_indices[k];
-        const int32_t p = alloc_phys[k];
-        const uint64_t ph = entry.page_hashes[idx];
-        auto &rec = impl_->gpu_pages[static_cast<size_t>(p)];
-        rec.in_hash = true;
-        rec.page_hash = ph;
-        impl_->gpu_hash_to_page[ph] = p;
-        resolved_phys[idx] = p;
+        impl_->active_host_pages_count +=
+            static_cast<int32_t>(pinned_host_ids.size());
+      } else {
+        auto ast = impl_->allocate_pages_internal(
+            static_cast<int32_t>(missing_indices.size()), alloc_phys);
+        if (!ast.is_ok()) {
+          if (rec_on_host) {
+            impl_->free_gpu_rec_slots.push_back(acquired_gpu_rec);
+            entry.gpu_rec_slot = -1;
+          }
+          rollback_pins();
+          return PrefixMatchResult{};
+        }
+        pinned_gpu_so_far.insert(pinned_gpu_so_far.end(), alloc_phys.begin(),
+                                 alloc_phys.end());
+        for (size_t k = 0; k < missing_indices.size(); ++k) {
+          const size_t idx = missing_indices[k];
+          const int32_t p = alloc_phys[k];
+          const uint64_t ph = entry.page_hashes[idx];
+          auto &rec = impl_->gpu_pages[static_cast<size_t>(p)];
+          rec.in_hash = true;
+          rec.page_hash = ph;
+          impl_->gpu_hash_to_page[ph] = p;
+          resolved_phys[idx] = p;
+        }
       }
     }
 
     // Phase D: Allocate 1 fresh private COW page for the boundary tail.
     std::vector<int32_t> tail_vec;
     if (!impl_->allocate_pages_internal(1, tail_vec).is_ok()) {
+      if (use_direct_uva) {
+        impl_->active_host_pages_count =
+            std::max(0, impl_->active_host_pages_count -
+                            static_cast<int32_t>(pinned_host_ids.size()));
+      }
       if (rec_on_host) {
         impl_->free_gpu_rec_slots.push_back(acquired_gpu_rec);
         entry.gpu_rec_slot = -1;
@@ -1873,7 +2144,8 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
       return PrefixMatchResult{};
     }
 
-    const bool need_host_xfer = rec_on_host || !missing_indices.empty();
+    const bool need_kv_h2d = (!missing_indices.empty() && !use_direct_uva);
+    const bool need_host_xfer = rec_on_host || need_kv_h2d;
 
     if (need_host_xfer && defer_host_h2d) {
       // Async layer-wise path: save the H2D plan and return IMMEDIATELY!
@@ -1885,16 +2157,27 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
       pr.gpu_rec_slot = entry.gpu_rec_slot;
       pr.host_rec_slot = src_host_rec;
       pr.wait_d2h_epoch = wait_d2h_ep;
-      pr.host_src_ids = pinned_host_ids;
-      pr.gpu_dst_ids = alloc_phys;
-      pr.pinned_host_ids = pinned_host_ids;
-      build_xfer_runs(pr.host_src_ids, pr.gpu_dst_ids, pr.runs);
+      if (need_kv_h2d) {
+        pr.host_src_ids = pinned_host_ids;
+        pr.gpu_dst_ids = alloc_phys;
+        pr.pinned_host_ids = pinned_host_ids;
+        build_xfer_runs(pr.host_src_ids, pr.gpu_dst_ids, pr.runs);
+      } else {
+        pr.host_src_ids.clear();
+        pr.gpu_dst_ids.clear();
+        pr.pinned_host_ids.clear();
+        pr.runs.clear();
+      }
     } else if (need_host_xfer) {
       // Synchronous compatibility path (parallel dual-GPU async H2D + 1 wait!).
-      std::vector<int32_t> sorted_h = pinned_host_ids;
-      std::vector<int32_t> sorted_g = alloc_phys;
+      std::vector<int32_t> sorted_h;
+      std::vector<int32_t> sorted_g;
       std::vector<XferRun> runs;
-      build_xfer_runs(sorted_h, sorted_g, runs);
+      if (need_kv_h2d) {
+        sorted_h = pinned_host_ids;
+        sorted_g = alloc_phys;
+        build_xfer_runs(sorted_h, sorted_g, runs);
+      }
       const int32_t n_miss = static_cast<int32_t>(sorted_h.size());
       const size_t dbytes = static_cast<size_t>(n_miss) * sizeof(int32_t);
 
@@ -1935,13 +2218,17 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
         CudaDeviceGuard guard(rs.device_id);
         (void)cudaEventSynchronize(rs.h2d_all_done_evt.get());
       }
+      if (!use_direct_uva) {
+        for (int32_t hp : pinned_host_ids) {
+          impl_->host_pages[static_cast<size_t>(hp)].pin_count -= 1;
+        }
+      }
+    } else if (!use_direct_uva) {
       for (int32_t hp : pinned_host_ids) {
         impl_->host_pages[static_cast<size_t>(hp)].pin_count -= 1;
       }
-    } else {
-      for (int32_t hp : pinned_host_ids) {
-        impl_->host_pages[static_cast<size_t>(hp)].pin_count -= 1;
-      }
+    } else if (wait_d2h_ep > impl_->completed_d2h_epoch) {
+      impl_->wait_d2h_epoch_host(wait_d2h_ep);
     }
 
     impl_->touch_entry_lru(entry);
@@ -1949,8 +2236,10 @@ Qwen4PrefixCache::lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
     tail_phys_page_out = tail_vec[0];
 
     res.hit = true;
-    res.from_host_tier = need_host_xfer;
+    res.from_host_tier = need_host_xfer || use_direct_uva;
     res.async_pending = (need_host_xfer && defer_host_h2d);
+    res.direct_uva_pages =
+        use_direct_uva ? static_cast<int32_t>(pinned_host_ids.size()) : 0;
     res.entry_id = entry.id;
     res.matched_tokens = len;
     res.next_text_pos = entry.next_text_pos;
@@ -2047,7 +2336,8 @@ int32_t Qwen4PrefixCache::begin_save_paged(
     return -1;
   }
   const int32_t full_pages = (num_tokens - 1) / kPageTokens;
-  if (static_cast<int32_t>(slot_page_table.size()) <= full_pages) {
+  if (static_cast<int32_t>(slot_page_table.size()) <= full_pages ||
+      slot_page_table[static_cast<size_t>(full_pages)] < 0) {
     return -1;
   }
 
@@ -2084,6 +2374,8 @@ int32_t Qwen4PrefixCache::begin_save_paged(
     return -1;
 
   // Register full immutable physical pages [0..full_pages-1] IN-PLACE!
+  // Both GPU-resident pages (`>= 0`) and already-offloaded Host UVA pages
+  // (`-(hp + 1) < 0`) are registered directly with zero extra D2H copy!
   std::vector<uint64_t> page_hashes(static_cast<size_t>(full_pages));
   for (int32_t lp = 0; lp < full_pages; ++lp) {
     const uint64_t ph = hashes[static_cast<size_t>((lp + 1) * kPageTokens - 1)];
@@ -2096,6 +2388,18 @@ int32_t Qwen4PrefixCache::begin_save_paged(
         rec.in_hash = true;
         rec.page_hash = ph;
         impl_->gpu_hash_to_page[ph] = phys;
+      }
+    } else if (phys < 0) {
+      const int32_t hp = -(phys + 1);
+      if (hp >= 0 && hp < static_cast<int32_t>(impl_->host_pages.size())) {
+        if (impl_->host_hash_to_page.find(ph) ==
+            impl_->host_hash_to_page.end()) {
+          auto &h = impl_->host_pages[static_cast<size_t>(hp)];
+          h.valid = true;
+          h.page_hash = ph;
+          impl_->host_hash_to_page[ph] = hp;
+          impl_->touch_host_page_lru(hp);
+        }
       }
     }
   }
@@ -2279,8 +2583,15 @@ void Qwen4PrefixCache::clear() {
   impl_->host_lru.clear();
   impl_->free_host_pages.clear();
   for (int32_t p = cfg_.max_host_kv_pages - 1; p >= 0; --p) {
-    impl_->host_pages[static_cast<size_t>(p)] = HostPhysPage{};
-    impl_->free_host_pages.push_back(p);
+    auto &h = impl_->host_pages[static_cast<size_t>(p)];
+    if (h.pin_count > 0) {
+      h.valid = false;
+      h.in_lru = false;
+      h.page_hash = 0;
+    } else {
+      h = HostPhysPage{};
+      impl_->free_host_pages.push_back(p);
+    }
   }
   impl_->free_gpu_rec_slots.clear();
   for (int32_t s = cfg_.max_gpu_entries - 1; s >= 0; --s) {
@@ -2301,7 +2612,10 @@ Qwen4PrefixCacheStats Qwen4PrefixCache::stats() const {
   s.active_gpu_kv_pages = impl_->active_gpu_pages_count;
   s.cached_gpu_kv_pages = static_cast<int32_t>(impl_->gpu_evict_lru.size());
   s.free_gpu_kv_pages = static_cast<int32_t>(impl_->free_gpu_pages.size());
-  s.used_host_kv_pages = static_cast<int32_t>(impl_->host_hash_to_page.size());
+  s.active_host_kv_pages = impl_->active_host_pages_count;
+  s.used_host_kv_pages =
+      std::max(0, cfg_.max_host_kv_pages -
+                      static_cast<int32_t>(impl_->free_host_pages.size()));
   s.max_host_kv_pages = cfg_.max_host_kv_pages;
   s.max_host_entries = cfg_.max_host_entries;
   return s;

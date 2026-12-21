@@ -129,9 +129,11 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
 
     Status r_st;
     if (eng_cfg_.use_cuda_graph && dev_bkt.active) {
-      const GraphKey gk = make_graph_key(
-          StepKind::DecodeVerify, Qwen4GraphTag::DecodeSingleWhole, 1, 1,
-          slot_id, static_cast<uint32_t>(dev_bkt.bucket_key));
+      const uint32_t vid = static_cast<uint32_t>(dev_bkt.bucket_key) |
+                           (rt.active_has_host_pages ? (1u << 31) : 0u);
+      const GraphKey gk =
+          make_graph_key(StepKind::DecodeVerify,
+                         Qwen4GraphTag::DecodeSingleWhole, 1, 1, slot_id, vid);
       r_st = rt.graph_pool.launch_or_capture(
           gk, stream, [&](cudaStream_t cap_s) -> Status {
             auto ws = launch_qwen4_init_hc(rt.embed_dev, rt.x_hc, 1, H, cap_s);
@@ -436,9 +438,12 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
                                           sizeof(int32_t),
                                           cudaMemcpyHostToDevice, stream));
 
-        const GraphKey gk = make_graph_key(
-            StepKind::MtpDraft, Qwen4GraphTag::MtpSingleWholeK, 1, K, slot_id,
-            static_cast<uint32_t>(whole_d_bkt.bucket_key));
+        const uint32_t draft_vid =
+            static_cast<uint32_t>(whole_d_bkt.bucket_key) |
+            (rt.active_has_host_pages ? (1u << 31) : 0u);
+        const GraphKey gk =
+            make_graph_key(StepKind::MtpDraft, Qwen4GraphTag::MtpSingleWholeK,
+                           1, K, slot_id, draft_vid);
         Qwen4DraftUvaSlots uva_slots;
         uva_slots.page_tables[0] = rt.page_table;
         uva_slots.batch_size = 1;
@@ -695,9 +700,12 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
 
     Status r_st;
     if (eng_cfg_.use_cuda_graph && v_bkt.active) {
-      const uint32_t vid = static_cast<uint32_t>(
-          v_bkt.bucket_key | (eng_cfg_.force_fp32_gdn_verify ? (1 << 12) : 0) |
-          (fuse_mtp_catchup ? (1 << 13) : 0));
+      const uint32_t vid =
+          static_cast<uint32_t>(
+              v_bkt.bucket_key |
+              (eng_cfg_.force_fp32_gdn_verify ? (1 << 12) : 0) |
+              (fuse_mtp_catchup ? (1 << 13) : 0)) |
+          (rt.active_has_host_pages ? (1u << 31) : 0u);
       const GraphKey gk =
           make_graph_key(StepKind::DecodeVerify,
                          Qwen4GraphTag::VerifySingleWhole, 1, W, slot_id, vid);
@@ -1123,9 +1131,15 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
                             static_cast<size_t>(B) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, stream));
 
+        bool any_host_draft = false;
+        for (int32_t b = 0; b < B; ++b) {
+          if (rt.slots[static_cast<size_t>(slot_ids[b])].has_host_pages)
+            any_host_draft = true;
+        }
         const GraphKey gk = make_graph_key(
             StepKind::MtpDraft, Qwen4GraphTag::MtpBatchWholeK, B, K, 0,
-            static_cast<uint32_t>(slot_mask | (whole_d_bkt.bucket_key << 8)));
+            static_cast<uint32_t>(slot_mask | (whole_d_bkt.bucket_key << 8)) |
+                (any_host_draft ? (1u << 31) : 0u));
         Qwen4DraftUvaSlots uva_slots;
         uva_slots.batch_size = B;
         for (int32_t b = 0; b < B; ++b) {
@@ -1503,10 +1517,17 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
     // 30L Fast Commit + Fused KV-Only MTP Catch-Up (serves both greedy and T>0
     // via device-side per-slot sampling buffers)!
     if (eng_cfg_.use_cuda_graph && v_bkt.active) {
-      const uint32_t vid = static_cast<uint32_t>(
-          slot_mask | (v_bkt.bucket_key << 8) |
-          (eng_cfg_.force_fp32_gdn_verify ? (1 << 20) : 0) |
-          (fuse_mtp_catchup ? (1 << 21) : 0));
+      bool any_host_ver = false;
+      for (int32_t b = 0; b < B; ++b) {
+        if (rt.slots[static_cast<size_t>(slot_ids[b])].has_host_pages)
+          any_host_ver = true;
+      }
+      const uint32_t vid =
+          static_cast<uint32_t>(
+              slot_mask | (v_bkt.bucket_key << 8) |
+              (eng_cfg_.force_fp32_gdn_verify ? (1 << 20) : 0) |
+              (fuse_mtp_catchup ? (1 << 21) : 0)) |
+          (any_host_ver ? (1u << 31) : 0u);
       const GraphKey gk =
           make_graph_key(StepKind::DecodeVerify,
                          Qwen4GraphTag::VerifyBatchWhole, B, T, K, vid);

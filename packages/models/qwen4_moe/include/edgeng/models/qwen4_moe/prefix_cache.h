@@ -31,12 +31,14 @@ struct Qwen4PrefixCacheStats {
   uint64_t evictions = 0;
   uint64_t proactive_d2h_pages = 0;
   uint64_t lazy_d2h_pages = 0;
+  uint64_t active_offload_pages = 0;
   uint64_t total_matched_tokens = 0;
   int32_t active_entries = 0;
   int32_t total_gpu_kv_pages = 0;
   int32_t active_gpu_kv_pages = 0;
   int32_t cached_gpu_kv_pages = 0;
   int32_t free_gpu_kv_pages = 0;
+  int32_t active_host_kv_pages = 0;
   int32_t used_host_kv_pages = 0;
   int32_t max_host_kv_pages = 0;
   int32_t max_host_entries = 0;
@@ -57,6 +59,11 @@ struct RankStatePointers {
   int32_t num_attn_layers = 0; // 10 main + (1 MTP if present)
   int32_t attn_hkv_local = 1;
   int32_t attn_head_dim = 256;
+  // Total page capacity of `k_comp_i8` / `k_comp_scale` in GPU VRAM. When
+  // >= `total_gpu_kv_pages + max_host_kv_pages`, every D2H page offload also
+  // mirrors its 528B compressed indexer key into GPU slot `total_gpu_kv_pages +
+  // host_page_id` so Indexer Top-K stays 100% HBM-resident.
+  int32_t k_comp_capacity_pages = 0;
   bool has_mtp = false;
 
   std::vector<float *> gdn_states;
@@ -95,7 +102,8 @@ struct PrefixImageSig {
 struct PrefixMatchResult {
   bool hit = false;
   bool from_host_tier = false;
-  bool async_pending = false; // True when H2D layer-wise restore is deferred
+  bool async_pending = false;   // True when H2D layer-wise restore is deferred
+  int32_t direct_uva_pages = 0; // Pages bound directly as Host UVA (`-(hp+1)`)
   int32_t entry_id = -1;
   int32_t matched_tokens = 0;
   int32_t next_text_pos = 0;
@@ -154,6 +162,8 @@ public:
 
   int32_t total_gpu_pages() const { return cfg_.total_gpu_kv_pages; }
   int32_t available_gpu_pages() const;
+  int32_t max_host_kv_pages() const { return cfg_.max_host_kv_pages; }
+  int32_t available_host_kv_pages() const;
 
   // Exposes the per-rank, per-layer mapped UVA Host KV slab pointer and
   // per-page byte stride (`layer_page_size`) for fused UVA Sparse Attention.
@@ -165,7 +175,18 @@ public:
   // O(1) or spilling unbacked pages D2H in parallel across ranks) as needed.
   Status allocate_pages(int32_t count, std::vector<int32_t> &phys_out);
 
-  // Releases physical GPU pages held by a slot (`active_ref--`).
+  // Offloads active sealed GPU physical pages `gpu_phys_in` to pinned Host UVA
+  // pages (mirroring their compressed indexer keys into GPU HBM when mirror
+  // slots are provisioned), orders GPU compute streams via hardware events,
+  // releases the offloaded GPU pages back to the pool, and returns negative
+  // UVA page table entries `-(hp + 1)` in `host_neg_pages_out`.
+  Status
+  offload_active_pages(const std::vector<int32_t> &gpu_phys_in,
+                       const std::vector<cudaStream_t> &rank_compute_streams,
+                       std::vector<int32_t> &host_neg_pages_out);
+
+  // Releases physical pages held by a slot (`>= 0` GPU pages or `< 0` pinned
+  // Host UVA pages).
   void release_pages(const std::vector<int32_t> &phys_pages);
 
   // Looks up the longest strictly-shorter cached prefix (< num_tokens).
@@ -173,11 +194,15 @@ public:
   // synchronously here; instead, call `restore_rank_async()` per rank (in
   // parallel) to stream layers asynchronously onto `h2d_stream`, followed by
   // `finalize_async_restore()` once compute finishes consuming `all_done`.
+  // When `force_direct_uva == true` (or when GPU KV capacity cannot hold all
+  // Host-only prefix pages), Host-only pages are bound directly as `-(hp + 1)`
+  // with zero KV H2D copy (requires GPU-resident k_comp mirror slots).
   PrefixMatchResult lookup_and_pin(const int32_t *tokens, int32_t num_tokens,
                                    const std::vector<PrefixImageSig> &img_sigs,
                                    std::vector<int32_t> &pinned_full_pages_out,
                                    int32_t &tail_phys_page_out,
-                                   bool defer_host_h2d = false);
+                                   bool defer_host_h2d = false,
+                                   bool force_direct_uva = false);
 
   // Synchronous / GPU-resident restore on `stream` (zero full-page KV copies!).
   Status restore_rank(int rank, int32_t entry_id, int32_t tail_phys_page,

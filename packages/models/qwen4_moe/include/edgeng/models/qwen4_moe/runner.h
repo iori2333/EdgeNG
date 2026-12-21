@@ -73,6 +73,10 @@ struct Qwen4EngineConfig {
   int32_t prefix_cache_host_entries = 0;
   int32_t prefix_cache_host_kv_pages = 0;
   int32_t max_gpu_kv_pages_override = 0; // 0 = use full VRAM budget
+  int32_t hot_gpu_kv_window_pages = 32;  // Min local GPU pages kept per slot
+  bool enable_active_uva_offload =
+      true; // Offload sealed cold pages to Host UVA
+  bool prefer_direct_uva_prefix_hit = false;
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
   ParallelPlan parallel_plan; // Empty => Qwen4ParallelPlanner auto-plan
@@ -243,6 +247,8 @@ public:
     return mem_plan_.effective_max_seq_len;
   }
   int32_t available_kv_pages() const;
+  int32_t slot_host_kv_pages(int32_t slot_id = 0) const;
+  int32_t slot_gpu_kv_pages(int32_t slot_id = 0) const;
   Qwen4PrefixCacheStats prefix_cache_stats() const;
   CommBackendKind comm_backend() const;
   size_t weight_bytes_used(int rank) const;
@@ -286,6 +292,8 @@ private:
   struct HostSeqSlot {
     bool in_use = false;
     bool lazy_reset_pending = false;
+    bool has_host_pages = false;
+    int32_t num_host_pages = 0;
     int32_t main_kv_len = 0;
     int32_t mtp_kv_len = 0;
     int32_t next_text_pos = 0;

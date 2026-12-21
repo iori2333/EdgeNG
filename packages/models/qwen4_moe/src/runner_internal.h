@@ -111,6 +111,7 @@ struct RankSeqSlot {
   FullAttnCacheSlot mtp_kv;                       // shared KV + per-slot ring
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf; // 30 layers x max_W
   int32_t *d_page_table = nullptr;                // [max_logical_pages]
+  bool has_host_pages = false;
 };
 
 struct RankRuntime {
@@ -145,6 +146,13 @@ struct RankRuntime {
   FullAttnCacheSlot mtp_kv;
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf;
   int32_t *page_table = nullptr; // alias to active slot's d_page_table
+  bool active_has_host_pages = false;
+
+  // Per-layer Host UVA KV slab base pointers & page stride (bound once after
+  // PrefixCache init; attached to PagedInt8KvCache view iff slot has cold
+  // pages).
+  std::array<const uint8_t *, 12> host_kv_uva_ptrs = {};
+  size_t host_kv_page_stride = 0;
 
   // Main activations & hidden states (static addresses for Graph safety).
   __nv_bfloat16 *embed_dev = nullptr;   // [max_chunk, 2048]
@@ -166,6 +174,7 @@ struct RankRuntime {
     mtp_kv = sl.mtp_kv;
     gdn_verify_buf = sl.gdn_verify_buf;
     page_table = sl.d_page_table;
+    active_has_host_pages = sl.has_host_pages;
   }
 
   __nv_bfloat16 *sub_in_bf16 = nullptr;     // [max_chunk, 2048]
@@ -305,8 +314,8 @@ struct Qwen4DualGpuEngine::Impl {
                                  const Qwen4EngineConfig &ecfg);
   Status init_rank_kv_pool(RankRuntime &rt, const Qwen4Config &cfg,
                            const Qwen4EngineConfig &ecfg,
-                           int32_t total_phys_pages, int32_t max_logical_pages,
-                           bool has_mtp);
+                           int32_t total_phys_pages, int32_t total_comp_pages,
+                           int32_t max_logical_pages, bool has_mtp);
   static DevKvBucket make_dev_kv_bucket(const int32_t *kv_lens_before,
                                         int32_t B, int32_t W,
                                         int32_t indexer_budget,
@@ -347,7 +356,8 @@ struct Qwen4DualGpuEngine::Impl {
   // --- Single-slot forward passes (defined in forward_layers.cu) ---
   Status run_full_attn_sublayer(RankRuntime &rt,
                                 const Qwen4FullAttnLayerWeights &aw,
-                                FullAttnCacheSlot &cache, int32_t kv_len_before,
+                                FullAttnCacheSlot &cache,
+                                int32_t attn_layer_idx, int32_t kv_len_before,
                                 int32_t T, const Qwen4Config &cfg,
                                 cudaStream_t stream,
                                 const DevKvBucket *dev_bkt = nullptr);

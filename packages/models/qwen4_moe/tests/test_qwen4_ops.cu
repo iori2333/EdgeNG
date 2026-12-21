@@ -1740,6 +1740,284 @@ bool test_qwen4_parallel_planner() {
   return ok;
 }
 
+// ============================================================================
+// Test 10: Active Host-UVA Offload + GPU k_comp Mirror + Direct-UVA
+//          Tier-2 Host Prefix Hit
+// ============================================================================
+bool test_hybrid_uva_offload_and_direct_hit(std::mt19937 &rng) {
+  constexpr int32_t kNumGdn = 4;
+  constexpr int32_t kNumAttn = 3; // 2 main + 1 MTP
+  constexpr int32_t kHv = 4;
+  constexpr int32_t kDqkv = 256;
+  constexpr int32_t kHkv = 1;
+  constexpr int32_t kHd = 256;
+  constexpr int32_t kGpuPages = 8;
+  constexpr int32_t kHostPages = 16;
+  constexpr int32_t kTotalCompPages = kGpuPages + kHostPages;
+
+  const size_t gdn_st_elems = static_cast<size_t>(kHv) * 128 * 128;
+  const size_t gdn_cv_elems = static_cast<size_t>(kDqkv) * 3;
+  const size_t kv_page_elems = static_cast<size_t>(kHkv) * 16 * kHd;
+  const size_t kv_elems = static_cast<size_t>(kGpuPages) * kv_page_elems;
+  const size_t sc_elems = static_cast<size_t>(kGpuPages) * kHkv * 16;
+  const size_t comp_blocks = static_cast<size_t>(kTotalCompPages) * 4;
+
+  std::vector<int8_t *> shared_k(kNumAttn), shared_v(kNumAttn),
+      shared_k_comp_i8(kNumAttn);
+  std::vector<float *> shared_ks(kNumAttn), shared_vs(kNumAttn),
+      shared_k_comp_sc(kNumAttn);
+  for (int i = 0; i < kNumAttn; ++i) {
+    shared_k[i] = gpu_alloc<int8_t>(kv_elems);
+    shared_v[i] = gpu_alloc<int8_t>(kv_elems);
+    shared_ks[i] = gpu_alloc<float>(sc_elems);
+    shared_vs[i] = gpu_alloc<float>(sc_elems);
+    shared_k_comp_i8[i] = gpu_alloc<int8_t>(comp_blocks * 128);
+    shared_k_comp_sc[i] = gpu_alloc<float>(comp_blocks);
+    cudaMemset(shared_k_comp_i8[i], 0, comp_blocks * 128);
+    cudaMemset(shared_k_comp_sc[i], 0, comp_blocks * sizeof(float));
+  }
+
+  RankStatePointers rp{};
+  rp.rank = 0;
+  rp.device_id = 0;
+  rp.num_gdn_layers = kNumGdn;
+  rp.gdn_hv_local = kHv;
+  rp.gdn_dqkv_local = kDqkv;
+  rp.num_attn_layers = kNumAttn;
+  rp.attn_hkv_local = kHkv;
+  rp.attn_head_dim = kHd;
+  rp.k_comp_capacity_pages = kTotalCompPages;
+  rp.has_mtp = true;
+  for (int i = 0; i < kNumGdn; ++i) {
+    rp.gdn_states.push_back(gpu_alloc<float>(gdn_st_elems));
+    rp.gdn_convs.push_back(gpu_alloc<__nv_bfloat16>(gdn_cv_elems));
+    cudaMemset(rp.gdn_states[i], 0x11 + i, gdn_st_elems * sizeof(float));
+    cudaMemset(rp.gdn_convs[i], 0x22 + i, gdn_cv_elems * sizeof(__nv_bfloat16));
+  }
+  rp.ple_conv_state = gpu_alloc<__nv_bfloat16>(8192 * 9);
+  rp.last_hc = gpu_alloc<__nv_bfloat16>(8192);
+  cudaMemset(rp.ple_conv_state, 0x33, 8192 * 9 * sizeof(__nv_bfloat16));
+  cudaMemset(rp.last_hc, 0x44, 8192 * sizeof(__nv_bfloat16));
+  for (int i = 0; i < kNumAttn; ++i) {
+    rp.k_cache.push_back(shared_k[i]);
+    rp.v_cache.push_back(shared_v[i]);
+    rp.k_scales.push_back(shared_ks[i]);
+    rp.v_scales.push_back(shared_vs[i]);
+    rp.k_comp_i8.push_back(shared_k_comp_i8[i]);
+    rp.k_comp_scale.push_back(shared_k_comp_sc[i]);
+    rp.k_raw_ring.push_back(gpu_alloc<float>(1024 * 128));
+    rp.k_pos_ring.push_back(gpu_alloc<int32_t>(1024 * 3));
+    cudaMemset(rp.k_raw_ring[i], 0, 1024 * 128 * sizeof(float));
+    cudaMemset(rp.k_pos_ring[i], 0, 1024 * 3 * sizeof(int32_t));
+  }
+
+  cudaStream_t cmp_stream = nullptr;
+  cudaStreamCreateWithFlags(&cmp_stream, cudaStreamNonBlocking);
+
+  auto cleanup = [&]() {
+    if (cmp_stream)
+      cudaStreamDestroy(cmp_stream);
+    for (int i = 0; i < kNumGdn; ++i) {
+      cudaFree(rp.gdn_states[i]);
+      cudaFree(rp.gdn_convs[i]);
+    }
+    cudaFree(rp.ple_conv_state);
+    cudaFree(rp.last_hc);
+    for (int i = 0; i < kNumAttn; ++i) {
+      cudaFree(rp.k_raw_ring[i]);
+      cudaFree(rp.k_pos_ring[i]);
+      cudaFree(shared_k[i]);
+      cudaFree(shared_v[i]);
+      cudaFree(shared_ks[i]);
+      cudaFree(shared_vs[i]);
+      cudaFree(shared_k_comp_i8[i]);
+      cudaFree(shared_k_comp_sc[i]);
+    }
+  };
+
+  Qwen4PrefixCacheConfig cfg;
+  cfg.prefix_caching_enabled = true;
+  cfg.total_gpu_kv_pages = kGpuPages;
+  cfg.max_gpu_entries = 2;
+  cfg.max_host_entries = 4;
+  cfg.max_host_kv_pages = kHostPages;
+  cfg.min_prefix_tokens = 32;
+
+  Qwen4PrefixCache cache;
+  auto st = cache.init(cfg, {rp});
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "Test 10 init failed: %s\n", st.message.c_str());
+    cleanup();
+    return false;
+  }
+
+  // Allocate 6 GPU pages (covering 90 tokens: 5 full + 1 tail).
+  std::vector<int32_t> pt;
+  st = cache.allocate_pages(6, pt);
+  if (!st.is_ok() || pt.size() != 6) {
+    cleanup();
+    return false;
+  }
+
+  std::uniform_int_distribution<int> byte_dist(-120, 120);
+  std::vector<std::vector<int8_t>> ref_k(6, std::vector<int8_t>(kv_page_elems));
+  std::vector<std::vector<int8_t>> ref_v(6, std::vector<int8_t>(kv_page_elems));
+  std::vector<std::vector<float>> ref_ks(6, std::vector<float>(kHkv * 16));
+  std::vector<std::vector<float>> ref_vs(6, std::vector<float>(kHkv * 16));
+  std::vector<std::vector<int8_t>> ref_kc(6, std::vector<int8_t>(4 * 128));
+  std::vector<std::vector<float>> ref_kcs(6, std::vector<float>(4));
+  for (int p = 0; p < 6; ++p) {
+    for (size_t i = 0; i < kv_page_elems; ++i) {
+      ref_k[p][i] = static_cast<int8_t>(byte_dist(rng));
+      ref_v[p][i] = static_cast<int8_t>(byte_dist(rng));
+    }
+    for (int i = 0; i < kHkv * 16; ++i) {
+      ref_ks[p][i] = 0.01f * static_cast<float>(p * 16 + i + 1);
+      ref_vs[p][i] = 0.02f * static_cast<float>(p * 16 + i + 1);
+    }
+    for (int i = 0; i < 4 * 128; ++i) {
+      ref_kc[p][i] = static_cast<int8_t>(byte_dist(rng));
+    }
+    for (int i = 0; i < 4; ++i) {
+      ref_kcs[p][i] = 0.5f * static_cast<float>(p * 4 + i + 1);
+    }
+    const int32_t pp = pt[static_cast<size_t>(p)];
+    for (int l = 0; l < kNumAttn; ++l) {
+      cudaMemcpy(shared_k[l] + static_cast<size_t>(pp) * kv_page_elems,
+                 ref_k[p].data(), kv_page_elems, cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_v[l] + static_cast<size_t>(pp) * kv_page_elems,
+                 ref_v[p].data(), kv_page_elems, cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_ks[l] + static_cast<size_t>(pp) * kHkv * 16,
+                 ref_ks[p].data(), kHkv * 16 * sizeof(float),
+                 cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_vs[l] + static_cast<size_t>(pp) * kHkv * 16,
+                 ref_vs[p].data(), kHkv * 16 * sizeof(float),
+                 cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_k_comp_i8[l] + static_cast<size_t>(pp) * 4 * 128,
+                 ref_kc[p].data(), 4 * 128, cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_k_comp_sc[l] + static_cast<size_t>(pp) * 4,
+                 ref_kcs[p].data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
+    }
+  }
+  cudaDeviceSynchronize();
+
+  // 1. Offload the oldest 4 active pages [0..3] to Host UVA!
+  std::vector<int32_t> victims(pt.begin(), pt.begin() + 4);
+  std::vector<int32_t> neg_pages;
+  st = cache.offload_active_pages(victims, {cmp_stream}, neg_pages);
+  cudaStreamSynchronize(cmp_stream);
+  bool ok_offload = st.is_ok() && neg_pages.size() == 4 &&
+                    cache.available_gpu_pages() == 6 &&
+                    cache.stats().active_host_kv_pages == 4 &&
+                    cache.stats().active_offload_pages == 4;
+
+  // Overwrite the freed original GPU pages to prove Host UVA + GPU k_comp
+  // mirror are fully decoupled from original GPU slots.
+  for (int32_t vp : victims) {
+    for (int l = 0; l < kNumAttn; ++l) {
+      cudaMemset(shared_k[l] + static_cast<size_t>(vp) * kv_page_elems, 0x5A,
+                 kv_page_elems);
+      cudaMemset(shared_k_comp_i8[l] + static_cast<size_t>(vp) * 4 * 128, 0x5A,
+                 4 * 128);
+    }
+  }
+  cudaDeviceSynchronize();
+
+  // Verify bit-exact GPU k_comp mirror AND Host UVA slab contents.
+  bool ok_mirror = true;
+  bool ok_uva_slab = true;
+  const size_t stride = cache.host_layer_page_bytes(0);
+  for (int p = 0; p < 4; ++p) {
+    const int32_t neg = neg_pages[static_cast<size_t>(p)];
+    if (neg >= 0) {
+      ok_offload = false;
+      continue;
+    }
+    const int32_t hp = -(neg + 1);
+    const int32_t mirror_pg = kGpuPages + hp;
+    for (int l = 0; l < kNumAttn; ++l) {
+      std::vector<int8_t> got_kc(4 * 128);
+      std::vector<float> got_kcs(4);
+      cudaMemcpy(got_kc.data(),
+                 shared_k_comp_i8[l] + static_cast<size_t>(mirror_pg) * 4 * 128,
+                 4 * 128, cudaMemcpyDeviceToHost);
+      cudaMemcpy(got_kcs.data(),
+                 shared_k_comp_sc[l] + static_cast<size_t>(mirror_pg) * 4,
+                 4 * sizeof(float), cudaMemcpyDeviceToHost);
+      if (got_kc != ref_kc[p] || got_kcs != ref_kcs[p])
+        ok_mirror = false;
+
+      const uint8_t *uva_base =
+          cache.host_kv_uva_layer_ptr(0, l) + static_cast<size_t>(hp) * stride;
+      std::vector<uint8_t> slab(stride);
+      cudaMemcpy(slab.data(), uva_base, stride, cudaMemcpyDeviceToHost);
+      const size_t k_off = 0;
+      const size_t v_off = kv_page_elems;
+      const size_t ks_off = 2 * kv_page_elems;
+      const size_t vs_off = ks_off + kHkv * 16 * sizeof(float);
+      if (std::memcmp(slab.data() + k_off, ref_k[p].data(), kv_page_elems) !=
+              0 ||
+          std::memcmp(slab.data() + v_off, ref_v[p].data(), kv_page_elems) !=
+              0 ||
+          std::memcmp(slab.data() + ks_off, ref_ks[p].data(),
+                      kHkv * 16 * sizeof(float)) != 0 ||
+          std::memcmp(slab.data() + vs_off, ref_vs[p].data(),
+                      kHkv * 16 * sizeof(float)) != 0) {
+        ok_uva_slab = false;
+      }
+    }
+  }
+
+  // 2. Save prefix checkpoint on the hybrid page table (4 Host UVA + 2 GPU)!
+  std::vector<int32_t> hybrid_pt = neg_pages;
+  hybrid_pt.push_back(pt[4]);
+  hybrid_pt.push_back(pt[5]);
+  std::vector<int32_t> toks(100);
+  for (int i = 0; i < 100; ++i)
+    toks[i] = 5000 + i;
+
+  const int32_t eid = cache.begin_save_paged(toks.data(), 90, {}, hybrid_pt, 90,
+                                             0, {5088, 5089});
+  bool ok_save = (eid >= 0) && cache.save_rank(0, eid, cmp_stream, 0).is_ok();
+  cudaStreamSynchronize(cmp_stream);
+  if (eid >= 0)
+    cache.commit_save(eid);
+  cache.release_pages(hybrid_pt);
+  ok_save &= (cache.stats().active_host_kv_pages == 0);
+
+  // 3. Lookup with force_direct_uva = true -> zero KV H2D copy!
+  std::vector<int32_t> hit_full;
+  int32_t hit_tail = -1;
+  auto hit = cache.lookup_and_pin(toks.data(), 100, {}, hit_full, hit_tail,
+                                  /*defer_host_h2d=*/true,
+                                  /*force_direct_uva=*/true);
+  bool ok_direct = hit.hit && hit.from_host_tier && hit.matched_tokens == 90 &&
+                   hit.direct_uva_pages == 4 && hit_full.size() == 5 &&
+                   hit_full[0] < 0 && hit_full[3] < 0 && hit_full[4] >= 0 &&
+                   hit_tail >= 0 && cache.stats().active_host_kv_pages == 4;
+  if (hit.hit) {
+    LayerRestoreEvents evts{};
+    ok_direct &=
+        cache.restore_rank_async(0, hit.entry_id, hit_tail, cmp_stream, 0, evts)
+            .is_ok();
+    cudaStreamSynchronize(cmp_stream);
+    ok_direct &= cache.finalize_async_restore(hit.entry_id).is_ok();
+    std::vector<int32_t> rel = hit_full;
+    rel.push_back(hit_tail);
+    cache.release_pages(rel);
+  }
+  cache.clear();
+  const bool ok_clean = (cache.stats().active_host_kv_pages == 0 &&
+                         cache.stats().free_gpu_kv_pages == kGpuPages);
+
+  std::printf("[Test 10] Hybrid UVA Offload & Direct-UVA Hit "
+              "(offload=%d mirror=%d slab=%d save=%d direct_hit=%d clean=%d)\n",
+              ok_offload, ok_mirror, ok_uva_slab, ok_save, ok_direct, ok_clean);
+  cleanup();
+  return ok_offload && ok_mirror && ok_uva_slab && ok_save && ok_direct &&
+         ok_clean;
+}
+
 } // namespace
 
 int main() {
@@ -1754,6 +2032,7 @@ int main() {
   all_ok &= test_prefix_cache(rng);
   all_ok &= test_batched_int4_g64_and_uva_prep(rng);
   all_ok &= test_qwen4_parallel_planner();
+  all_ok &= test_hybrid_uva_offload_and_direct_hit(rng);
   if (!all_ok) {
     std::printf("FAIL: test_qwen4_ops\n");
     return 1;

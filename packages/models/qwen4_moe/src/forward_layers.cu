@@ -399,8 +399,9 @@ Status Qwen4DualGpuEngine::Impl::run_mtp_batch_sample(
 
 Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer(
     RankRuntime &rt, const Qwen4FullAttnLayerWeights &aw,
-    FullAttnCacheSlot &cache, int32_t kv_len_before, int32_t T,
-    const Qwen4Config &cfg, cudaStream_t stream, const DevKvBucket *dev_bkt) {
+    FullAttnCacheSlot &cache, int32_t attn_layer_idx, int32_t kv_len_before,
+    int32_t T, const Qwen4Config &cfg, cudaStream_t stream,
+    const DevKvBucket *dev_bkt) {
   const int32_t hq_l = rt.attn_cfg.num_q_heads;
   const int32_t hkv_l = rt.attn_cfg.num_kv_heads;
   const int32_t D = cfg.head_dim;
@@ -410,6 +411,16 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer(
   const int32_t v_off = (2 * hq_l + hkv_l) * D;
   const bool use_dev = (dev_bkt != nullptr && dev_bkt->active && T <= 8);
   const int32_t *d_kv_ptr = use_dev ? rt.d_kv_lens : nullptr;
+
+  PagedInt8KvCache kv_view = cache.kv;
+  if (rt.active_has_host_pages && attn_layer_idx >= 0 &&
+      attn_layer_idx < static_cast<int32_t>(rt.host_kv_uva_ptrs.size()) &&
+      rt.host_kv_uva_ptrs[static_cast<size_t>(attn_layer_idx)] != nullptr &&
+      rt.host_kv_page_stride > 0) {
+    kv_view.host_kv_uva =
+        rt.host_kv_uva_ptrs[static_cast<size_t>(attn_layer_idx)];
+    kv_view.host_page_stride = rt.host_kv_page_stride;
+  }
 
   // 1. Fused Q/Gate/K/V W8A8 projection -> [T, 4608]
   EDGENG_TRY(launch_int8_linear(rt.sub_in_i8, rt.sub_in_sc, rt.proj_buf,
@@ -462,16 +473,16 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer(
   const int32_t total_kv = kv_len_before + T;
   if (T > 8) {
     EDGENG_TRY(launch_int8_kv_prefill_attn(
-        rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, cache.kv, rt.page_table,
+        rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, kv_view, rt.page_table,
         total_kv, T, rt.attn_out_bf16, rt.attn_out_i8, rt.attn_out_sc,
-        rt.attn_cfg, stream));
+        rt.attn_cfg, stream, &rt.attn_ws));
   } else if (use_dev ? !dev_bkt->is_sparse[0]
                      : (total_kv <= cfg.indexer_budget)) {
     const int32_t kv_arg = use_dev ? dev_bkt->dense_kv_bucket : total_kv;
     EDGENG_TRY(launch_int8_kv_flash_decode({.q_i8 = rt.q_i8,
                                             .q_scales = rt.q_sc,
                                             .q_gate = rt.proj_buf + gate_off,
-                                            .kv = &cache.kv,
+                                            .kv = &kv_view,
                                             .page_table = rt.page_table,
                                             .kv_len = kv_arg,
                                             .num_tokens = T,
@@ -502,13 +513,14 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer(
                                            .cfg = &rt.attn_cfg,
                                            .shared_across_tokens = shared,
                                            .d_kv_len_before = d_kv_ptr,
-                                           .page_table = rt.page_table},
+                                           .page_table = rt.page_table,
+                                           .gpu_kv_pages = cache.kv.num_pages},
                                           stream));
     EDGENG_TRY(launch_int8_kv_flash_decode(
         {.q_i8 = rt.q_i8,
          .q_scales = rt.q_sc,
          .q_gate = rt.proj_buf + gate_off,
-         .kv = &cache.kv,
+         .kv = &kv_view,
          .page_table = rt.page_table,
          .kv_len = kv_arg,
          .selected_blocks = rt.attn_ws.selected_blocks,
@@ -709,7 +721,7 @@ Status Qwen4DualGpuEngine::Impl::run_main_layer_range(
       }
       EDGENG_TRY(run_full_attn_sublayer(
           rt, lw.attn, rt.attn_kv[static_cast<size_t>(lw.attn_idx)],
-          kv_len_before, T, cfg, stream, dev_bkt));
+          lw.attn_idx, kv_len_before, T, cfg, stream, dev_bkt));
     }
 
     // MLP GatedResidual (ALWAYS fused with Attn/GDN PostInject!).
@@ -762,7 +774,7 @@ Status Qwen4DualGpuEngine::Impl::run_main_40_layers(
       }
       EDGENG_TRY(run_full_attn_sublayer(
           rt, lw.attn, rt.attn_kv[static_cast<size_t>(lw.attn_idx)],
-          kv_len_before, T, cfg, stream));
+          lw.attn_idx, kv_len_before, T, cfg, stream));
 
       // 2. MLP GatedResidual + NVFP4 MoE + SharedMLP + AllReduce (100%
       //    kv_len-invariant -> CUDA Graph capturable across all 10 layers!).
@@ -953,8 +965,9 @@ Status Qwen4DualGpuEngine::Impl::run_mtp_draft_step_on_stream(
   const auto &mw = rt.weights.mtp;
   EDGENG_TRY(run_mtp_pre_attn(rt, embed_in, hc_in, 1, /*write_alpha_inj=*/true,
                               cfg, s));
-  EDGENG_TRY(run_full_attn_sublayer(rt, mw.attn, rt.mtp_kv, mtp_kv_before, 1,
-                                    cfg, s, dev_bkt));
+  EDGENG_TRY(run_full_attn_sublayer(rt, mw.attn, rt.mtp_kv,
+                                    static_cast<int32_t>(rt.attn_kv.size()),
+                                    mtp_kv_before, 1, cfg, s, dev_bkt));
   EDGENG_TRY(run_mtp_mlp_and_moe(rt, 1, cfg, s));
   EDGENG_TRY(run_lm_head_and_sample(
       rt, mw.final_mixer, rt.mtp_hc, 1, 0, temperature, /*use_draft_i4=*/true,
@@ -1002,19 +1015,23 @@ Status Qwen4DualGpuEngine::Impl::run_mtp_layer(
   // Whole-Step Single CUDA Graph for B=1 MTP Draft (Pre + FullAttn + Tail),
   // serving both greedy and T>0 via device-side (d_temperatures, d_top_p,
   // d_top_k)!
+  const int32_t mtp_attn_layer_idx = static_cast<int32_t>(rt.attn_kv.size());
   if (use_graph && dev_bkt != nullptr && dev_bkt->active && T == 1 &&
       do_sample) {
-    const uint32_t vid = static_cast<uint32_t>(
-        dev_bkt->bucket_key | (((hc_in == rt.last_hc) ? 0 : 1) << 12) |
-        ((std::max(0, draft_prob_slot) & 7) << 13));
+    const uint32_t vid =
+        static_cast<uint32_t>(dev_bkt->bucket_key |
+                              (((hc_in == rt.last_hc) ? 0 : 1) << 12) |
+                              ((std::max(0, draft_prob_slot) & 7) << 13)) |
+        (rt.active_has_host_pages ? (1u << 31) : 0u);
     const GraphKey gk =
         make_graph_key(StepKind::MtpDraft, Qwen4GraphTag::MtpSingleWhole, 1, 1,
                        rt.active_slot_id, vid);
     return rt.graph_pool.launch_or_capture(
         gk, stream, [&](cudaStream_t cap_s) -> Status {
           EDGENG_TRY(run_mtp_pre(cap_s));
-          EDGENG_TRY(run_full_attn_sublayer(
-              rt, mw.attn, rt.mtp_kv, mtp_kv_before, T, cfg, cap_s, dev_bkt));
+          EDGENG_TRY(run_full_attn_sublayer(rt, mw.attn, rt.mtp_kv,
+                                            mtp_attn_layer_idx, mtp_kv_before,
+                                            T, cfg, cap_s, dev_bkt));
           return run_mtp_tail(cap_s);
         });
   }
@@ -1029,8 +1046,8 @@ Status Qwen4DualGpuEngine::Impl::run_mtp_layer(
     EDGENG_TRY(run_mtp_pre(stream));
   }
 
-  EDGENG_TRY(run_full_attn_sublayer(rt, mw.attn, rt.mtp_kv, mtp_kv_before, T,
-                                    cfg, stream, nullptr));
+  EDGENG_TRY(run_full_attn_sublayer(rt, mw.attn, rt.mtp_kv, mtp_attn_layer_idx,
+                                    mtp_kv_before, T, cfg, stream, nullptr));
 
   if (use_graph && T == 1 && do_sample) {
     const GraphKey gk =
@@ -1193,6 +1210,22 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
     auto &sl0 = rt.slots[static_cast<size_t>(slot_ids[0])];
     auto &cache0 =
         is_mtp_layer ? sl0.mtp_kv : sl0.attn_kv[static_cast<size_t>(attn_idx)];
+    const int32_t host_layer_idx =
+        is_mtp_layer ? static_cast<int32_t>(rt.attn_kv.size()) : attn_idx;
+    bool any_host = false;
+    for (int32_t b = 0; b < B; ++b) {
+      any_host =
+          any_host || rt.slots[static_cast<size_t>(slot_ids[b])].has_host_pages;
+    }
+    PagedInt8KvCache kv_view0 = cache0.kv;
+    if (any_host && host_layer_idx >= 0 &&
+        host_layer_idx < static_cast<int32_t>(rt.host_kv_uva_ptrs.size()) &&
+        rt.host_kv_uva_ptrs[static_cast<size_t>(host_layer_idx)] != nullptr &&
+        rt.host_kv_page_stride > 0) {
+      kv_view0.host_kv_uva =
+          rt.host_kv_uva_ptrs[static_cast<size_t>(host_layer_idx)];
+      kv_view0.host_page_stride = rt.host_kv_page_stride;
+    }
     const int32_t *d_kv_all = use_dev ? rt.d_kv_lens : nullptr;
     if (all_dense) {
       const int32_t kv_arg = use_dev ? dev_bkt->dense_kv_bucket : max_total_kv;
@@ -1200,7 +1233,7 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
           launch_int8_kv_flash_decode_batch({.q_i8 = rt.q_i8,
                                              .q_scales = rt.q_sc,
                                              .q_gate = rt.proj_buf + gate_off,
-                                             .kv = &cache0.kv,
+                                             .kv = &kv_view0,
                                              .batch = &bdesc,
                                              .kv_len_bucket = kv_arg,
                                              .tokens_per_slot = w0,
@@ -1230,13 +1263,14 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
            .batch = &bdesc,
            .ws = &rt.attn_ws,
            .cfg = &rt.attn_cfg,
-           .d_kv_lens_before = d_kv_all},
+           .d_kv_lens_before = d_kv_all,
+           .gpu_kv_pages = cache0.kv.num_pages},
           stream));
       EDGENG_TRY(launch_int8_kv_flash_decode_batch(
           {.q_i8 = rt.q_i8,
            .q_scales = rt.q_sc,
            .q_gate = rt.proj_buf + gate_off,
-           .kv = &cache0.kv,
+           .kv = &kv_view0,
            .batch = &bdesc,
            .kv_len_bucket = kv_arg,
            .selected_blocks = rt.attn_ws.selected_blocks,
@@ -1307,6 +1341,17 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
           stream));
 
       const int32_t total_kv = kv_before + w_b;
+      const int32_t host_layer_idx =
+          is_mtp_layer ? static_cast<int32_t>(rt.attn_kv.size()) : attn_idx;
+      PagedInt8KvCache kv_view = cache.kv;
+      if (sl.has_host_pages && host_layer_idx >= 0 &&
+          host_layer_idx < static_cast<int32_t>(rt.host_kv_uva_ptrs.size()) &&
+          rt.host_kv_uva_ptrs[static_cast<size_t>(host_layer_idx)] != nullptr &&
+          rt.host_kv_page_stride > 0) {
+        kv_view.host_kv_uva =
+            rt.host_kv_uva_ptrs[static_cast<size_t>(host_layer_idx)];
+        kv_view.host_page_stride = rt.host_kv_page_stride;
+      }
       __nv_bfloat16 *ao_bf =
           rt.attn_out_bf16 + static_cast<size_t>(tok_off) * H;
       int8_t *ao_i8 = rt.attn_out_i8 + static_cast<size_t>(tok_off) * H;
@@ -1318,7 +1363,7 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
         EDGENG_TRY(launch_int8_kv_flash_decode({.q_i8 = q_i8_b,
                                                 .q_scales = q_sc_b,
                                                 .q_gate = p_b + gate_off,
-                                                .kv = &cache.kv,
+                                                .kv = &kv_view,
                                                 .page_table = sl.d_page_table,
                                                 .kv_len = kv_arg,
                                                 .num_tokens = w_b,
@@ -1350,13 +1395,14 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
                                         .cfg = &rt.attn_cfg,
                                         .shared_across_tokens = shared,
                                         .d_kv_len_before = d_kv_b,
-                                        .page_table = sl.d_page_table},
+                                        .page_table = sl.d_page_table,
+                                        .gpu_kv_pages = cache.kv.num_pages},
                                        stream));
         EDGENG_TRY(launch_int8_kv_flash_decode(
             {.q_i8 = q_i8_b,
              .q_scales = q_sc_b,
              .q_gate = p_b + gate_off,
-             .kv = &cache.kv,
+             .kv = &kv_view,
              .page_table = sl.d_page_table,
              .kv_len = kv_arg,
              .selected_blocks = rt.attn_ws.selected_blocks,
@@ -1606,8 +1652,11 @@ Status Qwen4DualGpuEngine::Impl::run_mtp_layer_batch(
   const int32_t hc_dim = cfg.hc_hidden_size();
 
   int32_t slot_mask = 0;
+  bool any_host = false;
   for (int32_t b = 0; b < B; ++b) {
     slot_mask |= ((slot_ids[b] & 3) << (2 * b));
+    any_host =
+        any_host || rt.slots[static_cast<size_t>(slot_ids[b])].has_host_pages;
   }
 
   auto run_pre = [&](cudaStream_t s) -> Status {
@@ -1630,7 +1679,8 @@ Status Qwen4DualGpuEngine::Impl::run_mtp_layer_batch(
     const GraphKey gk = make_graph_key(
         StepKind::MtpDraft, Qwen4GraphTag::BatchMtpWhole, B, T,
         ((K_total & 7) << 3) | (draft_step & 7),
-        static_cast<uint32_t>(slot_mask | (dev_bkt->bucket_key << 8)));
+        static_cast<uint32_t>(slot_mask | (dev_bkt->bucket_key << 8)) |
+            (any_host ? (1u << 31) : 0u));
     return rt.graph_pool.launch_or_capture(
         gk, stream, [&](cudaStream_t cap_s) -> Status {
           for (int32_t b = 0; b < B; ++b) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -100,15 +101,19 @@ __global__ void fill_empty_packet_kernel(LocalTopKPacket *__restrict__ pkt,
   }
 }
 
-// Allocates ONE shared physical KV + compressed-key layer buffer in `arena`.
+// Allocates ONE shared physical KV + decoupled GPU compressed-key mirror
+// layer buffer in `arena`. `total_comp_pages >= total_phys_pages` reserves
+// `[total_phys_pages .. total_comp_pages)` as GPU HBM mirrors for cold Host UVA
+// pages so Indexer Top-K stays 100% HBM-bound.
 Status alloc_shared_attn_kv_layer(StaticArena &arena, int32_t total_phys_pages,
-                                  int32_t h_kv_l, int32_t head_dim,
-                                  FullAttnCacheSlot &out) {
+                                  int32_t total_comp_pages, int32_t h_kv_l,
+                                  int32_t head_dim, FullAttnCacheSlot &out) {
   const size_t kv_elems =
       static_cast<size_t>(total_phys_pages) * h_kv_l * kKvPageSize * head_dim;
   const size_t sc_elems =
       static_cast<size_t>(total_phys_pages) * h_kv_l * kKvPageSize;
-  const size_t total_comp_blocks = static_cast<size_t>(total_phys_pages) * 4;
+  const size_t total_comp_blocks =
+      static_cast<size_t>(std::max(total_phys_pages, total_comp_pages)) * 4;
   out.kv.num_pages = total_phys_pages;
   out.kv.k_cache = arena.alloc<int8_t>(kv_elems);
   out.kv.k_scales = arena.alloc<float>(sc_elems);
@@ -357,6 +362,23 @@ Status Qwen4DualGpuEngine::Impl::init_rank_fixed_scratch(
   rt.attn_ws.selected_blocks =
       a.alloc<int32_t>(static_cast<size_t>(max_W) * (cfg.indexer_budget / 4));
   rt.attn_ws.idx_scratch = a.alloc<uint32_t>(static_cast<size_t>(max_W) * 272);
+  constexpr int32_t kPrefillStagePages = 256; // 4096 tokens/strip (1x PCIe)
+  rt.attn_ws.prefill_stage_pages = kPrefillStagePages;
+  rt.attn_ws.prefill_max_tokens = max_T;
+  rt.attn_ws.prefill_stage_k =
+      a.alloc<int8_t>(static_cast<size_t>(kPrefillStagePages) * hkv_l *
+                      kKvPageSize * cfg.head_dim);
+  rt.attn_ws.prefill_stage_v =
+      a.alloc<int8_t>(static_cast<size_t>(kPrefillStagePages) * hkv_l *
+                      kKvPageSize * cfg.head_dim);
+  rt.attn_ws.prefill_stage_ks = a.alloc<float>(
+      static_cast<size_t>(kPrefillStagePages) * hkv_l * kKvPageSize);
+  rt.attn_ws.prefill_stage_vs = a.alloc<float>(
+      static_cast<size_t>(kPrefillStagePages) * hkv_l * kKvPageSize);
+  rt.attn_ws.prefill_acc_o =
+      a.alloc<float>(static_cast<size_t>(max_T) * hq_l * cfg.head_dim);
+  rt.attn_ws.prefill_acc_m = a.alloc<float>(static_cast<size_t>(max_T) * hq_l);
+  rt.attn_ws.prefill_acc_l = a.alloc<float>(static_cast<size_t>(max_T) * hq_l);
   EDGENG_CUDA_CHECK(cudaMemsetAsync(
       rt.attn_ws.combine_sync, 0,
       static_cast<size_t>(max_W) * 2 * sizeof(uint32_t), rt.stream.get()));
@@ -455,7 +477,8 @@ Status Qwen4DualGpuEngine::Impl::init_rank_fixed_scratch(
 // score workspace.
 Status Qwen4DualGpuEngine::Impl::init_rank_kv_pool(
     RankRuntime &rt, const Qwen4Config &cfg, const Qwen4EngineConfig &ecfg,
-    int32_t total_phys_pages, int32_t max_logical_pages, bool has_mtp) {
+    int32_t total_phys_pages, int32_t total_comp_pages,
+    int32_t max_logical_pages, bool has_mtp) {
   CudaDeviceGuard guard(rt.device_id);
   const int32_t hc_dim = cfg.hc_hidden_size();
   const int32_t max_W = kMaxExchangeTokens;
@@ -493,11 +516,12 @@ Status Qwen4DualGpuEngine::Impl::init_rank_kv_pool(
            (128 * sizeof(float) + 3 * sizeof(int32_t)) +
        1024ULL);
 
+  const int32_t eff_comp_pages = std::max(total_phys_pages, total_comp_pages);
   const size_t shared_kv_per_layer =
       static_cast<size_t>(total_phys_pages) *
           (static_cast<size_t>(hkv_l) * kKvPageSize *
-               (2ULL * cfg.head_dim + 2ULL * sizeof(float)) +
-           4ULL * (128ULL + sizeof(float))) +
+           (2ULL * cfg.head_dim + 2ULL * sizeof(float))) +
+      static_cast<size_t>(eff_comp_pages) * 4ULL * (128ULL + sizeof(float)) +
       4096ULL;
 
   const size_t needed_kv_arena =
@@ -517,15 +541,16 @@ Status Qwen4DualGpuEngine::Impl::init_rank_kv_pool(
   //    cache on this GPU rank.
   std::vector<FullAttnCacheSlot> shared_attn(static_cast<size_t>(num_attn));
   for (int32_t i = 0; i < num_attn; ++i) {
-    st = alloc_shared_attn_kv_layer(a, total_phys_pages, hkv_l, cfg.head_dim,
+    st = alloc_shared_attn_kv_layer(a, total_phys_pages, eff_comp_pages, hkv_l,
+                                    cfg.head_dim,
                                     shared_attn[static_cast<size_t>(i)]);
     if (!st.is_ok())
       return st;
   }
   FullAttnCacheSlot shared_mtp;
   if (has_mtp) {
-    st = alloc_shared_attn_kv_layer(a, total_phys_pages, hkv_l, cfg.head_dim,
-                                    shared_mtp);
+    st = alloc_shared_attn_kv_layer(a, total_phys_pages, eff_comp_pages, hkv_l,
+                                    cfg.head_dim, shared_mtp);
     if (!st.is_ok())
       return st;
   }
@@ -1025,10 +1050,11 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   const size_t prefix_rec_snap_bytes =
       (rec_dflash2_off + dflash2_ring_bytes + 255ULL) & ~255ULL;
 
-  // Tier-2 Pinned Host RAM KV Pool sizing (independent of GPU max_seq_len!).
+  // Tier-2 Pinned Host RAM KV Pool sizing (used for both Prefix Cache spill and
+  // active cold-page Host UVA offloading).
   int32_t plan_host_snaps = 0;
   int32_t plan_host_kv_pages = 0;
-  if (eng_cfg_.enable_prefix_cache) {
+  if (eng_cfg_.enable_prefix_cache || eng_cfg_.host_kv_cache_bytes > 0) {
     size_t host_budget_total = 0;
     const size_t avail_host = probe_host_mem_info().avail_bytes;
     if (eng_cfg_.host_kv_cache_bytes == 0) {
@@ -1101,7 +1127,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   const size_t host_stage_gpu_bytes =
       (plan_host_kv_pages > 0) ? (64ULL * prefix_kv_page_bytes + 4096ULL) : 0;
   int32_t plan_gpu_snaps = 0;
-  size_t gpu_snap_reserved = 0;
+  size_t gpu_snap_reserved = host_stage_gpu_bytes;
   if (eng_cfg_.enable_prefix_cache &&
       gpu_kv_budget > active_fixed_bytes + host_stage_gpu_bytes +
                           prefix_rec_snap_bytes + 2ULL * 1024 * 1024) {
@@ -1139,19 +1165,43 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     return Status::error(-1, msg);
   }
 
-  // 100% of remaining GPU VRAM becomes ONE unified physical KV page pool shared
-  // across ALL active batch slots and cached prefixes!
-  const size_t avail_for_kv_pages =
+  // Reserve GPU-resident compressed-key mirror (`528 B/page/layer`) for Host
+  // UVA pages so Indexer Top-K always runs at full GPU HBM speed.
+  const size_t k_comp_bytes_per_page =
+      static_cast<size_t>(total_kv_layers) * 4ULL * (128ULL + sizeof(float));
+  const size_t avail_before_comp =
       gpu_kv_budget - active_fixed_bytes - gpu_snap_reserved;
+  const int32_t min_gpu_kv_pages = std::max(32, num_slots * 16);
+  const size_t min_gpu_kv_bytes =
+      static_cast<size_t>(min_gpu_kv_pages) * shared_kv_bytes_per_page;
+  if (plan_host_kv_pages > 0 && avail_before_comp > min_gpu_kv_bytes) {
+    const int32_t max_mirror_pages = static_cast<int32_t>(
+        (avail_before_comp - min_gpu_kv_bytes) / k_comp_bytes_per_page);
+    plan_host_kv_pages = std::min(plan_host_kv_pages, max_mirror_pages);
+  } else if (avail_before_comp <= min_gpu_kv_bytes) {
+    plan_host_kv_pages = 0;
+  }
+  const size_t host_k_comp_mirror_bytes =
+      static_cast<size_t>(plan_host_kv_pages) * k_comp_bytes_per_page;
+
+  // Remaining GPU VRAM becomes ONE unified physical KV page pool shared across
+  // ALL active batch slots and cached prefixes!
+  const size_t avail_for_kv_pages =
+      avail_before_comp - host_k_comp_mirror_bytes;
   int32_t total_gpu_pages =
       static_cast<int32_t>(avail_for_kv_pages / shared_kv_bytes_per_page);
   if (eng_cfg_.max_gpu_kv_pages_override > 0) {
     total_gpu_pages =
         std::min(total_gpu_pages, eng_cfg_.max_gpu_kv_pages_override);
   }
+  const int32_t total_comp_pages = total_gpu_pages + plan_host_kv_pages;
+  const int32_t total_addressable_pages =
+      (eng_cfg_.enable_active_uva_offload && plan_host_kv_pages > 0)
+          ? (total_gpu_pages + plan_host_kv_pages)
+          : total_gpu_pages;
   const int32_t max_supported_tokens =
       std::min(model_cfg_.max_position_embeddings,
-               ((total_gpu_pages * kKvPageSize) / 256) * 256);
+               ((total_addressable_pages * kKvPageSize) / 256) * 256);
 
   const bool auto_max_seq = (eng_cfg_.max_seq_len <= 0);
   int32_t effective_max_seq = 0;
@@ -1167,7 +1217,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     }
     const int32_t req_pages =
         (eng_cfg_.max_seq_len + kKvPageSize - 1) / kKvPageSize;
-    if (req_pages > total_gpu_pages) {
+    if (req_pages > total_addressable_pages) {
       const size_t req_kv_bytes =
           static_cast<size_t>(req_pages) * shared_kv_bytes_per_page;
       const double needed_gib =
@@ -1179,13 +1229,12 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
       std::snprintf(
           msg, sizeof(msg),
           "Requested max_seq_len=%d requires %d KV pages (%.2f GiB/GPU), but "
-          "unified GPU KV pool has %d pages (%.2f GiB/GPU). Reduce "
-          "--max-seq-len <= %d, use --max-seq-len auto, or raise --max-vram "
-          ">= %.2f GiB.",
+          "GPU+Host KV pool has %d pages (%d GPU + %d Host). Reduce "
+          "--max-seq-len <= %d, use --max-seq-len auto, or raise --max-vram / "
+          "--host-kv-cache-size (all-GPU needs >= %.2f GiB).",
           eng_cfg_.max_seq_len, req_pages,
           static_cast<double>(req_kv_bytes) / (1024.0 * 1024.0 * 1024.0),
-          total_gpu_pages,
-          static_cast<double>(avail_for_kv_pages) / (1024.0 * 1024.0 * 1024.0),
+          total_addressable_pages, total_gpu_pages, plan_host_kv_pages,
           max_supported_tokens, needed_gib);
       return Status::error(-1, msg);
     }
@@ -1200,13 +1249,14 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
 
   eng_cfg_.max_seq_len = effective_max_seq;
 
-  // 6. Phase 2: Pre-allocate ONE unified physical GPU KV pool + per-slot GDN
-  //    states & page tables on all ranks.
+  // 6. Phase 2: Pre-allocate ONE unified physical GPU KV pool + GPU-resident
+  //    k_comp mirror + per-slot GDN states & page tables on all ranks.
   st = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
     CudaDeviceGuard guard(dev_id);
     auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
     return impl_->init_rank_kv_pool(rt, model_cfg_, eng_cfg_, total_gpu_pages,
-                                    max_logical_pages, has_builtin_mtp_);
+                                    total_comp_pages, max_logical_pages,
+                                    has_builtin_mtp_);
   });
   if (!st.is_ok())
     return st;
@@ -1231,6 +1281,7 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
             rt.gdn_cfg.head_dim;
         p.attn_hkv_local = rt.attn_cfg.num_kv_heads;
         p.attn_head_dim = model_cfg_.head_dim;
+        p.k_comp_capacity_pages = total_comp_pages;
         p.has_mtp = has_builtin_mtp_;
         p.gdn_states = sl.gdn_states;
         p.gdn_convs = sl.gdn_convs;
@@ -1270,12 +1321,24 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
     pccfg.total_gpu_kv_pages = total_gpu_pages;
     pccfg.max_gpu_entries = plan_gpu_snaps;
     pccfg.max_host_entries = pccfg.prefix_caching_enabled ? plan_host_snaps : 0;
-    pccfg.max_host_kv_pages =
-        pccfg.prefix_caching_enabled ? plan_host_kv_pages : 0;
+    pccfg.max_host_kv_pages = plan_host_kv_pages;
     st = impl_->prefix_cache.init_multi_slot(pccfg, rptrs);
     if (!st.is_ok())
       return st;
     has_prefix_cache_ = impl_->prefix_cache.prefix_caching_enabled();
+
+    // Bind per-rank, per-layer Host UVA KV slab base pointers for fused
+    // GPU+Host-UVA attention.
+    for (int r = 0; r < world_size; ++r) {
+      auto &rt = *impl_->ranks[static_cast<size_t>(r)];
+      rt.host_kv_page_stride = impl_->prefix_cache.host_layer_page_bytes(r);
+      const int32_t n_attn = static_cast<int32_t>(rt.slots[0].attn_kv.size()) +
+                             (has_builtin_mtp_ ? 1 : 0);
+      for (int32_t l = 0; l < n_attn && l < 12; ++l) {
+        rt.host_kv_uva_ptrs[static_cast<size_t>(l)] =
+            impl_->prefix_cache.host_kv_uva_layer_ptr(r, l);
+      }
+    }
   }
 
   // Record finalized memory plan & emit concise startup summary.
@@ -1534,25 +1597,43 @@ int32_t Qwen4DualGpuEngine::available_kv_pages() const {
   return impl_ ? impl_->prefix_cache.available_gpu_pages() : 0;
 }
 
+int32_t Qwen4DualGpuEngine::slot_host_kv_pages(int32_t slot_id) const {
+  if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()))
+    return 0;
+  return slots_[static_cast<size_t>(slot_id)].num_host_pages;
+}
+
+int32_t Qwen4DualGpuEngine::slot_gpu_kv_pages(int32_t slot_id) const {
+  if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()))
+    return 0;
+  const auto &sl = slots_[static_cast<size_t>(slot_id)];
+  return static_cast<int32_t>(sl.page_table.size()) - sl.num_host_pages;
+}
+
 Status Qwen4DualGpuEngine::upload_slot_page_table_range(int32_t slot_id,
                                                         int32_t start_lp,
                                                         int32_t count) {
-  if (count <= 0)
-    return Status::ok();
   const auto &sl = slots_[static_cast<size_t>(slot_id)];
   const int32_t *src = sl.page_table.data() + start_lp;
-  const size_t bytes = static_cast<size_t>(count) * sizeof(int32_t);
+  const size_t bytes =
+      (count > 0) ? (static_cast<size_t>(count) * sizeof(int32_t)) : 0;
   return impl_->workers.run_all([&](int rank, int dev_id) -> Status {
     CudaDeviceGuard guard(dev_id);
     auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
-    int32_t *h_pin = rt.h_page_table_pin.data() +
-                     static_cast<size_t>(slot_id) * rt.max_logical_pages +
-                     start_lp;
-    std::memcpy(h_pin, src, bytes);
-    int32_t *dst =
-        rt.slots[static_cast<size_t>(slot_id)].d_page_table + start_lp;
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(dst, h_pin, bytes, cudaMemcpyHostToDevice,
-                                      rt.stream.get()));
+    rt.slots[static_cast<size_t>(slot_id)].has_host_pages = sl.has_host_pages;
+    if (rt.active_slot_id == slot_id) {
+      rt.active_has_host_pages = sl.has_host_pages;
+    }
+    if (count > 0) {
+      int32_t *h_pin = rt.h_page_table_pin.data() +
+                       static_cast<size_t>(slot_id) * rt.max_logical_pages +
+                       start_lp;
+      std::memcpy(h_pin, src, bytes);
+      int32_t *dst =
+          rt.slots[static_cast<size_t>(slot_id)].d_page_table + start_lp;
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(
+          dst, h_pin, bytes, cudaMemcpyHostToDevice, rt.stream.get()));
+    }
     return Status::ok();
   });
 }
@@ -1564,6 +1645,112 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
   if (needed_pages <= cur)
     return Status::ok();
   const int32_t add = needed_pages - cur;
+
+  // When the unified GPU KV pool cannot satisfy `add` new pages, offload oldest
+  // sealed historical pages from active slots to Host UVA (keeping each slot's
+  // local hot window + appending tail 100% in GPU VRAM).
+  const int32_t avail_gpu = impl_->prefix_cache.available_gpu_pages();
+  if (avail_gpu < add && eng_cfg_.enable_active_uva_offload &&
+      impl_->prefix_cache.max_host_kv_pages() > 0) {
+    const int32_t deficit = add - avail_gpu;
+    // Batch-offload at least 64..128 pages when possible so Copy Engine DMA
+    // runs amortize PCIe overhead.
+    const int32_t target_offload =
+        std::max(deficit, std::min(128, deficit + 64));
+
+    struct VictimRef {
+      int32_t slot;
+      int32_t lp;
+      int32_t phys;
+    };
+    std::vector<VictimRef> victims;
+    victims.reserve(static_cast<size_t>(target_offload));
+
+    auto collect_victims = [&](int32_t hot_win_pages, int32_t cap) {
+      for (size_t idx = 0;
+           idx < slots_.size() && static_cast<int32_t>(victims.size()) < cap;
+           ++idx) {
+        const int32_t s = static_cast<int32_t>(
+            (static_cast<size_t>(slot_id) + idx) % slots_.size());
+        const auto &cand = slots_[static_cast<size_t>(s)];
+        if (cand.page_table.empty())
+          continue;
+        int32_t sealed_end = cand.main_kv_len / kKvPageSize;
+        if (has_builtin_mtp_) {
+          sealed_end = std::min(
+              sealed_end, std::max(0, (cand.mtp_kv_len / kKvPageSize) - 1));
+        }
+        sealed_end =
+            std::min(sealed_end, static_cast<int32_t>(cand.page_table.size()));
+        const int32_t evict_end = std::max(0, sealed_end - hot_win_pages);
+        for (int32_t lp = 0;
+             lp < evict_end && static_cast<int32_t>(victims.size()) < cap;
+             ++lp) {
+          const int32_t phys = cand.page_table[static_cast<size_t>(lp)];
+          if (phys >= 0) {
+            bool dup = false;
+            for (const auto &v : victims) {
+              if (v.slot == s && v.lp == lp) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) {
+              victims.push_back(VictimRef{s, lp, phys});
+            }
+          }
+        }
+      }
+    };
+
+    const int32_t default_hot = std::max(
+        4, std::min(eng_cfg_.hot_gpu_kv_window_pages,
+                    std::max(4, (mem_plan_.gpu_total_kv_pages /
+                                 std::max(1, eng_cfg_.max_batch_slots)) /
+                                    2)));
+    collect_victims(default_hot, target_offload);
+    if (static_cast<int32_t>(victims.size()) < deficit && default_hot > 4) {
+      collect_victims(4, deficit);
+    }
+
+    if (!victims.empty()) {
+      std::vector<int32_t> gpu_phys;
+      gpu_phys.reserve(victims.size());
+      for (const auto &v : victims)
+        gpu_phys.push_back(v.phys);
+
+      std::vector<cudaStream_t> rank_streams;
+      rank_streams.reserve(impl_->ranks.size());
+      for (const auto &rt : impl_->ranks) {
+        rank_streams.push_back(rt->stream.get());
+      }
+
+      std::vector<int32_t> neg_host_pages;
+      EDGENG_TRY(impl_->prefix_cache.offload_active_pages(
+          gpu_phys, rank_streams, neg_host_pages));
+
+      std::vector<int32_t> min_lp(slots_.size(), INT_MAX);
+      std::vector<int32_t> max_lp(slots_.size(), -1);
+      for (size_t k = 0; k < victims.size(); ++k) {
+        const auto &v = victims[k];
+        auto &tsl = slots_[static_cast<size_t>(v.slot)];
+        tsl.page_table[static_cast<size_t>(v.lp)] = neg_host_pages[k];
+        tsl.has_host_pages = true;
+        tsl.num_host_pages += 1;
+        min_lp[static_cast<size_t>(v.slot)] =
+            std::min(min_lp[static_cast<size_t>(v.slot)], v.lp);
+        max_lp[static_cast<size_t>(v.slot)] =
+            std::max(max_lp[static_cast<size_t>(v.slot)], v.lp);
+      }
+      for (size_t s = 0; s < slots_.size(); ++s) {
+        if (max_lp[s] >= min_lp[s]) {
+          EDGENG_TRY(upload_slot_page_table_range(
+              static_cast<int32_t>(s), min_lp[s], max_lp[s] - min_lp[s] + 1));
+        }
+      }
+    }
+  }
+
   std::vector<int32_t> new_phys;
   auto st = impl_->prefix_cache.allocate_pages(add, new_phys);
   if (!st.is_ok())
@@ -1608,12 +1795,21 @@ Status Qwen4DualGpuEngine::release_slot(int32_t slot_id) {
   }
   sl.in_use = false;
   sl.lazy_reset_pending = false;
+  sl.has_host_pages = false;
+  sl.num_host_pages = 0;
   sl.main_kv_len = 0;
   sl.mtp_kv_len = 0;
   sl.pending_tok = -1;
   sl.active_tokens.clear();
   sl.active_img_sigs.clear();
   sl.pending_prefill.clear();
+  if (impl_) {
+    for (auto &rt : impl_->ranks) {
+      rt->slots[static_cast<size_t>(slot_id)].has_host_pages = false;
+      if (rt->active_slot_id == slot_id)
+        rt->active_has_host_pages = false;
+    }
+  }
   return Status::ok();
 }
 
@@ -1626,6 +1822,8 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
     impl_->prefix_cache.release_pages(sl.page_table);
     sl.page_table.clear();
   }
+  sl.has_host_pages = false;
+  sl.num_host_pages = 0;
   sl.main_kv_len = 0;
   sl.mtp_kv_len = 0;
   sl.next_text_pos = 0;
@@ -1640,6 +1838,7 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
   return impl_->workers.run_all([&](int rank, int dev_id) -> Status {
     CudaDeviceGuard guard(dev_id);
     auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+    rt.slots[static_cast<size_t>(slot_id)].has_host_pages = false;
     rt.bind_slot(slot_id);
     const int32_t hv_l = rt.gdn_cfg.num_v_heads;
     const int32_t dqkv_l =

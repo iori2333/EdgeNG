@@ -47,6 +47,14 @@ void print_usage(const char *prog) {
       "  --cuda-graph            Enable piecewise CUDA Graph capture\n"
       "  --mtp-pos-offset <off>  MTP RoPE position offset (default: 0)\n"
       "  --max-seq-len <N>       Max KV cache capacity (default: 32768)\n"
+      "  --max-gpu-kv-pages <N>  Cap GPU KV pool pages to force Host UVA "
+      "offload\n"
+      "  --host-kv-gb <G>        Host KV cache pool size in GiB (default: "
+      "auto)\n"
+      "  --hot-gpu-pages <N>     Min local hot GPU KV pages/slot (default: "
+      "32)\n"
+      "  --direct-uva-prefix     Keep Tier-2 Host prefix hits in Host UVA\n"
+      "  --no-prefix-cache       Disable prefix cache snapshots\n"
       "  --parallel-plan <json>  Optional component ParallelPlan JSON file\n"
       "  --parallel <comp=spec>  Override one component spec (repeatable)\n"
       "  --no-prefault           Skip PLE/embed host page-cache prefault\n"
@@ -128,6 +136,18 @@ int main(int argc, char **argv) {
       cfg.mtp_pos_offset = std::stoi(argv[++i]);
     } else if (arg == "--max-seq-len" && i + 1 < argc) {
       cfg.max_seq_len = std::stoi(argv[++i]);
+    } else if (arg == "--max-gpu-kv-pages" && i + 1 < argc) {
+      cfg.max_gpu_kv_pages_override = std::stoi(argv[++i]);
+    } else if (arg == "--host-kv-gb" && i + 1 < argc) {
+      const double gb = std::stod(argv[++i]);
+      cfg.host_kv_cache_bytes =
+          static_cast<int64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+    } else if (arg == "--hot-gpu-pages" && i + 1 < argc) {
+      cfg.hot_gpu_kv_window_pages = std::stoi(argv[++i]);
+    } else if (arg == "--direct-uva-prefix") {
+      cfg.prefer_direct_uva_prefix_hit = true;
+    } else if (arg == "--no-prefix-cache") {
+      cfg.enable_prefix_cache = false;
     } else if (arg == "--parallel-plan" && i + 1 < argc) {
       auto pst = load_parallel_plan_json_file(argv[++i], cfg.parallel_plan);
       if (!pst.is_ok()) {
@@ -228,8 +248,15 @@ int main(int argc, char **argv) {
   if (!decode_profile.empty()) {
     cfg.enable_vision = false;
     cfg.use_cuda_graph = true;
-    cfg.max_batch_slots = 4;
-    cfg.max_seq_len = 16384;
+    if (decode_profile.rfind("b1", 0) == 0) {
+      cfg.max_batch_slots = 1;
+    } else if (decode_profile.rfind("b2", 0) == 0) {
+      cfg.max_batch_slots = 2;
+    } else {
+      cfg.max_batch_slots = 4;
+    }
+    cfg.max_seq_len = std::max(cfg.max_seq_len,
+                               static_cast<int32_t>(prompt_ids.size()) + 1024);
   } else if (offload_bench) {
     cfg.enable_vision = false;
     cfg.enable_prefix_cache = true;
@@ -237,11 +264,15 @@ int main(int argc, char **argv) {
     cfg.use_cuda_graph = true;
     cfg.prefix_cache_gpu_entries = 2;
     cfg.prefix_cache_host_entries = 64;
-    cfg.host_kv_cache_bytes = 8LL * 1024 * 1024 * 1024;
+    if (cfg.host_kv_cache_bytes < 0) {
+      cfg.host_kv_cache_bytes = 8LL * 1024 * 1024 * 1024;
+    }
     // Cap GPU KV pool to ~1.5x prefix so Prefill B+C forces 100% of Prefix A
     // pages & GDN snapshot D2H to Tier-2 Host RAM!
-    const int32_t prefix_pages = (offload_prefix_len + 15) / 16;
-    cfg.max_gpu_kv_pages_override = prefix_pages + (prefix_pages / 2) + 64;
+    if (cfg.max_gpu_kv_pages_override <= 0) {
+      const int32_t prefix_pages = (offload_prefix_len + 15) / 16;
+      cfg.max_gpu_kv_pages_override = prefix_pages + (prefix_pages / 2) + 64;
+    }
     cfg.max_seq_len = 0; // auto from capped pool
   }
 
@@ -350,17 +381,24 @@ int main(int argc, char **argv) {
             ? (100.0 * static_cast<double>(total_draft_acc) / total_draft)
             : 0.0;
 
+    const int32_t gpu_pg = engine.slot_gpu_kv_pages(0);
+    const int32_t host_pg = engine.slot_host_kv_pages(0);
+    const double cold_pct =
+        (gpu_pg + host_pg > 0)
+            ? (100.0 * static_cast<double>(host_pg) / (gpu_pg + host_pg))
+            : 0.0;
     std::printf(
-        "[%s] Prefill(%zu toks): %.2f ms (%.1f tok/s) | "
+        "[%s] Prefill(%zu toks): %.2f ms (%.1f tok/s) | KV: %d GPU + %d Host "
+        "(%.1f%% ColdHost) | "
         "Decode(%d toks in %d steps, K=%d, fp32_gdn=%d, graph=%d): "
         "%.2f ms/step -> %.1f tok/s | mean_tok/step=%.2f (draft_acc=%.1f%%)\n"
         "  breakdown/step: draft=%.2f ms, ple_host=%.2f ms, verify=%.2f ms, "
         "catchup=%.2f ms",
-        label, prompt_ids.size(), pstats.elapsed_ms, prefill_tps, dec_toks,
-        steps, k_steps, fp32_verify ? 1 : 0, use_graph ? 1 : 0, ms_per_step,
-        decode_tps, mean_accept_len, draft_acc_rate,
-        steps ? sum_draft_ms / steps : 0.0, steps ? sum_ple_ms / steps : 0.0,
-        steps ? sum_verify_ms / steps : 0.0,
+        label, prompt_ids.size(), pstats.elapsed_ms, prefill_tps, gpu_pg,
+        host_pg, cold_pct, dec_toks, steps, k_steps, fp32_verify ? 1 : 0,
+        use_graph ? 1 : 0, ms_per_step, decode_tps, mean_accept_len,
+        draft_acc_rate, steps ? sum_draft_ms / steps : 0.0,
+        steps ? sum_ple_ms / steps : 0.0, steps ? sum_verify_ms / steps : 0.0,
         steps ? sum_catch_ms / steps : 0.0);
     if (k_steps > 0 && steps > 0) {
       std::printf(" | pos_acc%%=[");
@@ -457,14 +495,24 @@ int main(int argc, char **argv) {
         (decode_ms > 0.0) ? (total_toks * 1000.0 / decode_ms) : 0.0;
     const double per_req_tps = agg_tps / B;
     const double acc_pct = total_prop ? (100.0 * total_acc / total_prop) : 0.0;
-    std::printf("[%s] B=%d K=%d T=%d graph=%d (ctx=%zu): %.2f ms/step | "
-                "agg=%.1f tok/s | per_req=%.1f tok/s (TPOT=%.2f ms) | "
-                "tok/step=%.2f (acc=%.1f%%)\n",
-                label, B, k_steps, B * (k_steps + 1), use_graph ? 1 : 0,
-                prompt_ids.size(), ms_step, agg_tps, per_req_tps,
-                per_req_tps > 0.0 ? (1000.0 / per_req_tps) : 0.0,
-                steps ? (static_cast<double>(total_toks) / steps) : 0.0,
-                acc_pct);
+    int32_t sum_gpu_pg = 0, sum_host_pg = 0;
+    for (int32_t b = 0; b < B; ++b) {
+      sum_gpu_pg += engine.slot_gpu_kv_pages(b);
+      sum_host_pg += engine.slot_host_kv_pages(b);
+    }
+    const double cold_pct = (sum_gpu_pg + sum_host_pg > 0)
+                                ? (100.0 * static_cast<double>(sum_host_pg) /
+                                   (sum_gpu_pg + sum_host_pg))
+                                : 0.0;
+    std::printf(
+        "[%s] B=%d K=%d T=%d graph=%d (ctx=%zu, KV=%d GPU+%d Host "
+        "[%.1f%% Cold]): %.2f ms/step | "
+        "agg=%.1f tok/s | per_req=%.1f tok/s (TPOT=%.2f ms) | "
+        "tok/step=%.2f (acc=%.1f%%)\n",
+        label, B, k_steps, B * (k_steps + 1), use_graph ? 1 : 0,
+        prompt_ids.size(), sum_gpu_pg, sum_host_pg, cold_pct, ms_step, agg_tps,
+        per_req_tps, per_req_tps > 0.0 ? (1000.0 / per_req_tps) : 0.0,
+        steps ? (static_cast<double>(total_toks) / steps) : 0.0, acc_pct);
   };
 
   if (!decode_profile.empty()) {
@@ -494,6 +542,7 @@ int main(int argc, char **argv) {
     engine.set_use_cuda_graph(true);
     engine.set_rng_seed(12345);
     std::vector<BatchedStepItem> items;
+    double prefill_ms_sum = 0.0;
     for (int32_t b = 0; b < prof_B; ++b) {
       engine.reset_sequence(b);
       std::vector<int32_t> p = prompt_ids;
@@ -509,6 +558,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "prefill failed: %s\n", r.message.c_str());
         return 1;
       }
+      prefill_ms_sum += ps.elapsed_ms;
       items.push_back(BatchedStepItem{b, 0.0f, prof_K});
     }
     // Warm up 4 steps so ALL Whole-Step CUDA Graphs are captured!
@@ -524,6 +574,7 @@ int main(int argc, char **argv) {
 
     constexpr int32_t kSteps = 20;
     int32_t tot_toks = 0, tot_prop = 0, tot_acc = 0;
+    std::vector<int32_t> slot0_gen;
     const auto t0 = std::chrono::steady_clock::now();
     cudaProfilerStart();
     for (int s = 0; s < kSteps; ++s) {
@@ -532,6 +583,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "step_batch failed: %s\n", r.message.c_str());
         return 1;
       }
+      for (int32_t t : outs[0].token_ids)
+        slot0_gen.push_back(t);
       for (int32_t b = 0; b < prof_B; ++b) {
         tot_toks +=
             static_cast<int32_t>(outs[static_cast<size_t>(b)].token_ids.size());
@@ -545,15 +598,39 @@ int main(int argc, char **argv) {
                                .count();
     const double ms_step = wall_ms / kSteps;
     const double agg_tps = tot_toks * 1000.0 / wall_ms;
+    int32_t sum_gpu_pg = 0, sum_host_pg = 0;
+    for (int32_t b = 0; b < prof_B; ++b) {
+      sum_gpu_pg += engine.slot_gpu_kv_pages(b);
+      sum_host_pg += engine.slot_host_kv_pages(b);
+    }
+    const double cold_pct = (sum_gpu_pg + sum_host_pg > 0)
+                                ? (100.0 * static_cast<double>(sum_host_pg) /
+                                   (sum_gpu_pg + sum_host_pg))
+                                : 0.0;
+    const double prefill_tps =
+        (prefill_ms_sum > 0.0)
+            ? (static_cast<double>(prof_B * prompt_ids.size()) * 1000.0 /
+               prefill_ms_sum)
+            : 0.0;
     std::printf(
-        "[DecodeProfile %s] ctx=%zu B=%d K=%d (T=%d) | %d steps in %.2f ms "
+        "[DecodeProfile %s] ctx=%zu B=%d K=%d (T=%d) | Prefill=%.0f ms "
+        "(%.0f tok/s) | KV=%d GPU+%d Host "
+        "(%.1f%% Cold) | %d steps in %.2f ms "
         "(%.2f ms/step) | agg=%.1f tok/s | per_req=%.1f tok/s (TPOT=%.2f ms) | "
         "tok/step=%.2f (acc=%.1f%%)\n",
         decode_profile.c_str(), prompt_ids.size(), prof_B, prof_K,
-        prof_B * (prof_K + 1), kSteps, wall_ms, ms_step, agg_tps,
+        prof_B * (prof_K + 1), prefill_ms_sum, prefill_tps, sum_gpu_pg,
+        sum_host_pg, cold_pct, kSteps, wall_ms, ms_step, agg_tps,
         agg_tps / prof_B, 1000.0 / (agg_tps / prof_B),
         static_cast<double>(tot_toks) / kSteps,
         tot_prop ? (100.0 * tot_acc / tot_prop) : 0.0);
+    if (emit_ids) {
+      std::printf("GENERATED_IDS:");
+      for (size_t i = 0; i < slot0_gen.size(); ++i) {
+        std::printf("%s%d", (i == 0) ? "" : ",", slot0_gen[i]);
+      }
+      std::printf("\n");
+    }
   } else if (offload_bench) {
     // Deterministic real-token-range prompts A, B, C (each `offload_prefix_len`
     // tokens ending with `<|im_end|>\n` so a breakpoint saves right at
@@ -579,11 +656,13 @@ int main(int argc, char **argv) {
     const auto &mp = engine.memory_plan();
     std::printf("\n=== Tier-2 Host KV Offload/Load Pipeline Benchmark ===\n"
                 "Prefix=%d tok (%d pages, %.1f MiB/GPU) | Suffix=%d tok | "
-                "Capped GPU Pool=%d pages | Host Pool=%d pages (%d snaps)\n",
+                "DirectUVA=%d | Capped GPU Pool=%d pages | Host Pool=%d pages "
+                "(%d snaps)\n",
                 offload_prefix_len, (offload_prefix_len + 15) / 16,
                 ((offload_prefix_len + 15) / 16) * 97328.0 / (1024.0 * 1024.0),
-                offload_suffix_len, mp.gpu_total_kv_pages,
-                mp.host_prefix_kv_pages, mp.host_prefix_snapshots);
+                offload_suffix_len, cfg.prefer_direct_uva_prefix_hit ? 1 : 0,
+                mp.gpu_total_kv_pages, mp.host_prefix_kv_pages,
+                mp.host_prefix_snapshots);
 
     auto run_prefill_and_release = [&](const std::vector<int32_t> &toks,
                                        int32_t &first_tok, Qwen4StepStats &ps,

@@ -365,20 +365,39 @@ Status Qwen4DualGpuEngine::Impl::init_rank_fixed_scratch(
   constexpr int32_t kPrefillStagePages = 256; // 4096 tokens/strip (1x PCIe)
   rt.attn_ws.prefill_stage_pages = kPrefillStagePages;
   rt.attn_ws.prefill_max_tokens = max_T;
-  rt.attn_ws.prefill_stage_k =
-      a.alloc<int8_t>(static_cast<size_t>(kPrefillStagePages) * hkv_l *
-                      kKvPageSize * cfg.head_dim);
-  rt.attn_ws.prefill_stage_v =
-      a.alloc<int8_t>(static_cast<size_t>(kPrefillStagePages) * hkv_l *
-                      kKvPageSize * cfg.head_dim);
-  rt.attn_ws.prefill_stage_ks = a.alloc<float>(
-      static_cast<size_t>(kPrefillStagePages) * hkv_l * kKvPageSize);
-  rt.attn_ws.prefill_stage_vs = a.alloc<float>(
-      static_cast<size_t>(kPrefillStagePages) * hkv_l * kKvPageSize);
+  for (int b = 0; b < 2; ++b) {
+    rt.attn_ws.prefill_stage_k[b] =
+        a.alloc<int8_t>(static_cast<size_t>(kPrefillStagePages) * hkv_l *
+                        kKvPageSize * cfg.head_dim);
+    rt.attn_ws.prefill_stage_v[b] =
+        a.alloc<int8_t>(static_cast<size_t>(kPrefillStagePages) * hkv_l *
+                        kKvPageSize * cfg.head_dim);
+    rt.attn_ws.prefill_stage_ks[b] = a.alloc<float>(
+        static_cast<size_t>(kPrefillStagePages) * hkv_l * kKvPageSize);
+    rt.attn_ws.prefill_stage_vs[b] = a.alloc<float>(
+        static_cast<size_t>(kPrefillStagePages) * hkv_l * kKvPageSize);
+  }
   rt.attn_ws.prefill_acc_o =
       a.alloc<float>(static_cast<size_t>(max_T) * hq_l * cfg.head_dim);
   rt.attn_ws.prefill_acc_m = a.alloc<float>(static_cast<size_t>(max_T) * hq_l);
   rt.attn_ws.prefill_acc_l = a.alloc<float>(static_cast<size_t>(max_T) * hq_l);
+  int low_prio = 0, high_prio = 0;
+  cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio);
+  EDGENG_TRY(
+      rt.prefill_prefetch_stream.create_with_priority(rt.device_id, high_prio));
+  rt.attn_ws.prefill_prefetch_stream = rt.prefill_prefetch_stream.get();
+  for (int b = 0; b < 2; ++b) {
+    EDGENG_TRY(rt.prefill_gather_evts[static_cast<size_t>(b)].create(
+        rt.device_id, cudaEventDisableTiming));
+    EDGENG_TRY(rt.prefill_mma_evts[static_cast<size_t>(b)].create(
+        rt.device_id, cudaEventDisableTiming));
+    rt.attn_ws.prefill_gather_done[b] =
+        rt.prefill_gather_evts[static_cast<size_t>(b)].get();
+    rt.attn_ws.prefill_mma_done[b] =
+        rt.prefill_mma_evts[static_cast<size_t>(b)].get();
+  }
+  rt.enable_sparse_suffix_prefill = ecfg.enable_sparse_suffix_prefill;
+  rt.enable_sparse_hot_promotion = ecfg.enable_sparse_hot_promotion;
   EDGENG_CUDA_CHECK(cudaMemsetAsync(
       rt.attn_ws.combine_sync, 0,
       static_cast<size_t>(max_W) * 2 * sizeof(uint32_t), rt.stream.get()));
@@ -412,7 +431,7 @@ Status Qwen4DualGpuEngine::Impl::init_rank_fixed_scratch(
 
   // Verify all scratch pointers succeeded.
   if (!rt.moe_ws.out_f32_acc || !rt.lin_ws.splitk_acc ||
-      !rt.attn_ws.idx_scratch) {
+      !rt.attn_ws.idx_scratch || !rt.attn_ws.prefill_stage_vs[1]) {
     return Status::error(-1, "Scratch arena OOM during Qwen4 runtime init");
   }
 
@@ -528,7 +547,9 @@ Status Qwen4DualGpuEngine::Impl::init_rank_kv_pool(
       static_cast<size_t>(total_kv_layers) * shared_kv_per_layer +
       static_cast<size_t>(num_slots) *
           (gdn_per_slot + ring_per_slot +
-           static_cast<size_t>(max_logical_pages) * sizeof(int32_t) + 4096ULL) +
+           static_cast<size_t>(max_logical_pages) *
+               (sizeof(int32_t) + sizeof(uint32_t)) +
+           4096ULL) +
       static_cast<size_t>(max_W) * max_comp_blocks * sizeof(float) +
       8ULL * 1024 * 1024;
 
@@ -586,6 +607,19 @@ Status Qwen4DualGpuEngine::Impl::init_rank_kv_pool(
                                       static_cast<size_t>(max_logical_pages) *
                                           sizeof(int32_t),
                                       rt.stream.get()));
+    if (rt.rank == 0) {
+      sl.d_page_hit_counts =
+          a.alloc<uint32_t>(static_cast<size_t>(max_logical_pages));
+      if (!sl.d_page_hit_counts) {
+        return Status::error(-1, "KV arena OOM allocating page_hit_counts");
+      }
+      EDGENG_CUDA_CHECK(cudaMemsetAsync(sl.d_page_hit_counts, 0,
+                                        static_cast<size_t>(max_logical_pages) *
+                                            sizeof(uint32_t),
+                                        rt.stream.get()));
+    } else {
+      sl.d_page_hit_counts = nullptr;
+    }
 
     sl.attn_kv = shared_attn;
     for (int32_t i = 0; i < num_attn; ++i) {
@@ -605,6 +639,10 @@ Status Qwen4DualGpuEngine::Impl::init_rank_kv_pool(
   rt.max_logical_pages = max_logical_pages;
   EDGENG_TRY(rt.h_page_table_pin.allocate(static_cast<size_t>(num_slots) *
                                           max_logical_pages));
+  if (rt.rank == 0) {
+    EDGENG_TRY(rt.h_page_hits_pin.allocate(static_cast<size_t>(num_slots) *
+                                           max_logical_pages));
+  }
 
   rt.attn_ws.max_comp_blocks = max_comp_blocks;
   rt.attn_ws.idx_scores =
@@ -679,6 +717,7 @@ Qwen4DualGpuEngine::Qwen4DualGpuEngine() = default;
 
 Qwen4DualGpuEngine::~Qwen4DualGpuEngine() {
   if (impl_) {
+    cancel_pending_promote_for_slot(-1);
     cancel_pending_offload_for_slot(-1);
     impl_->workers.stop();
     impl_->ranks.clear();
@@ -1118,7 +1157,9 @@ Status Qwen4DualGpuEngine::init(const Qwen4EngineConfig &cfg) {
   const size_t active_fixed_bytes =
       static_cast<size_t>(num_slots) *
           (gdn_per_slot + fixed_ring_per_slot +
-           static_cast<size_t>(max_logical_pages) * sizeof(int32_t) + 4096ULL) +
+           static_cast<size_t>(max_logical_pages) *
+               (sizeof(int32_t) + sizeof(uint32_t)) +
+           4096ULL) +
       static_cast<size_t>(kMaxExchangeTokens) *
           static_cast<size_t>(max_logical_pages) * 4ULL * sizeof(float) +
       static_cast<size_t>(total_kv_layers) * 4096ULL + 8ULL * 1024 * 1024;
@@ -1702,9 +1743,348 @@ void Qwen4DualGpuEngine::cancel_pending_offload_for_slot(int32_t slot_id) {
   pending_offload_.clear();
 }
 
+Status Qwen4DualGpuEngine::poll_and_commit_pending_promote(bool force_wait) {
+  if (!pending_promote_.active || !impl_)
+    return Status::ok();
+  if (!force_wait && !impl_->prefix_cache.is_promote_ready()) {
+    return Status::ok();
+  }
+  if (force_wait) {
+    std::vector<cudaStream_t> rank_streams;
+    rank_streams.reserve(impl_->ranks.size());
+    for (const auto &rt : impl_->ranks) {
+      rank_streams.push_back(rt->stream.get());
+    }
+    EDGENG_TRY(impl_->prefix_cache.wait_promote_done(&rank_streams));
+  }
+
+  std::vector<int32_t> min_lp(slots_.size(), INT_MAX);
+  std::vector<int32_t> max_lp(slots_.size(), -1);
+  const size_t n = pending_promote_.slots.size();
+  for (size_t k = 0; k < n; ++k) {
+    const int32_t s = pending_promote_.slots[k];
+    const int32_t lp = pending_promote_.lps[k];
+    auto &tsl = slots_[static_cast<size_t>(s)];
+    tsl.page_table[static_cast<size_t>(lp)] = pending_promote_.gpu_phys[k];
+    if (tsl.num_host_pages > 0)
+      tsl.num_host_pages -= 1;
+    tsl.has_host_pages = (tsl.num_host_pages > 0);
+    min_lp[static_cast<size_t>(s)] =
+        std::min(min_lp[static_cast<size_t>(s)], lp);
+    max_lp[static_cast<size_t>(s)] =
+        std::max(max_lp[static_cast<size_t>(s)], lp);
+  }
+  for (size_t s = 0; s < slots_.size(); ++s) {
+    if (max_lp[s] >= min_lp[s]) {
+      EDGENG_TRY(upload_slot_page_table_range(
+          static_cast<int32_t>(s), min_lp[s], max_lp[s] - min_lp[s] + 1));
+    }
+  }
+  impl_->prefix_cache.complete_promote_host_pages(
+      pending_promote_.neg_host_pages);
+  pending_promote_.clear();
+  return Status::ok();
+}
+
+void Qwen4DualGpuEngine::cancel_pending_promote_for_slot(int32_t slot_id) {
+  if (hot_hits_pending_) {
+    if (slot_id < 0 || std::find(hot_hits_slots_.begin(), hot_hits_slots_.end(),
+                                 slot_id) != hot_hits_slots_.end()) {
+      hot_hits_pending_ = false;
+      hot_hits_slots_.clear();
+      hot_hits_pages_.clear();
+    }
+  }
+  if (!pending_promote_.active || !impl_)
+    return;
+  if (slot_id >= 0) {
+    bool touches = false;
+    for (int32_t s : pending_promote_.slots) {
+      if (s == slot_id) {
+        touches = true;
+        break;
+      }
+    }
+    if (!touches)
+      return;
+  }
+  impl_->prefix_cache.cancel_promote_host_pages(pending_promote_.gpu_phys);
+  pending_promote_.clear();
+}
+
+Status Qwen4DualGpuEngine::sync_sparse_hotness_and_maybe_promote(
+    const int32_t *slot_ids, int32_t B) {
+  if (!impl_ || B <= 0)
+    return Status::ok();
+
+  // Always harvest completed background transfers with zero stall.
+  EDGENG_TRY(poll_and_commit_pending_promote(/*force_wait=*/false));
+  EDGENG_TRY(poll_and_commit_pending_offload(/*force_wait=*/false));
+
+  if (!eng_cfg_.enable_sparse_hot_promotion ||
+      impl_->prefix_cache.max_host_kv_pages() <= 0) {
+    return Status::ok();
+  }
+
+  // Consume previously enqueued async D2H hit-count snapshot with ZERO
+  // `cudaStreamSynchronize` (completed naturally by the decode step's sync!).
+  bool just_sampled = false;
+  if (hot_hits_pending_) {
+    const auto &rt0 = *impl_->ranks[0];
+    for (size_t i = 0; i < hot_hits_slots_.size(); ++i) {
+      const int32_t sid = hot_hits_slots_[i];
+      auto &sl = slots_[static_cast<size_t>(sid)];
+      if (!sl.has_host_pages)
+        continue;
+      const size_t n_lp = std::min(hot_hits_pages_[i], sl.page_table.size());
+      if (sl.page_hotness.size() < n_lp) {
+        sl.page_hotness.resize(n_lp, 0);
+      }
+      const uint32_t *h_src = rt0.h_page_hits_pin.data() +
+                              static_cast<size_t>(sid) * rt0.max_logical_pages;
+      for (size_t lp = 0; lp < n_lp; ++lp) {
+        sl.page_hotness[lp] = ((sl.page_hotness[lp] * 3u) >> 2) + h_src[lp];
+      }
+    }
+    hot_hits_pending_ = false;
+    hot_hits_slots_.clear();
+    hot_hits_pages_.clear();
+    just_sampled = true;
+  }
+
+  // Zero overhead on all-GPU paths: exit immediately if no active slot holds
+  // Host UVA pages.
+  bool any_host = false;
+  int32_t max_steps = 0;
+  for (int32_t b = 0; b < B; ++b) {
+    auto &sl = slots_[static_cast<size_t>(slot_ids[b])];
+    if (sl.has_host_pages) {
+      any_host = true;
+      sl.decode_steps_since_hot_sync += 1;
+      max_steps = std::max(max_steps, sl.decode_steps_since_hot_sync);
+    }
+  }
+  if (!any_host)
+    return Status::ok();
+
+  // Enqueue next async D2H hit-count copy without blocking host CPU.
+  const int32_t interval = std::max(1, eng_cfg_.sparse_promote_interval_steps);
+  if (max_steps >= interval) {
+    auto &rt0 = *impl_->ranks[0];
+    CudaDeviceGuard guard(rt0.device_id);
+    cudaStream_t s0 = rt0.stream.get();
+    hot_hits_slots_.clear();
+    hot_hits_pages_.clear();
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = slot_ids[b];
+      auto &sl = slots_[static_cast<size_t>(sid)];
+      if (!sl.has_host_pages)
+        continue;
+      sl.decode_steps_since_hot_sync = 0;
+      const size_t cur_pages = sl.page_table.size();
+      uint32_t *d_hits = rt0.slots[static_cast<size_t>(sid)].d_page_hit_counts;
+      if (cur_pages == 0 || d_hits == nullptr)
+        continue;
+      uint32_t *h_dst = rt0.h_page_hits_pin.data() +
+                        static_cast<size_t>(sid) * rt0.max_logical_pages;
+      const size_t bytes = cur_pages * sizeof(uint32_t);
+      EDGENG_CUDA_CHECK(
+          cudaMemcpyAsync(h_dst, d_hits, bytes, cudaMemcpyDeviceToHost, s0));
+      EDGENG_CUDA_CHECK(cudaMemsetAsync(d_hits, 0, bytes, s0));
+      hot_hits_slots_.push_back(sid);
+      hot_hits_pages_.push_back(cur_pages);
+    }
+    hot_hits_pending_ = !hot_hits_slots_.empty();
+  }
+
+  if (pending_promote_.active || pending_offload_.active)
+    return Status::ok();
+
+  const int32_t low_wm =
+      std::min(std::max(16, eng_cfg_.offload_low_watermark_pages),
+               std::max(16, mem_plan_.gpu_total_kv_pages / 8));
+  const int32_t avail_gpu = impl_->prefix_cache.available_gpu_pages();
+  const int32_t free_for_promote = std::max(0, avail_gpu - low_wm);
+
+  // Between sample intervals, only trigger immediate promotion when a prior
+  // swap offload just opened GPU headroom above `low_wm`.
+  if (!just_sampled && free_for_promote <= 0)
+    return Status::ok();
+
+  struct HotHostCand {
+    int32_t slot;
+    int32_t lp;
+    int32_t neg_hp;
+    uint32_t score;
+  };
+  std::vector<HotHostCand> hot_host;
+  const uint32_t min_promote_score = (free_for_promote > 0) ? 4u : 8u;
+  for (int32_t b = 0; b < B; ++b) {
+    const int32_t sid = slot_ids[b];
+    const auto &sl = slots_[static_cast<size_t>(sid)];
+    if (!sl.has_host_pages)
+      continue;
+    const size_t n_lp = std::min(sl.page_table.size(), sl.page_hotness.size());
+    for (size_t lp = 0; lp < n_lp; ++lp) {
+      const int32_t phys = sl.page_table[lp];
+      if (phys < 0 && sl.page_hotness[lp] >= min_promote_score) {
+        hot_host.push_back(HotHostCand{sid, static_cast<int32_t>(lp), phys,
+                                       sl.page_hotness[lp]});
+      }
+    }
+  }
+  if (hot_host.empty())
+    return Status::ok();
+
+  std::sort(hot_host.begin(), hot_host.end(),
+            [](const HotHostCand &a, const HotHostCand &b) {
+              if (a.score != b.score)
+                return a.score > b.score;
+              if (a.slot != b.slot)
+                return a.slot < b.slot;
+              return a.lp < b.lp;
+            });
+
+  const int32_t max_batch =
+      std::clamp(eng_cfg_.sparse_promote_max_pages, 1, 64);
+
+  // Case 1: Free GPU pool headroom exists above `low_wm` -> immediately
+  // promote hottest Host UVA pages asynchronously on `h2d_stream`.
+  if (free_for_promote > 0) {
+    const int32_t n_prom =
+        std::min<int32_t>(static_cast<int32_t>(hot_host.size()),
+                          std::min(free_for_promote, max_batch));
+    std::vector<int32_t> p_slots, p_lps, p_negs;
+    p_slots.reserve(static_cast<size_t>(n_prom));
+    p_lps.reserve(static_cast<size_t>(n_prom));
+    p_negs.reserve(static_cast<size_t>(n_prom));
+    for (int32_t k = 0; k < n_prom; ++k) {
+      p_slots.push_back(hot_host[static_cast<size_t>(k)].slot);
+      p_lps.push_back(hot_host[static_cast<size_t>(k)].lp);
+      p_negs.push_back(hot_host[static_cast<size_t>(k)].neg_hp);
+    }
+    std::vector<int32_t> gpu_phys;
+    auto st =
+        impl_->prefix_cache.begin_promote_host_pages_async(p_negs, gpu_phys);
+    if (st.is_ok()) {
+      pending_promote_.active = true;
+      pending_promote_.slots = std::move(p_slots);
+      pending_promote_.lps = std::move(p_lps);
+      pending_promote_.neg_host_pages = std::move(p_negs);
+      pending_promote_.gpu_phys = std::move(gpu_phys);
+    }
+    return Status::ok();
+  }
+
+  // Case 2: GPU pool is full at/below `low_wm` -> swap cold private middle GPU
+  // pages out on `d2h_stream` iff strictly colder than the hottest Host UVA
+  // pages (`victim.score * 4 + 8 < host.score` hysteresis prevents thrashing).
+  if (!eng_cfg_.enable_active_uva_offload)
+    return Status::ok();
+
+  const int32_t total_gpu_pg = std::max(1, mem_plan_.gpu_total_kv_pages);
+  std::vector<int32_t> phys_refs(static_cast<size_t>(total_gpu_pg), 0);
+  for (const auto &cand : slots_) {
+    for (int32_t phys : cand.page_table) {
+      if (phys >= 0 && phys < total_gpu_pg) {
+        phys_refs[static_cast<size_t>(phys)] += 1;
+      }
+    }
+  }
+
+  const int32_t per_slot_budget =
+      mem_plan_.gpu_total_kv_pages / std::max(1, eng_cfg_.max_batch_slots);
+  const int32_t eff_sink =
+      std::max(0, std::min(eng_cfg_.sink_gpu_kv_pages, per_slot_budget / 8));
+  const int32_t default_hot =
+      std::max(4, std::min(eng_cfg_.hot_gpu_kv_window_pages,
+                           std::max(4, per_slot_budget / 2)));
+
+  struct ColdGpuCand {
+    int32_t slot;
+    int32_t lp;
+    int32_t phys;
+    uint32_t score;
+  };
+  std::vector<ColdGpuCand> cold_gpu;
+  for (size_t s = 0; s < slots_.size(); ++s) {
+    const auto &cand = slots_[s];
+    if (cand.page_table.empty())
+      continue;
+    int32_t sealed_end = cand.main_kv_len / kKvPageSize;
+    if (has_builtin_mtp_) {
+      sealed_end = std::min(sealed_end,
+                            std::max(0, (cand.mtp_kv_len / kKvPageSize) - 1));
+    }
+    sealed_end =
+        std::min(sealed_end, static_cast<int32_t>(cand.page_table.size()));
+    const int32_t evict_end = std::max(eff_sink, sealed_end - default_hot);
+    for (int32_t lp = eff_sink; lp < evict_end; ++lp) {
+      const int32_t phys = cand.page_table[static_cast<size_t>(lp)];
+      if (phys >= 0 && phys < total_gpu_pg &&
+          phys_refs[static_cast<size_t>(phys)] == 1) {
+        const uint32_t sc = (static_cast<size_t>(lp) < cand.page_hotness.size())
+                                ? cand.page_hotness[static_cast<size_t>(lp)]
+                                : 0u;
+        cold_gpu.push_back(ColdGpuCand{static_cast<int32_t>(s), lp, phys, sc});
+      }
+    }
+  }
+  if (cold_gpu.empty())
+    return Status::ok();
+
+  std::sort(cold_gpu.begin(), cold_gpu.end(),
+            [](const ColdGpuCand &a, const ColdGpuCand &b) {
+              if (a.score != b.score)
+                return a.score < b.score;
+              return a.lp < b.lp;
+            });
+
+  const int32_t max_pairs = std::min<int32_t>(
+      max_batch,
+      static_cast<int32_t>(std::min(cold_gpu.size(), hot_host.size())));
+  int32_t n_swap = 0;
+  while (n_swap < max_pairs &&
+         cold_gpu[static_cast<size_t>(n_swap)].score * 4u + 8u <
+             hot_host[static_cast<size_t>(n_swap)].score) {
+    ++n_swap;
+  }
+  if (n_swap < 4)
+    return Status::ok();
+
+  std::vector<int32_t> v_slots, v_lps, v_phys;
+  v_slots.reserve(static_cast<size_t>(n_swap));
+  v_lps.reserve(static_cast<size_t>(n_swap));
+  v_phys.reserve(static_cast<size_t>(n_swap));
+  for (int32_t k = 0; k < n_swap; ++k) {
+    v_slots.push_back(cold_gpu[static_cast<size_t>(k)].slot);
+    v_lps.push_back(cold_gpu[static_cast<size_t>(k)].lp);
+    v_phys.push_back(cold_gpu[static_cast<size_t>(k)].phys);
+  }
+
+  std::vector<cudaStream_t> rank_streams;
+  rank_streams.reserve(impl_->ranks.size());
+  for (const auto &rt : impl_->ranks) {
+    rank_streams.push_back(rt->stream.get());
+  }
+  std::vector<int32_t> neg_host;
+  uint64_t ep = 0;
+  auto st = impl_->prefix_cache.begin_offload_active_pages_async(
+      v_phys, rank_streams, neg_host, ep);
+  if (st.is_ok()) {
+    pending_offload_.active = true;
+    pending_offload_.epoch = ep;
+    pending_offload_.slots = std::move(v_slots);
+    pending_offload_.lps = std::move(v_lps);
+    pending_offload_.gpu_phys = std::move(v_phys);
+    pending_offload_.neg_host_pages = std::move(neg_host);
+  }
+  return Status::ok();
+}
+
 Status
 Qwen4DualGpuEngine::maybe_start_proactive_offload(int32_t prefer_slot_id) {
-  if (pending_offload_.active || !impl_ ||
+  if (pending_offload_.active || pending_promote_.active || !impl_ ||
       !eng_cfg_.enable_active_uva_offload ||
       impl_->prefix_cache.max_host_kv_pages() <= 0 ||
       eng_cfg_.offload_low_watermark_pages <= 0) {
@@ -1724,16 +2104,23 @@ Qwen4DualGpuEngine::maybe_start_proactive_offload(int32_t prefer_slot_id) {
   const int32_t default_hot =
       std::max(4, std::min(eng_cfg_.hot_gpu_kv_window_pages,
                            std::max(4, per_slot_budget / 2)));
-  const int32_t target = std::clamp(low_wm - avail_gpu + 16, 16, 64);
+  const int32_t target_phys = std::clamp(low_wm - avail_gpu + 16, 16, 64);
 
-  std::vector<int32_t> v_slots, v_lps, v_phys;
-  v_slots.reserve(static_cast<size_t>(target));
-  v_lps.reserve(static_cast<size_t>(target));
-  v_phys.reserve(static_cast<size_t>(target));
-
-  for (size_t idx = 0;
-       idx < slots_.size() && static_cast<int32_t>(v_phys.size()) < target;
-       ++idx) {
+  // Group all active `(slot, lp)` owners by physical GPU page so shared prefix
+  // pages are evicted atomically across all sharing slots (actually freeing the
+  // physical page with 1x D2H).
+  const int32_t total_gpu_pg = std::max(1, mem_plan_.gpu_total_kv_pages);
+  struct PhysGroup {
+    int32_t phys = -1;
+    uint32_t max_hot = 0;
+    size_t min_order = SIZE_MAX;
+    int32_t min_lp = INT_MAX;
+    bool eligible = true;
+    std::vector<std::pair<int32_t, int32_t>> owners;
+  };
+  std::vector<int32_t> phys_to_grp(static_cast<size_t>(total_gpu_pg), -1);
+  std::vector<PhysGroup> groups;
+  for (size_t idx = 0; idx < slots_.size(); ++idx) {
     const int32_t s = static_cast<int32_t>(
         (static_cast<size_t>(std::max(0, prefer_slot_id)) + idx) %
         slots_.size());
@@ -1748,18 +2135,67 @@ Qwen4DualGpuEngine::maybe_start_proactive_offload(int32_t prefer_slot_id) {
     sealed_end =
         std::min(sealed_end, static_cast<int32_t>(cand.page_table.size()));
     const int32_t evict_end = std::max(eff_sink, sealed_end - default_hot);
-    for (int32_t lp = eff_sink;
-         lp < evict_end && static_cast<int32_t>(v_phys.size()) < target; ++lp) {
+    for (int32_t lp = 0; lp < static_cast<int32_t>(cand.page_table.size());
+         ++lp) {
       const int32_t phys = cand.page_table[static_cast<size_t>(lp)];
-      if (phys >= 0) {
-        v_slots.push_back(s);
-        v_lps.push_back(lp);
-        v_phys.push_back(phys);
+      if (phys < 0 || phys >= total_gpu_pg)
+        continue;
+      int32_t &gi = phys_to_grp[static_cast<size_t>(phys)];
+      if (gi < 0) {
+        gi = static_cast<int32_t>(groups.size());
+        PhysGroup pg;
+        pg.phys = phys;
+        groups.push_back(std::move(pg));
+      }
+      auto &g = groups[static_cast<size_t>(gi)];
+      g.owners.emplace_back(s, lp);
+      if (lp < eff_sink || lp >= evict_end) {
+        g.eligible = false;
+      } else {
+        const uint32_t hot =
+            (static_cast<size_t>(lp) < cand.page_hotness.size())
+                ? cand.page_hotness[static_cast<size_t>(lp)]
+                : 0u;
+        g.max_hot = std::max(g.max_hot, hot);
+        g.min_order = std::min(g.min_order, idx);
+        g.min_lp = std::min(g.min_lp, lp);
       }
     }
   }
-  if (v_phys.empty())
+
+  std::vector<size_t> elig;
+  elig.reserve(groups.size());
+  for (size_t gi = 0; gi < groups.size(); ++gi) {
+    if (groups[gi].eligible && !groups[gi].owners.empty())
+      elig.push_back(gi);
+  }
+  if (elig.empty())
     return Status::ok();
+
+  std::sort(elig.begin(), elig.end(), [&](size_t ia, size_t ib) {
+    const auto &a = groups[ia];
+    const auto &b = groups[ib];
+    if (a.max_hot != b.max_hot)
+      return a.max_hot < b.max_hot;
+    if (a.min_order != b.min_order)
+      return a.min_order < b.min_order;
+    return a.min_lp < b.min_lp;
+  });
+
+  const size_t take =
+      std::min<size_t>(elig.size(), static_cast<size_t>(target_phys));
+  std::vector<int32_t> v_slots, v_lps, v_phys;
+  v_slots.reserve(take);
+  v_lps.reserve(take);
+  v_phys.reserve(take);
+  for (size_t k = 0; k < take; ++k) {
+    const auto &g = groups[elig[k]];
+    for (const auto &ow : g.owners) {
+      v_slots.push_back(ow.first);
+      v_lps.push_back(ow.second);
+      v_phys.push_back(g.phys);
+    }
+  }
 
   std::vector<cudaStream_t> rank_streams;
   rank_streams.reserve(impl_->ranks.size());
@@ -1785,8 +2221,9 @@ Qwen4DualGpuEngine::maybe_start_proactive_offload(int32_t prefer_slot_id) {
 
 Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
                                              int32_t needed_pages) {
-  // 1. Poll & commit any already-finished proactive background offload with
-  //    zero stream stall, even when this step does not cross a page boundary.
+  // 1. Poll & commit any already-finished background offload / hot promotion
+  //    with zero stream stall.
+  EDGENG_TRY(poll_and_commit_pending_promote(/*force_wait=*/false));
   EDGENG_TRY(poll_and_commit_pending_offload(/*force_wait=*/false));
 
   auto &sl = slots_[static_cast<size_t>(slot_id)];
@@ -1796,67 +2233,118 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
   }
   const int32_t add = needed_pages - cur;
 
-  // 2. If GPU pool cannot satisfy `add` yet and a proactive offload is already
-  //    in flight on `d2h_stream`, order compute behind it and commit first.
+  // 2. If GPU pool cannot satisfy `add` yet, harvest in-flight proactive
+  //    offload or release speculative promotion GPU pages first.
   int32_t avail_gpu = impl_->prefix_cache.available_gpu_pages();
   if (avail_gpu < add && pending_offload_.active) {
     EDGENG_TRY(poll_and_commit_pending_offload(/*force_wait=*/true));
     avail_gpu = impl_->prefix_cache.available_gpu_pages();
   }
+  if (avail_gpu < add && pending_promote_.active) {
+    cancel_pending_promote_for_slot(-1);
+    avail_gpu = impl_->prefix_cache.available_gpu_pages();
+  }
 
-  // 3. Reactive fallback when immediate deficit remains: offload sealed cold
-  //    middle pages (preserving leading Sink pages + trailing Local Window).
+  // 3. Reactive fallback when immediate deficit remains: group all active
+  //    `(slot, lp)` owners by unique physical GPU page so shared prefix pages
+  //    evict atomically across all sharing slots (freeing 1 GPU page with 1x
+  //    D2H), sorted by `(hotness ASC, order ASC, lp ASC)` while preserving
+  //    leading Sink pages and trailing Local Window first.
   if (avail_gpu < add && eng_cfg_.enable_active_uva_offload &&
       impl_->prefix_cache.max_host_kv_pages() > 0) {
     const int32_t deficit = add - avail_gpu;
-    const int32_t target_offload =
-        std::max(deficit, std::min(128, deficit + 64));
+    const int32_t target_phys = std::max(deficit, std::min(128, deficit + 64));
+    const int32_t total_gpu_pg = std::max(1, mem_plan_.gpu_total_kv_pages);
 
-    struct VictimRef {
-      int32_t slot;
-      int32_t lp;
-      int32_t phys;
+    struct PhysGroup {
+      int32_t phys = -1;
+      uint32_t max_hot = 0;
+      size_t min_order = SIZE_MAX;
+      int32_t min_lp = INT_MAX;
+      bool picked = false;
+      std::vector<std::pair<int32_t, int32_t>> owners;
     };
-    std::vector<VictimRef> victims;
-    victims.reserve(static_cast<size_t>(target_offload));
+    std::vector<int32_t> sealed_ends(slots_.size(), 0);
+    std::vector<int32_t> phys_to_grp(static_cast<size_t>(total_gpu_pg), -1);
+    std::vector<PhysGroup> groups;
 
-    auto collect_victims = [&](int32_t sink_pages, int32_t hot_win_pages,
-                               int32_t cap) {
-      for (size_t idx = 0;
-           idx < slots_.size() && static_cast<int32_t>(victims.size()) < cap;
-           ++idx) {
-        const int32_t s = static_cast<int32_t>(
-            (static_cast<size_t>(slot_id) + idx) % slots_.size());
-        const auto &cand = slots_[static_cast<size_t>(s)];
-        if (cand.page_table.empty())
+    for (size_t idx = 0; idx < slots_.size(); ++idx) {
+      const int32_t s = static_cast<int32_t>(
+          (static_cast<size_t>(slot_id) + idx) % slots_.size());
+      const auto &cand = slots_[static_cast<size_t>(s)];
+      if (cand.page_table.empty())
+        continue;
+      int32_t se = cand.main_kv_len / kKvPageSize;
+      if (has_builtin_mtp_) {
+        se = std::min(se, std::max(0, (cand.mtp_kv_len / kKvPageSize) - 1));
+      }
+      se = std::min(se, static_cast<int32_t>(cand.page_table.size()));
+      sealed_ends[static_cast<size_t>(s)] = se;
+
+      for (int32_t lp = 0; lp < static_cast<int32_t>(cand.page_table.size());
+           ++lp) {
+        const int32_t phys = cand.page_table[static_cast<size_t>(lp)];
+        if (phys < 0 || phys >= total_gpu_pg)
           continue;
-        int32_t sealed_end = cand.main_kv_len / kKvPageSize;
-        if (has_builtin_mtp_) {
-          sealed_end = std::min(
-              sealed_end, std::max(0, (cand.mtp_kv_len / kKvPageSize) - 1));
+        int32_t &gi = phys_to_grp[static_cast<size_t>(phys)];
+        if (gi < 0) {
+          gi = static_cast<int32_t>(groups.size());
+          PhysGroup pg;
+          pg.phys = phys;
+          groups.push_back(std::move(pg));
         }
-        sealed_end =
-            std::min(sealed_end, static_cast<int32_t>(cand.page_table.size()));
-        const int32_t evict_begin = std::max(0, sink_pages);
-        const int32_t evict_end =
-            std::max(evict_begin, sealed_end - hot_win_pages);
-        for (int32_t lp = evict_begin;
-             lp < evict_end && static_cast<int32_t>(victims.size()) < cap;
-             ++lp) {
-          const int32_t phys = cand.page_table[static_cast<size_t>(lp)];
-          if (phys >= 0) {
-            bool dup = false;
-            for (const auto &v : victims) {
-              if (v.slot == s && v.lp == lp) {
-                dup = true;
-                break;
-              }
-            }
-            if (!dup) {
-              victims.push_back(VictimRef{s, lp, phys});
-            }
+        auto &g = groups[static_cast<size_t>(gi)];
+        g.owners.emplace_back(s, lp);
+        const uint32_t hot =
+            (static_cast<size_t>(lp) < cand.page_hotness.size())
+                ? cand.page_hotness[static_cast<size_t>(lp)]
+                : 0u;
+        g.max_hot = std::max(g.max_hot, hot);
+        g.min_order = std::min(g.min_order, idx);
+        g.min_lp = std::min(g.min_lp, lp);
+      }
+    }
+
+    std::vector<size_t> picked_groups;
+    picked_groups.reserve(static_cast<size_t>(target_phys));
+
+    auto collect_unique_phys = [&](int32_t sink_pages, int32_t hot_win_pages,
+                                   int32_t cap) {
+      if (static_cast<int32_t>(picked_groups.size()) >= cap)
+        return;
+      std::vector<size_t> tier_cands;
+      for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const auto &g = groups[gi];
+        if (g.picked || g.owners.empty())
+          continue;
+        bool all_elig = true;
+        for (const auto &ow : g.owners) {
+          const int32_t se = sealed_ends[static_cast<size_t>(ow.first)];
+          const int32_t evict_begin = std::max(0, sink_pages);
+          const int32_t evict_end = std::max(evict_begin, se - hot_win_pages);
+          if (ow.second < evict_begin || ow.second >= evict_end) {
+            all_elig = false;
+            break;
           }
         }
+        if (all_elig)
+          tier_cands.push_back(gi);
+      }
+      std::sort(tier_cands.begin(), tier_cands.end(),
+                [&](size_t ia, size_t ib) {
+                  const auto &a = groups[ia];
+                  const auto &b = groups[ib];
+                  if (a.max_hot != b.max_hot)
+                    return a.max_hot < b.max_hot;
+                  if (a.min_order != b.min_order)
+                    return a.min_order < b.min_order;
+                  return a.min_lp < b.min_lp;
+                });
+      const size_t need = static_cast<size_t>(cap) - picked_groups.size();
+      const size_t take = std::min(need, tier_cands.size());
+      for (size_t k = 0; k < take; ++k) {
+        groups[tier_cands[k]].picked = true;
+        picked_groups.push_back(tier_cands[k]);
       }
     };
 
@@ -1868,21 +2356,36 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
         std::max(4, std::min(eng_cfg_.hot_gpu_kv_window_pages,
                              std::max(4, per_slot_budget / 2)));
     // Tier 1: middle cold band [eff_sink .. sealed_end - default_hot).
-    collect_victims(eff_sink, default_hot, target_offload);
+    collect_unique_phys(eff_sink, default_hot, target_phys);
     // Tier 2: relax local hot window to 4 while keeping attention sinks.
-    if (static_cast<int32_t>(victims.size()) < deficit && default_hot > 4) {
-      collect_victims(eff_sink, 4, deficit);
+    if (static_cast<int32_t>(picked_groups.size()) < deficit &&
+        default_hot > 4) {
+      collect_unique_phys(eff_sink, 4, deficit);
     }
-    // Tier 3 (last resort): relax sink pages only if hard deficit remains.
-    if (static_cast<int32_t>(victims.size()) < deficit && eff_sink > 0) {
-      collect_victims(0, 4, deficit);
+    // Tier 3: relax sink pages if hard deficit remains.
+    if (static_cast<int32_t>(picked_groups.size()) < deficit && eff_sink > 0) {
+      collect_unique_phys(0, 4, deficit);
+    }
+    // Tier 4 (last resort): any sealed page across slots.
+    if (static_cast<int32_t>(picked_groups.size()) < deficit) {
+      collect_unique_phys(0, 0, deficit);
     }
 
-    if (!victims.empty()) {
+    if (!picked_groups.empty()) {
+      struct OwnerVictim {
+        int32_t slot;
+        int32_t lp;
+        int32_t phys;
+      };
+      std::vector<OwnerVictim> victims;
       std::vector<int32_t> gpu_phys;
-      gpu_phys.reserve(victims.size());
-      for (const auto &v : victims)
-        gpu_phys.push_back(v.phys);
+      for (size_t gi : picked_groups) {
+        const auto &g = groups[gi];
+        for (const auto &ow : g.owners) {
+          victims.push_back(OwnerVictim{ow.first, ow.second, g.phys});
+          gpu_phys.push_back(g.phys);
+        }
+      }
 
       std::vector<cudaStream_t> rank_streams;
       rank_streams.reserve(impl_->ranks.size());
@@ -1921,6 +2424,7 @@ Status Qwen4DualGpuEngine::ensure_slot_pages(int32_t slot_id,
   if (!st.is_ok())
     return st;
   sl.page_table.insert(sl.page_table.end(), new_phys.begin(), new_phys.end());
+  sl.page_hotness.resize(sl.page_table.size(), 0);
   EDGENG_TRY(upload_slot_page_table_range(slot_id, cur, add));
 
   // 4. Kick off next background D2H proactively when free GPU pool drops below
@@ -1956,8 +2460,9 @@ Status Qwen4DualGpuEngine::release_slot(int32_t slot_id) {
       rt->async_restore_evts = LayerRestoreEvents{};
     }
   }
-  // Cancel any in-flight proactive offload referencing this slot before
-  // releasing its physical KV pages.
+  // Cancel any in-flight proactive offload or hot promotion referencing this
+  // slot before releasing its physical KV pages.
+  cancel_pending_promote_for_slot(slot_id);
   cancel_pending_offload_for_slot(slot_id);
   // Release physical KV pages immediately back to the unified pool (indexed
   // full pages remain hot in GPU VRAM as evictable prefix cache!).
@@ -1965,6 +2470,8 @@ Status Qwen4DualGpuEngine::release_slot(int32_t slot_id) {
     impl_->prefix_cache.release_pages(sl.page_table);
     sl.page_table.clear();
   }
+  sl.page_hotness.clear();
+  sl.decode_steps_since_hot_sync = 0;
   sl.in_use = false;
   sl.lazy_reset_pending = false;
   sl.has_host_pages = false;
@@ -1990,11 +2497,14 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
     return Status::error(-1, "Invalid slot_id in reset_sequence");
   }
   auto &sl = slots_[static_cast<size_t>(slot_id)];
+  cancel_pending_promote_for_slot(slot_id);
   cancel_pending_offload_for_slot(slot_id);
   if (impl_ && !sl.page_table.empty()) {
     impl_->prefix_cache.release_pages(sl.page_table);
     sl.page_table.clear();
   }
+  sl.page_hotness.clear();
+  sl.decode_steps_since_hot_sync = 0;
   sl.has_host_pages = false;
   sl.num_host_pages = 0;
   sl.main_kv_len = 0;
@@ -2032,6 +2542,13 @@ Status Qwen4DualGpuEngine::reset_sequence(int32_t slot_id) {
         static_cast<size_t>(model_cfg_.hc_hidden_size()) *
             model_cfg_.ple_conv_state_len() * sizeof(__nv_bfloat16),
         rt.stream.get()));
+    if (rank == 0 && rt.page_hit_counts != nullptr &&
+        rt.max_logical_pages > 0) {
+      EDGENG_CUDA_CHECK(cudaMemsetAsync(
+          rt.page_hit_counts, 0,
+          static_cast<size_t>(rt.max_logical_pages) * sizeof(uint32_t),
+          rt.stream.get()));
+    }
     if (rt.dflash2.active) {
       auto dst = rt.dflash2.clear_slot(slot_id, rt.stream.get());
       if (!dst.is_ok())
@@ -2062,9 +2579,20 @@ Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
   if (has_builtin_mtp_ && sl.mtp_kv_len != sl.main_kv_len - 1) {
     return Status::ok();
   }
-  // Commit any in-flight proactive offload touching this slot first so newly
-  // offloaded pages register directly in host_hash_to_page with 0 duplicate
-  // D2H.
+  // Commit any in-flight proactive offload or hot promotion touching this slot
+  // first so prefix checkpoints capture the final page locations cleanly.
+  if (pending_promote_.active) {
+    bool touches = false;
+    for (int32_t s : pending_promote_.slots) {
+      if (s == slot_id) {
+        touches = true;
+        break;
+      }
+    }
+    if (touches) {
+      EDGENG_TRY(poll_and_commit_pending_promote(/*force_wait=*/true));
+    }
+  }
   if (pending_offload_.active) {
     bool touches = false;
     for (int32_t s : pending_offload_.slots) {
@@ -2097,6 +2625,7 @@ Status Qwen4DualGpuEngine::save_prefix_checkpoint(int32_t slot_id) {
 }
 
 void Qwen4DualGpuEngine::clear_prefix_cache() {
+  cancel_pending_promote_for_slot(-1);
   cancel_pending_offload_for_slot(-1);
   if (impl_)
     impl_->prefix_cache.clear();

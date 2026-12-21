@@ -469,13 +469,75 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer(
                                           .page_table = rt.page_table}},
                                 stream));
 
-  // 4. Attention (Prefill TC FA2 vs Dense/Sparse Split-KV FlashDecode).
+  // 4. Attention (Sparse Suffix Prefill / Dense Prefill TC FA2 / Split-KV
+  //    FlashDecode).
   const int32_t total_kv = kv_len_before + T;
+  const bool track_hits =
+      (rt.rank == 0 && rt.enable_sparse_hot_promotion &&
+       rt.active_has_host_pages && rt.page_hit_counts != nullptr &&
+       rt.max_logical_pages > 0);
+  uint32_t *hit_ptr = track_hits ? rt.page_hit_counts : nullptr;
+  const int32_t hit_cap = track_hits ? rt.max_logical_pages : 0;
+
   if (T > 8) {
-    EDGENG_TRY(launch_int8_kv_prefill_attn(
-        rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, kv_view, rt.page_table,
-        total_kv, T, rt.attn_out_bf16, rt.attn_out_i8, rt.attn_out_sc,
-        rt.attn_cfg, stream, &rt.attn_ws));
+    const bool use_sparse_suffix =
+        rt.enable_sparse_suffix_prefill && (total_kv > cfg.indexer_budget) &&
+        ((T <= 64 && kv_len_before >= T * 128) ||
+         (rt.active_has_host_pages && T <= 256 && kv_len_before >= T * 256));
+    if (use_sparse_suffix) {
+      const int32_t top_k_blocks = cfg.indexer_budget / 4;
+      const int32_t local_keep = 32;
+      const int32_t idx_q_stride = cfg.indexer_n_heads * cfg.indexer_head_dim;
+      const int32_t out_dim = hq_l * D;
+      for (int32_t g0 = 0; g0 < T; g0 += 8) {
+        const int32_t g_len = std::min(8, T - g0);
+        const int32_t kv_g = kv_len_before + g0 + g_len;
+        const int32_t num_comp_g = (kv_g + 3) / 4;
+        const bool shared_g = (g_len > 1);
+        EDGENG_TRY(launch_indexer_topk_blocks(
+            {.q_idx_i8 = rt.q_idx_i8 + static_cast<size_t>(g0) * idx_q_stride,
+             .q_idx_scales =
+                 rt.q_idx_sc + static_cast<size_t>(g0) * cfg.indexer_n_heads,
+             .k_comp_i8 = cache.k_comp_i8,
+             .k_comp_scale = cache.k_comp_scale,
+             .num_tokens = g_len,
+             .num_comp_blocks = num_comp_g,
+             .top_k_blocks = top_k_blocks,
+             .local_keep_blocks = local_keep,
+             .ws = &rt.attn_ws,
+             .cfg = &rt.attn_cfg,
+             .shared_across_tokens = shared_g,
+             .page_table = rt.page_table,
+             .gpu_kv_pages = cache.kv.num_pages,
+             .page_hit_counts = hit_ptr,
+             .page_hit_capacity = hit_cap},
+            stream));
+        EDGENG_TRY(launch_int8_kv_flash_decode(
+            {.q_i8 = rt.q_i8 + static_cast<size_t>(g0) * out_dim,
+             .q_scales = rt.q_sc + static_cast<size_t>(g0) * hq_l,
+             .q_gate = rt.proj_buf +
+                       static_cast<size_t>(g0) * rt.attn_cfg.gate_row_stride +
+                       gate_off,
+             .kv = &kv_view,
+             .page_table = rt.page_table,
+             .kv_len = kv_g,
+             .selected_blocks = rt.attn_ws.selected_blocks,
+             .num_selected_blocks = top_k_blocks,
+             .num_tokens = g_len,
+             .out_bf16 = rt.attn_out_bf16 + static_cast<size_t>(g0) * out_dim,
+             .out_int8 = rt.attn_out_i8 + static_cast<size_t>(g0) * out_dim,
+             .out_scales = rt.attn_out_sc + g0,
+             .ws = &rt.attn_ws,
+             .cfg = &rt.attn_cfg,
+             .shared_selected_blocks = shared_g},
+            stream));
+      }
+    } else {
+      EDGENG_TRY(launch_int8_kv_prefill_attn(
+          rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, kv_view, rt.page_table,
+          total_kv, T, rt.attn_out_bf16, rt.attn_out_i8, rt.attn_out_sc,
+          rt.attn_cfg, stream, &rt.attn_ws));
+    }
   } else if (use_dev ? !dev_bkt->is_sparse[0]
                      : (total_kv <= cfg.indexer_budget)) {
     const int32_t kv_arg = use_dev ? dev_bkt->dense_kv_bucket : total_kv;
@@ -514,7 +576,9 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer(
                                            .shared_across_tokens = shared,
                                            .d_kv_len_before = d_kv_ptr,
                                            .page_table = rt.page_table,
-                                           .gpu_kv_pages = cache.kv.num_pages},
+                                           .gpu_kv_pages = cache.kv.num_pages,
+                                           .page_hit_counts = hit_ptr,
+                                           .page_hit_capacity = hit_cap},
                                           stream));
     EDGENG_TRY(launch_int8_kv_flash_decode(
         {.q_i8 = rt.q_i8,
@@ -1251,21 +1315,31 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
           use_dev ? (dev_bkt->sparse_comp_bucket * 4) : max_total_kv;
       const int32_t top_k_blocks = cfg.indexer_budget / 4;
       const int32_t local_keep = 32;
-      EDGENG_TRY(launch_indexer_topk_blocks_batch(
-          {.q_idx_i8 = rt.q_idx_i8,
-           .q_idx_scales = rt.q_idx_sc,
-           .k_comp_i8 = cache0.k_comp_i8,
-           .k_comp_scale = cache0.k_comp_scale,
-           .tokens_per_slot = w0,
-           .max_comp_blocks_bucket = num_comp_bucket,
-           .top_k_blocks = top_k_blocks,
-           .local_keep_blocks = local_keep,
-           .batch = &bdesc,
-           .ws = &rt.attn_ws,
-           .cfg = &rt.attn_cfg,
-           .d_kv_lens_before = d_kv_all,
-           .gpu_kv_pages = cache0.kv.num_pages},
-          stream));
+      IndexerTopKBatchArgs idx_args;
+      idx_args.q_idx_i8 = rt.q_idx_i8;
+      idx_args.q_idx_scales = rt.q_idx_sc;
+      idx_args.k_comp_i8 = cache0.k_comp_i8;
+      idx_args.k_comp_scale = cache0.k_comp_scale;
+      idx_args.tokens_per_slot = w0;
+      idx_args.max_comp_blocks_bucket = num_comp_bucket;
+      idx_args.top_k_blocks = top_k_blocks;
+      idx_args.local_keep_blocks = local_keep;
+      idx_args.batch = &bdesc;
+      idx_args.ws = &rt.attn_ws;
+      idx_args.cfg = &rt.attn_cfg;
+      idx_args.d_kv_lens_before = d_kv_all;
+      idx_args.gpu_kv_pages = cache0.kv.num_pages;
+      if (rt.rank == 0 && rt.enable_sparse_hot_promotion && any_host &&
+          rt.max_logical_pages > 0) {
+        idx_args.page_hit_capacity = rt.max_logical_pages;
+        for (int32_t b = 0; b < B; ++b) {
+          auto &sl_b = rt.slots[static_cast<size_t>(slot_ids[b])];
+          if (sl_b.has_host_pages) {
+            idx_args.page_hit_counts[b] = sl_b.d_page_hit_counts;
+          }
+        }
+      }
+      EDGENG_TRY(launch_indexer_topk_blocks_batch(idx_args, stream));
       EDGENG_TRY(launch_int8_kv_flash_decode_batch(
           {.q_i8 = rt.q_i8,
            .q_scales = rt.q_sc,
@@ -1382,22 +1456,28 @@ Status Qwen4DualGpuEngine::Impl::run_full_attn_sublayer_batch(
         const int32_t top_k_blocks = cfg.indexer_budget / 4;
         const int32_t local_keep = 32;
         const bool shared = (w_b > 1);
-        EDGENG_TRY(
-            launch_indexer_topk_blocks({.q_idx_i8 = rt.q_idx_i8,
-                                        .q_idx_scales = rt.q_idx_sc,
-                                        .k_comp_i8 = cache.k_comp_i8,
-                                        .k_comp_scale = cache.k_comp_scale,
-                                        .num_tokens = w_b,
-                                        .num_comp_blocks = num_comp_blocks,
-                                        .top_k_blocks = top_k_blocks,
-                                        .local_keep_blocks = local_keep,
-                                        .ws = &rt.attn_ws,
-                                        .cfg = &rt.attn_cfg,
-                                        .shared_across_tokens = shared,
-                                        .d_kv_len_before = d_kv_b,
-                                        .page_table = sl.d_page_table,
-                                        .gpu_kv_pages = cache.kv.num_pages},
-                                       stream));
+        const bool track_b =
+            (rt.rank == 0 && rt.enable_sparse_hot_promotion &&
+             sl.has_host_pages && sl.d_page_hit_counts != nullptr &&
+             rt.max_logical_pages > 0);
+        EDGENG_TRY(launch_indexer_topk_blocks(
+            {.q_idx_i8 = rt.q_idx_i8,
+             .q_idx_scales = rt.q_idx_sc,
+             .k_comp_i8 = cache.k_comp_i8,
+             .k_comp_scale = cache.k_comp_scale,
+             .num_tokens = w_b,
+             .num_comp_blocks = num_comp_blocks,
+             .top_k_blocks = top_k_blocks,
+             .local_keep_blocks = local_keep,
+             .ws = &rt.attn_ws,
+             .cfg = &rt.attn_cfg,
+             .shared_across_tokens = shared,
+             .d_kv_len_before = d_kv_b,
+             .page_table = sl.d_page_table,
+             .gpu_kv_pages = cache.kv.num_pages,
+             .page_hit_counts = track_b ? sl.d_page_hit_counts : nullptr,
+             .page_hit_capacity = track_b ? rt.max_logical_pages : 0},
+            stream));
         EDGENG_TRY(launch_int8_kv_flash_decode(
             {.q_i8 = q_i8_b,
              .q_scales = q_sc_b,

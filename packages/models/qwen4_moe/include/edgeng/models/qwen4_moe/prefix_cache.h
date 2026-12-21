@@ -33,6 +33,7 @@ struct Qwen4PrefixCacheStats {
   uint64_t proactive_d2h_pages = 0;
   uint64_t lazy_d2h_pages = 0;
   uint64_t active_offload_pages = 0;
+  uint64_t sparse_promote_pages = 0;
   uint64_t total_matched_tokens = 0;
   int32_t active_entries = 0;
   int32_t total_gpu_kv_pages = 0;
@@ -228,6 +229,26 @@ public:
   void complete_offload_active_pages(const std::vector<int32_t> &gpu_phys_in);
   void cancel_offload_active_pages(uint64_t epoch,
                                    const std::vector<int32_t> &host_neg_pages);
+
+  // Non-blocking Copy-Engine background H2D promotion primitives for hot sparse
+  // Host UVA pages:
+  //   1. `begin_promote_host_pages_async` allocates destination GPU pages and
+  //      enqueues async H2D copies on `h2d_stream` (leaving Host pages pinned
+  //      and readable by compute until completion).
+  //   2. `is_promote_ready` polls `h2d_all_done_evt` without blocking.
+  //   3. `wait_promote_done` orders compute streams or waits on host.
+  //   4. `complete_promote_host_pages` unpins the promoted Host pages once
+  //      slot page tables have flipped to `gpu_phys_out`.
+  //   5. `cancel_promote_host_pages` drains H2D and releases `gpu_phys_in`.
+  Status
+  begin_promote_host_pages_async(const std::vector<int32_t> &host_neg_pages_in,
+                                 std::vector<int32_t> &gpu_phys_out);
+  bool is_promote_ready() const;
+  Status wait_promote_done(
+      const std::vector<cudaStream_t> *rank_compute_streams = nullptr);
+  void
+  complete_promote_host_pages(const std::vector<int32_t> &host_neg_pages_in);
+  void cancel_promote_host_pages(const std::vector<int32_t> &gpu_phys_in);
 
   // Releases physical pages held by a slot (`>= 0` GPU pages or `< 0` pinned
   // Host UVA pages).

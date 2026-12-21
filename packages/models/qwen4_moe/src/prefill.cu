@@ -76,6 +76,8 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
   double restore_ms = 0.0;
   const bool fresh_request = (sl.main_kv_len == 0 || sl.lazy_reset_pending);
   if (fresh_request && has_prefix_cache_ && num_tokens > 1) {
+    (void)poll_and_commit_pending_promote(/*force_wait=*/false);
+    cancel_pending_promote_for_slot(-1);
     cancel_pending_offload_for_slot(slot_id);
     if (!sl.page_table.empty()) {
       impl_->prefix_cache.release_pages(sl.page_table);
@@ -108,6 +110,8 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
       // Bind zero-copy full pages (GPU or Direct-UVA Host) + COW private tail!
       sl.page_table = std::move(pinned_full);
       sl.page_table.push_back(tail_phys);
+      sl.page_hotness.assign(sl.page_table.size(), 0);
+      sl.decode_steps_since_hot_sync = 0;
       int32_t host_cnt = 0;
       for (int32_t p : sl.page_table) {
         if (p < 0)
@@ -126,6 +130,15 @@ Status Qwen4DualGpuEngine::begin_prefill_multimodal(
       auto rst = impl_->workers.run_all([&](int rank, int dev_id) -> Status {
         CudaDeviceGuard guard(dev_id);
         auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
+        if (rank == 0 &&
+            rt.slots[static_cast<size_t>(slot_id)].d_page_hit_counts !=
+                nullptr &&
+            rt.max_logical_pages > 0) {
+          EDGENG_CUDA_CHECK(cudaMemsetAsync(
+              rt.slots[static_cast<size_t>(slot_id)].d_page_hit_counts, 0,
+              static_cast<size_t>(rt.max_logical_pages) * sizeof(uint32_t),
+              rt.stream.get()));
+        }
         return impl_->prefix_cache.restore_rank_async(
             rank, match.entry_id, tail_phys, rt.stream.get(), slot_id,
             rt.async_restore_evts);

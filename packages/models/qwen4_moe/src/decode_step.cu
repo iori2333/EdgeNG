@@ -223,6 +223,8 @@ Status Qwen4DualGpuEngine::decode_step(float temperature,
   sl.pending_tok = next_token_out;
   const bool hit_eos = (impl_->ranks[0]->h_sample_out_pin[1] != 0);
 
+  EDGENG_TRY(sync_sparse_hotness_and_maybe_promote(&slot_id, 1));
+
   if (stats_out) {
     const auto t1 = std::chrono::steady_clock::now();
     stats_out->tokens_emitted = 1;
@@ -822,6 +824,8 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
   if (has_builtin_mtp_) {
     sl.mtp_kv_len += n_accept;
   }
+
+  EDGENG_TRY(sync_sparse_hotness_and_maybe_promote(&slot_id, 1));
 
   if (stats_out) {
     const auto t1 = std::chrono::steady_clock::now();
@@ -1706,6 +1710,8 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
           n_accepts[static_cast<size_t>(b)];
     }
   }
+
+  EDGENG_TRY(sync_sparse_hotness_and_maybe_promote(slot_ids.data(), B));
 
   const auto t1 = std::chrono::steady_clock::now();
   const double wall_ms =

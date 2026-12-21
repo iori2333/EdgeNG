@@ -830,6 +830,7 @@ struct Qwen4PrefixCache::Impl {
   std::vector<int32_t> free_host_rec_slots;
 
   PendingAsyncRestore pending_restore;
+  bool active_bg_promote = false;
   Qwen4PrefixCacheStats stats;
 
   // Ensures D2H epoch `target_epoch` has finished on all ranks (fast no-op when
@@ -2033,6 +2034,202 @@ Status Qwen4PrefixCache::offload_active_pages(
   return Status::ok();
 }
 
+Status Qwen4PrefixCache::begin_promote_host_pages_async(
+    const std::vector<int32_t> &host_neg_pages_in,
+    std::vector<int32_t> &gpu_phys_out) {
+  gpu_phys_out.clear();
+  if (!initialized_)
+    return Status::error(-1, "Unified KV pool not initialized");
+  if (host_neg_pages_in.empty())
+    return Status::ok();
+  if (impl_->pending_restore.active || impl_->active_bg_promote) {
+    return Status::error(-1, "h2d_stream busy with active transfer");
+  }
+
+  const size_t N = host_neg_pages_in.size();
+  gpu_phys_out.assign(N, -1);
+  std::vector<int32_t> pinned_reuse_gpu;
+  std::vector<size_t> need_h2d_idx;
+  std::vector<int32_t> need_h2d_hp;
+  std::unordered_map<int32_t, size_t> unique_hp_to_batch;
+  std::vector<std::pair<size_t, size_t>> dup_out_to_batch;
+  need_h2d_idx.reserve(N);
+  need_h2d_hp.reserve(N);
+  uint64_t wait_d2h_ep = 0;
+
+  for (size_t i = 0; i < N; ++i) {
+    const int32_t neg = host_neg_pages_in[i];
+    if (neg >= 0) {
+      impl_->release_pages_internal(pinned_reuse_gpu);
+      gpu_phys_out.clear();
+      return Status::invalid_arg(
+          "begin_promote_host_pages_async expects negative host page IDs");
+    }
+    const int32_t hp = -(neg + 1);
+    if (hp < 0 || hp >= static_cast<int32_t>(impl_->host_pages.size())) {
+      impl_->release_pages_internal(pinned_reuse_gpu);
+      gpu_phys_out.clear();
+      return Status::invalid_arg("Out-of-range host page ID in promote");
+    }
+    const auto &h = impl_->host_pages[static_cast<size_t>(hp)];
+    if (h.valid) {
+      auto git = impl_->gpu_hash_to_page.find(h.page_hash);
+      if (git != impl_->gpu_hash_to_page.end()) {
+        const int32_t p = git->second;
+        auto &rec = impl_->gpu_pages[static_cast<size_t>(p)];
+        if (rec.in_evict_lru) {
+          impl_->gpu_evict_lru.erase(rec.evict_lru_it);
+          rec.in_evict_lru = false;
+        }
+        if (rec.active_ref == 0)
+          ++impl_->active_gpu_pages_count;
+        ++rec.active_ref;
+        gpu_phys_out[i] = p;
+        pinned_reuse_gpu.push_back(p);
+        continue;
+      }
+    }
+    auto dit = unique_hp_to_batch.find(hp);
+    if (dit != unique_hp_to_batch.end()) {
+      dup_out_to_batch.emplace_back(i, dit->second);
+      continue;
+    }
+    if (h.d2h_epoch > wait_d2h_ep)
+      wait_d2h_ep = h.d2h_epoch;
+    unique_hp_to_batch.emplace(hp, need_h2d_hp.size());
+    need_h2d_idx.push_back(i);
+    need_h2d_hp.push_back(hp);
+  }
+
+  if (!need_h2d_hp.empty()) {
+    if (static_cast<int32_t>(need_h2d_hp.size()) >
+        impl_->ranks[0]->h2d_desc_cap) {
+      impl_->release_pages_internal(pinned_reuse_gpu);
+      gpu_phys_out.clear();
+      return Status::invalid_arg("Promote batch exceeds h2d_desc_cap");
+    }
+    std::vector<int32_t> alloc_phys;
+    auto ast = impl_->allocate_pages_internal(
+        static_cast<int32_t>(need_h2d_hp.size()), alloc_phys);
+    if (!ast.is_ok()) {
+      impl_->release_pages_internal(pinned_reuse_gpu);
+      gpu_phys_out.clear();
+      return ast;
+    }
+    for (size_t k = 0; k < need_h2d_hp.size(); ++k) {
+      const int32_t hp = need_h2d_hp[k];
+      const int32_t gp = alloc_phys[k];
+      const auto &h = impl_->host_pages[static_cast<size_t>(hp)];
+      if (h.valid && impl_->gpu_hash_to_page.find(h.page_hash) ==
+                         impl_->gpu_hash_to_page.end()) {
+        auto &rec = impl_->gpu_pages[static_cast<size_t>(gp)];
+        rec.in_hash = true;
+        rec.page_hash = h.page_hash;
+        impl_->gpu_hash_to_page[h.page_hash] = gp;
+      }
+      gpu_phys_out[need_h2d_idx[k]] = gp;
+    }
+    for (const auto &dup : dup_out_to_batch) {
+      const int32_t gp = alloc_phys[dup.second];
+      auto &rec = impl_->gpu_pages[static_cast<size_t>(gp)];
+      ++rec.active_ref;
+      gpu_phys_out[dup.first] = gp;
+    }
+
+    std::vector<int32_t> sorted_h = need_h2d_hp;
+    std::vector<int32_t> sorted_g = alloc_phys;
+    std::vector<XferRun> runs;
+    build_xfer_runs(sorted_h, sorted_g, runs);
+    const size_t dbytes = sorted_h.size() * sizeof(int32_t);
+
+    for (int r = 0; r < impl_->world_size; ++r) {
+      auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+      CudaDeviceGuard guard(rs.device_id);
+      cudaStream_t hs = rs.h2d_stream.get();
+      impl_->wait_d2h_epoch_on_h2d_stream(rs, wait_d2h_ep);
+      std::memcpy(rs.h_h2d_host_ids.data(), sorted_h.data(), dbytes);
+      std::memcpy(rs.h_h2d_gpu_ids.data(), sorted_g.data(), dbytes);
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rs.d_h2d_host_ids.data(),
+                                        rs.h_h2d_host_ids.data(), dbytes,
+                                        cudaMemcpyHostToDevice, hs));
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rs.d_h2d_gpu_ids.data(),
+                                        rs.h_h2d_gpu_ids.data(), dbytes,
+                                        cudaMemcpyHostToDevice, hs));
+      const int32_t n_layers = rs.slot_tbls[0].num_attn_layers;
+      for (int32_t l = 0; l < n_layers; ++l) {
+        EDGENG_TRY(enqueue_layer_xfer<false>(rs, l, runs,
+                                             rs.d_h2d_host_ids.data(),
+                                             rs.d_h2d_gpu_ids.data(), hs));
+      }
+      EDGENG_CUDA_CHECK(cudaEventRecord(rs.h2d_all_done_evt.get(), hs));
+    }
+    impl_->active_bg_promote = true;
+    impl_->stats.sparse_promote_pages += need_h2d_hp.size();
+  }
+  return Status::ok();
+}
+
+bool Qwen4PrefixCache::is_promote_ready() const {
+  if (!initialized_ || !impl_->active_bg_promote)
+    return true;
+  for (int r = 0; r < impl_->world_size; ++r) {
+    const auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+    CudaDeviceGuard guard(rs.device_id);
+    if (cudaEventQuery(rs.h2d_all_done_evt.get()) == cudaErrorNotReady)
+      return false;
+  }
+  return true;
+}
+
+Status Qwen4PrefixCache::wait_promote_done(
+    const std::vector<cudaStream_t> *rank_compute_streams) {
+  if (!initialized_ || !impl_->active_bg_promote)
+    return Status::ok();
+  if (rank_compute_streams != nullptr) {
+    if (static_cast<int>(rank_compute_streams->size()) < impl_->world_size) {
+      return Status::invalid_arg(
+          "wait_promote_done requires one compute stream per rank");
+    }
+    for (int r = 0; r < impl_->world_size; ++r) {
+      auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+      CudaDeviceGuard guard(rs.device_id);
+      EDGENG_CUDA_CHECK(
+          cudaStreamWaitEvent((*rank_compute_streams)[static_cast<size_t>(r)],
+                              rs.h2d_all_done_evt.get(), 0));
+    }
+  } else {
+    for (int r = 0; r < impl_->world_size; ++r) {
+      auto &rs = *impl_->ranks[static_cast<size_t>(r)];
+      CudaDeviceGuard guard(rs.device_id);
+      if (cudaEventQuery(rs.h2d_all_done_evt.get()) == cudaErrorNotReady) {
+        EDGENG_CUDA_CHECK(cudaEventSynchronize(rs.h2d_all_done_evt.get()));
+      }
+    }
+  }
+  return Status::ok();
+}
+
+void Qwen4PrefixCache::complete_promote_host_pages(
+    const std::vector<int32_t> &host_neg_pages_in) {
+  if (!initialized_)
+    return;
+  impl_->active_bg_promote = false;
+  if (!host_neg_pages_in.empty()) {
+    impl_->release_pages_internal(host_neg_pages_in);
+  }
+}
+
+void Qwen4PrefixCache::cancel_promote_host_pages(
+    const std::vector<int32_t> &gpu_phys_in) {
+  if (!initialized_)
+    return;
+  (void)wait_promote_done(nullptr);
+  impl_->active_bg_promote = false;
+  if (!gpu_phys_in.empty()) {
+    impl_->release_pages_internal(gpu_phys_in);
+  }
+}
+
 void Qwen4PrefixCache::release_pages(const std::vector<int32_t> &phys_pages) {
   if (!initialized_)
     return;
@@ -2707,6 +2904,7 @@ void Qwen4PrefixCache::synchronize_async_transfers() {
   if (impl_->pending_restore.active) {
     (void)finalize_async_restore(impl_->pending_restore.entry_id);
   }
+  impl_->active_bg_promote = false;
   impl_->sync_all_streams();
 }
 

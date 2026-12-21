@@ -111,6 +111,7 @@ struct RankSeqSlot {
   FullAttnCacheSlot mtp_kv;                       // shared KV + per-slot ring
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf; // 30 layers x max_W
   int32_t *d_page_table = nullptr;                // [max_logical_pages]
+  uint32_t *d_page_hit_counts = nullptr;          // Rank 0 [max_logical_pages]
   bool has_host_pages = false;
 };
 
@@ -145,8 +146,11 @@ struct RankRuntime {
   std::vector<FullAttnCacheSlot> attn_kv;
   FullAttnCacheSlot mtp_kv;
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf;
-  int32_t *page_table = nullptr; // alias to active slot's d_page_table
+  int32_t *page_table = nullptr;       // alias to active slot's d_page_table
+  uint32_t *page_hit_counts = nullptr; // alias to active slot's hit counts
   bool active_has_host_pages = false;
+  bool enable_sparse_suffix_prefill = true;
+  bool enable_sparse_hot_promotion = true;
 
   // Per-layer Host UVA KV slab base pointers & page stride (bound once after
   // PrefixCache init; attached to PagedInt8KvCache view iff slot has cold
@@ -174,6 +178,7 @@ struct RankRuntime {
     mtp_kv = sl.mtp_kv;
     gdn_verify_buf = sl.gdn_verify_buf;
     page_table = sl.d_page_table;
+    page_hit_counts = sl.d_page_hit_counts;
     active_has_host_pages = sl.has_host_pages;
   }
 
@@ -246,6 +251,7 @@ struct RankRuntime {
   PinnedHostBuffer<int32_t> h_top_k_pin;      // [kMaxBatchSlots]
   PinnedHostBuffer<int32_t> h_kv_lens_pin;    // [kMaxBatchSlots]
   PinnedHostBuffer<int32_t> h_page_table_pin; // [num_slots * max_logical_pages]
+  PinnedHostBuffer<uint32_t> h_page_hits_pin; // Rank 0 [max_logical_pages]
   int32_t max_logical_pages = 0;
 
   // Per-rank hardware events for async layer-wise Tier-2 Host restore.
@@ -259,6 +265,9 @@ struct RankRuntime {
   kernels::sm86::SparseAttnConfig attn_cfg;
 
   CudaStream stream;
+  CudaStream prefill_prefetch_stream;
+  std::array<CudaEvent, 2> prefill_gather_evts;
+  std::array<CudaEvent, 2> prefill_mma_evts;
   // Optional external DFlash2 parallel draft runtime.
   DFlash2RankRuntime dflash2;
   CudaGraphPool graph_pool;

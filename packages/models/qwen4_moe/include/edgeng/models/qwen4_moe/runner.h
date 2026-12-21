@@ -83,6 +83,10 @@ struct Qwen4EngineConfig {
   bool enable_adaptive_direct_uva_prefix = true;
   float prefix_promote_max_pool_fraction = 0.50f;
   int32_t prefix_promote_min_suffix_tokens = 128;
+  bool enable_sparse_suffix_prefill = true;
+  bool enable_sparse_hot_promotion = true;
+  int32_t sparse_promote_interval_steps = 8;
+  int32_t sparse_promote_max_pages = 32;
   bool prefault_host_tables = true;
   int32_t mtp_pos_offset = 0;
   ParallelPlan parallel_plan; // Empty => Qwen4ParallelPlanner auto-plan
@@ -308,7 +312,9 @@ private:
     std::array<int32_t, 2> ple_ctx = {248044, 248044};
     std::vector<int32_t> active_tokens;
     std::vector<PrefixImageSig> active_img_sigs;
-    std::vector<int32_t> page_table; // logical page -> unified physical page
+    std::vector<int32_t> page_table;    // logical page -> unified physical page
+    std::vector<uint32_t> page_hotness; // EMA sparse indexer hit score per lp
+    int32_t decode_steps_since_hot_sync = 0;
     PendingPrefillState pending_prefill;
   };
 
@@ -330,6 +336,22 @@ private:
     }
   };
 
+  struct PendingHotPromote {
+    bool active = false;
+    std::vector<int32_t> slots;
+    std::vector<int32_t> lps;
+    std::vector<int32_t> neg_host_pages;
+    std::vector<int32_t> gpu_phys;
+
+    void clear() {
+      active = false;
+      slots.clear();
+      lps.clear();
+      neg_host_pages.clear();
+      gpu_phys.clear();
+    }
+  };
+
   Status prefill_chunks_impl(
       const int32_t *token_ids, const uint16_t *override_embeds_bf16,
       const int32_t *pos_ids_3xT, int32_t num_tokens, float temperature,
@@ -340,6 +362,10 @@ private:
 
   Status poll_and_commit_pending_offload(bool force_wait);
   void cancel_pending_offload_for_slot(int32_t slot_id);
+  Status poll_and_commit_pending_promote(bool force_wait);
+  void cancel_pending_promote_for_slot(int32_t slot_id);
+  Status sync_sparse_hotness_and_maybe_promote(const int32_t *slot_ids,
+                                               int32_t B);
   Status maybe_start_proactive_offload(int32_t prefer_slot_id);
   Status ensure_slot_pages(int32_t slot_id, int32_t needed_pages);
   Status upload_slot_page_table_range(int32_t slot_id, int32_t start_lp,
@@ -352,6 +378,10 @@ private:
   DFlash2Config dflash_cfg_;
   std::vector<HostSeqSlot> slots_;
   PendingActiveOffload pending_offload_;
+  PendingHotPromote pending_promote_;
+  bool hot_hits_pending_ = false;
+  std::vector<int32_t> hot_hits_slots_;
+  std::vector<size_t> hot_hits_pages_;
   bool has_mtp_ = false;
   bool has_builtin_mtp_ = false;
   bool use_dflash2_ = false;

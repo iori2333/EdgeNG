@@ -60,6 +60,14 @@ void print_usage(const char *prog) {
       "  --direct-uva-prefix     Keep all Tier-2 Host prefix hits in Host UVA\n"
       "  --no-adaptive-prefix    Disable adaptive partial Direct-UVA on Host "
       "hits\n"
+      "  --no-sparse-suffix      Disable sparse suffix prefill for long "
+      "prefix hits\n"
+      "  --no-sparse-promote     Disable background sparse hot-page H2D "
+      "promotion\n"
+      "  --sparse-promote-int N  Steps between sparse hotness sync (default: "
+      "8)\n"
+      "  --sparse-promote-max N  Max pages per sparse promote batch (default: "
+      "32)\n"
       "  --no-prefix-cache       Disable prefix cache snapshots\n"
       "  --profile-steps <N>     Steps to measure in --decode-profile "
       "(default: 20)\n"
@@ -161,6 +169,14 @@ int main(int argc, char **argv) {
       cfg.prefer_direct_uva_prefix_hit = true;
     } else if (arg == "--no-adaptive-prefix") {
       cfg.enable_adaptive_direct_uva_prefix = false;
+    } else if (arg == "--no-sparse-suffix") {
+      cfg.enable_sparse_suffix_prefill = false;
+    } else if (arg == "--no-sparse-promote") {
+      cfg.enable_sparse_hot_promotion = false;
+    } else if (arg == "--sparse-promote-int" && i + 1 < argc) {
+      cfg.sparse_promote_interval_steps = std::max(1, std::stoi(argv[++i]));
+    } else if (arg == "--sparse-promote-max" && i + 1 < argc) {
+      cfg.sparse_promote_max_pages = std::clamp(std::stoi(argv[++i]), 1, 64);
     } else if (arg == "--no-prefix-cache") {
       cfg.enable_prefix_cache = false;
     } else if (arg == "--profile-steps" && i + 1 < argc) {
@@ -640,16 +656,19 @@ int main(int argc, char **argv) {
             ? (static_cast<double>(prof_B * prompt_ids.size()) * 1000.0 /
                prefill_ms_sum)
             : 0.0;
+    const auto pc_prof = engine.prefix_cache_stats();
     std::printf("[DecodeProfile %s] ctx=%zu B=%d K=%d (T=%d) | Prefill=%.0f ms "
                 "(%.0f tok/s) | KV=%d GPU+%d Host "
-                "(%.1f%% Cold) | %d steps in %.2f ms "
+                "(%.1f%% Cold, prom=%llu) | %d steps in %.2f ms "
                 "(avg=%.2f p50=%.2f p95=%.2f max=%.2f ms) | agg=%.1f tok/s | "
                 "per_req=%.1f tok/s (TPOT=%.2f ms) | "
                 "tok/step=%.2f (acc=%.1f%%)\n",
                 decode_profile.c_str(), prompt_ids.size(), prof_B, prof_K,
                 prof_B * (prof_K + 1), prefill_ms_sum, prefill_tps, sum_gpu_pg,
-                sum_host_pg, cold_pct, kSteps, wall_ms, ms_step, p50_ms, p95_ms,
-                max_ms, agg_tps, agg_tps / prof_B, 1000.0 / (agg_tps / prof_B),
+                sum_host_pg, cold_pct,
+                static_cast<unsigned long long>(pc_prof.sparse_promote_pages),
+                kSteps, wall_ms, ms_step, p50_ms, p95_ms, max_ms, agg_tps,
+                agg_tps / prof_B, 1000.0 / (agg_tps / prof_B),
                 static_cast<double>(tot_toks) / kSteps,
                 tot_prop ? (100.0 * tot_acc / tot_prop) : 0.0);
     if (emit_ids) {

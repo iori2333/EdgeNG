@@ -2053,6 +2053,94 @@ bool test_hybrid_uva_offload_and_direct_hit(std::mt19937 &rng) {
     cache.release_pages(rel);
   }
 
+  // 4b. Background Copy-Engine sparse hot-page promotion + cancel:
+  //     Re-offload 2 active GPU pages to Host UVA, promote them asynchronously
+  //     via `begin_promote_host_pages_async`, verify bit-exact K/V/k_comp on
+  //     the promoted GPU slots + Host unpin, and test cancel path.
+  std::vector<int32_t> prom_src_gp;
+  bool ok_promote = cache.allocate_pages(2, prom_src_gp).is_ok();
+  for (int p = 0; p < 2 && ok_promote; ++p) {
+    const int32_t pp = prom_src_gp[static_cast<size_t>(p)];
+    for (int l = 0; l < kNumAttn; ++l) {
+      cudaMemcpy(shared_k[l] + static_cast<size_t>(pp) * kv_page_elems,
+                 ref_k[p].data(), kv_page_elems, cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_v[l] + static_cast<size_t>(pp) * kv_page_elems,
+                 ref_v[p].data(), kv_page_elems, cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_ks[l] + static_cast<size_t>(pp) * kHkv * 16,
+                 ref_ks[p].data(), kHkv * 16 * sizeof(float),
+                 cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_vs[l] + static_cast<size_t>(pp) * kHkv * 16,
+                 ref_vs[p].data(), kHkv * 16 * sizeof(float),
+                 cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_k_comp_i8[l] + static_cast<size_t>(pp) * 4 * 128,
+                 ref_kc[p].data(), 4 * 128, cudaMemcpyHostToDevice);
+      cudaMemcpy(shared_k_comp_sc[l] + static_cast<size_t>(pp) * 4,
+                 ref_kcs[p].data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
+    }
+  }
+  cudaDeviceSynchronize();
+  std::vector<int32_t> prom_neg;
+  ok_promote &=
+      cache.offload_active_pages(prom_src_gp, {cmp_stream}, prom_neg).is_ok();
+  cudaStreamSynchronize(cmp_stream);
+  // Clobber freed GPU slots to ensure promoted data comes strictly from Host.
+  for (int32_t pp : prom_src_gp) {
+    for (int l = 0; l < kNumAttn; ++l) {
+      cudaMemset(shared_k[l] + static_cast<size_t>(pp) * kv_page_elems, 0x5A,
+                 kv_page_elems);
+      cudaMemset(shared_k_comp_i8[l] + static_cast<size_t>(pp) * 4 * 128, 0x5A,
+                 4 * 128);
+    }
+  }
+  cudaDeviceSynchronize();
+  // First test cancel path on prom_neg[0]: must restore available GPU pages.
+  const int32_t avail_before_prom = cache.available_gpu_pages();
+  std::vector<int32_t> cancel_prom_gp;
+  ok_promote &=
+      cache.begin_promote_host_pages_async({prom_neg[0]}, cancel_prom_gp)
+          .is_ok();
+  cache.cancel_promote_host_pages(cancel_prom_gp);
+  ok_promote &= (cache.available_gpu_pages() == avail_before_prom);
+
+  // Now promote both pages + duplicate reference to test shared refcounting!
+  std::vector<int32_t> prom_req = {prom_neg[0], prom_neg[1], prom_neg[0]};
+  std::vector<int32_t> prom_dst_gp;
+  const uint64_t prom_stat_before = cache.stats().sparse_promote_pages;
+  ok_promote &=
+      cache.begin_promote_host_pages_async(prom_req, prom_dst_gp).is_ok();
+  ok_promote &= (prom_dst_gp.size() == 3 && prom_dst_gp[0] == prom_dst_gp[2] &&
+                 prom_dst_gp[0] != prom_dst_gp[1]);
+  ok_promote &= cache.wait_promote_done(nullptr).is_ok();
+  ok_promote &= cache.is_promote_ready();
+  // Complete unpins only the 2 distinct active Host pins (not the extra dup).
+  cache.complete_promote_host_pages(prom_neg);
+  ok_promote &= (cache.stats().sparse_promote_pages >= prom_stat_before + 2);
+  for (int p = 0; p < 2 && ok_promote; ++p) {
+    const int32_t gp = prom_dst_gp[static_cast<size_t>(p)];
+    std::vector<int8_t> got_k(kv_page_elems), got_v(kv_page_elems),
+        got_kc(4 * 128);
+    std::vector<float> got_kcs(4);
+    for (int l = 0; l < kNumAttn; ++l) {
+      cudaMemcpy(got_k.data(),
+                 shared_k[l] + static_cast<size_t>(gp) * kv_page_elems,
+                 kv_page_elems, cudaMemcpyDeviceToHost);
+      cudaMemcpy(got_v.data(),
+                 shared_v[l] + static_cast<size_t>(gp) * kv_page_elems,
+                 kv_page_elems, cudaMemcpyDeviceToHost);
+      cudaMemcpy(got_kc.data(),
+                 shared_k_comp_i8[l] + static_cast<size_t>(gp) * 4 * 128,
+                 4 * 128, cudaMemcpyDeviceToHost);
+      cudaMemcpy(got_kcs.data(),
+                 shared_k_comp_sc[l] + static_cast<size_t>(gp) * 4,
+                 4 * sizeof(float), cudaMemcpyDeviceToHost);
+      if (got_k != ref_k[p] || got_v != ref_v[p] || got_kc != ref_kc[p] ||
+          got_kcs != ref_kcs[p]) {
+        ok_promote = false;
+      }
+    }
+  }
+  cache.release_pages(prom_dst_gp);
+
   // 5. Proactive non-blocking async offload + cancel + Host eviction cascade
   //    cleanup of orphaned (zombie) PrefixEntry snapshots!
   //    First flush GPU so the saved entry relies solely on Host pages.
@@ -2115,12 +2203,12 @@ bool test_hybrid_uva_offload_and_direct_hit(std::mt19937 &rng) {
 
   std::printf("[Test 10] Hybrid UVA Offload & Direct-UVA Hit "
               "(offload=%d mirror=%d slab=%d save=%d direct=%d adaptive=%d "
-              "async=%d cascade=%d clean=%d)\n",
+              "promote=%d async=%d cascade=%d clean=%d)\n",
               ok_offload, ok_mirror, ok_uva_slab, ok_save, ok_direct,
-              ok_adaptive, ok_async, ok_cascade, ok_clean);
+              ok_adaptive, ok_promote, ok_async, ok_cascade, ok_clean);
   cleanup();
   return ok_offload && ok_mirror && ok_uva_slab && ok_save && ok_direct &&
-         ok_adaptive && ok_async && ok_cascade && ok_clean;
+         ok_adaptive && ok_promote && ok_async && ok_cascade && ok_clean;
 }
 
 } // namespace

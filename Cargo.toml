@@ -23,13 +23,27 @@ name = "edgeng"
 path = "bin/edgeng.rs"
 
 [features]
-default = ["model-qwen4-moe"]
+# Default build: Qwen4-MoE + sm_86 CUDA kernels + dual-GPU PCIe communicator.
+# Customize models, target CUDA SM architectures (combinable for fatbins), and
+# comm backends via `--no-default-features --features <list>`.
+default = ["model-qwen4-moe", "sm86", "comm-pcie-dual"]
+
+# L3 Model packages (combinable; forward SM/comm features via weak deps `?/`)
 model-qwen4-moe = ["dep:edgeng-model-qwen4"]
 
+# L4 CUDA SM target architectures for consumer GPUs (combinable, e.g.
+# `sm86,sm89`; also overridable via `EDGENG_CUDA_ARCHS="86;89"`)
+sm86 = ["edgeng-core-ffi/sm86", "edgeng-model-qwen4?/sm86"]
+sm89 = ["edgeng-core-ffi/sm89", "edgeng-model-qwen4?/sm89"]
+sm120 = ["edgeng-core-ffi/sm120", "edgeng-model-qwen4?/sm120"]
+
+# L4 Communication backends
+comm-pcie-dual = ["edgeng-model-qwen4?/comm-pcie-dual"]
+
 [dependencies]
-edgeng-core-ffi = { path = "packages/serve/ffi" }
+edgeng-core-ffi = { path = "packages/serve/ffi", default-features = false }
 edgeng-serve = { path = "packages/serve" }
-edgeng-model-qwen4 = { path = "packages/models/qwen4_moe/rust", optional = true }
+edgeng-model-qwen4 = { path = "packages/models/qwen4_moe/rust", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3

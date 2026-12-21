@@ -38,6 +38,25 @@ pub fn run_cli_from_args(raw_argv: &[String]) -> i32 {
         print_root_help();
         return 0;
     }
+    if raw_argv[0] == "-V" || raw_argv[0] == "--version" {
+        let models = crate::codec::list_codec_plugins();
+        let models_str = if models.is_empty() {
+            "none".to_string()
+        } else {
+            models.join(",")
+        };
+        let cuda_archs = option_env!("EDGENG_COMPILED_CUDA_ARCHS")
+            .unwrap_or("86")
+            .split(';')
+            .map(|s| format!("sm_{s}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "edgeng {} (models: {models_str}; cuda_archs: {cuda_archs})",
+            env!("CARGO_PKG_VERSION")
+        );
+        return 0;
+    }
 
     let cmd = raw_argv[0].as_str();
     let (sub_cmd, sub_argv): (&str, &[String]) = match cmd {

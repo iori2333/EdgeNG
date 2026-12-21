@@ -3,8 +3,14 @@ name = "edgeng-core-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Model-agnostic cxx bridge to EdgeNG C++20 AsyncServingEngine (libedgeng_core.so)"
+description = "Model-agnostic cxx bridge to EdgeNG C++20 AsyncServingEngine"
 links = "edgeng_core"
+
+[features]
+default = ["sm86"]
+sm86 = []
+sm89 = []
+sm120 = []
 
 [dependencies]
 cxx = "1.0"

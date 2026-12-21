@@ -75,10 +75,22 @@ Measured on `2 x RTX 3080 20GB` (`sm_86`, PCIe 4.0 x8 without P2P, 62.3 GiB Host
 ### 1. Build Single-Binary `edgeng` (Unified Cargo Entrypoint)
 
 ```bash
+# Default build: model-qwen4-moe + sm86 + comm-pcie-dual
 cargo build --release
+
+# Customize target consumer GPU SM architecture (sm86 / sm89 / sm120) and models:
+cargo build --release --no-default-features --features model-qwen4-moe,sm89,comm-pcie-dual
+cargo build --release --no-default-features --features model-qwen4-moe,sm120,comm-pcie-dual
+
+# Multi-SM fatbin (e.g., sm_86 + sm_89) or model-free core binary:
+cargo build --release --no-default-features --features model-qwen4-moe,sm86,sm89,comm-pcie-dual
+cargo build --release --no-default-features --features sm86
+
+# Inspect models and CUDA SM archs compiled into the binary:
+./target/release/edgeng --version
 ```
 
-Cargo drives CMake + Ninja under the hood to compile the static C++/CUDA libraries (`libedgeng_core.a`, `libedgeng_comm_pcie.a`, `libedgeng_kernels_sm86.a`, `libedgeng_model_qwen4_moe.a`) and links everything into a single self-contained binary at `target/release/edgeng` (zero `libedgeng_*.so` runtime dependencies; override CUDA target archs via `EDGENG_CUDA_ARCHS=86`).
+Cargo drives CMake + Ninja under the hood to compile the selected static C++/CUDA libraries (`libedgeng_core.a`, `libedgeng_comm_*.a`, `libedgeng_kernels_*.a`, `libedgeng_model_*.a`) and links everything into a single self-contained binary at `target/release/edgeng` with zero `libedgeng_*.so` runtime dependencies. (`EDGENG_CUDA_ARCHS` can also override SM targets directly if needed.)
 
 For C++/CUDA kernel microbenchmarks, unit tests, and `clang-format` targets, CMake presets remain available directly:
 

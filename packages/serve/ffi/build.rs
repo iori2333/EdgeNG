@@ -98,8 +98,31 @@ fn has_ninja() -> bool {
         .unwrap_or(false)
 }
 
-fn build_static_core(repo_root: &Path) -> PathBuf {
-    let cuda_archs = env::var("EDGENG_CUDA_ARCHS").unwrap_or_else(|_| "86".to_string());
+fn resolve_cuda_archs() -> String {
+    if let Ok(explicit) = env::var("EDGENG_CUDA_ARCHS") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let mut archs: Vec<&str> = Vec::new();
+    for (env_key, sm) in [
+        ("CARGO_FEATURE_SM86", "86"),
+        ("CARGO_FEATURE_SM89", "89"),
+        ("CARGO_FEATURE_SM120", "120"),
+    ] {
+        if env::var_os(env_key).is_some() {
+            archs.push(sm);
+        }
+    }
+    if archs.is_empty() {
+        "86".to_string()
+    } else {
+        archs.join(";")
+    }
+}
+
+fn build_static_core(repo_root: &Path, cuda_archs: &str) -> PathBuf {
     let cmake_build_type =
         env::var("EDGENG_CMAKE_BUILD_TYPE").unwrap_or_else(|_| "Release".to_string());
     let arch_slug = cuda_archs.replace(';', "_");
@@ -156,7 +179,8 @@ fn main() {
         .to_path_buf();
     let core_include_dir = repo_root.join("packages/core/include");
 
-    let core_lib_dir = build_static_core(&repo_root);
+    let cuda_archs = resolve_cuda_archs();
+    let core_lib_dir = build_static_core(&repo_root, &cuda_archs);
     let cuda_inc = find_cuda_include_dir();
     let cuda_lib = find_cuda_lib_dir().expect("CUDA lib64 directory containing libcudart.so not found");
 
@@ -176,6 +200,7 @@ fn main() {
     build.compile("edgeng_core_ffi");
 
     println!("cargo:cuda_lib_dir={}", cuda_lib.display());
+    println!("cargo:cuda_archs={cuda_archs}");
     println!("cargo:rustc-link-search=native={}", core_lib_dir.display());
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     println!("cargo:rustc-link-lib=static:-bundle=edgeng_core");

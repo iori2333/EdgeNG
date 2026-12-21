@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/common/host_utils.h"
 #include "edgeng/io/safetensors.h"
 #include "edgeng/memory/arena.h"
 #include "edgeng/memory/state_pool.h"
@@ -224,7 +225,12 @@ void test_cuda_graph_pool_while(int device_id) {
 
   edgeng::CudaGraphPool gpool;
   gpool.set_device(device_id);
-  const edgeng::GraphKey key{edgeng::StepKind::MtpDraft, 1, 1, 0};
+  const edgeng::GraphKey key{.kind = edgeng::StepKind::MtpDraft,
+                             .tag = 1,
+                             .batch_size = 1,
+                             .num_tokens = 1,
+                             .sub_id = 0,
+                             .variant_id = 0};
 
   auto st = gpool.capture_while(
       key, stream.get(),
@@ -821,6 +827,54 @@ void test_async_serving_engine() {
 
 } // namespace
 
+void test_raii_and_host_utils(int device_id) {
+  using namespace edgeng;
+
+  // DeviceBuffer<T> move-only RAII + zeroed allocation.
+  DeviceBuffer<int32_t> dbuf;
+  check(dbuf.allocate_zeroed(device_id, 64).is_ok(), "DeviceBuffer alloc");
+  check(static_cast<bool>(dbuf) && dbuf.size() == 64 && dbuf.bytes() == 256,
+        "DeviceBuffer size");
+  DeviceBuffer<int32_t> dbuf_moved = std::move(dbuf);
+  check(!dbuf && static_cast<bool>(dbuf_moved) && dbuf_moved.size() == 64,
+        "DeviceBuffer move");
+
+  // PinnedHostBuffer<T> mapped UVA device pointer + move semantics.
+  PinnedHostBuffer<uint32_t> pbuf;
+  check(pbuf.allocate(32, cudaHostAllocMapped | cudaHostAllocPortable).is_ok(),
+        "PinnedHostBuffer alloc");
+  pbuf[0] = 0x12345678u;
+  uint32_t *dev_p = nullptr;
+  check(pbuf.device_ptr(device_id, dev_p).is_ok() && dev_p != nullptr,
+        "PinnedHostBuffer device_ptr");
+  PinnedHostBuffer<uint32_t> pbuf_moved = std::move(pbuf);
+  check(!pbuf && pbuf_moved[0] == 0x12345678u, "PinnedHostBuffer move");
+
+  // StaticArena typed alloc<T> + host_utils helpers.
+  StaticArena arena;
+  check(arena.init(device_id, 1024 * 1024).is_ok(), "arena init");
+  float *fp = arena.alloc<float>(128);
+  check(fp != nullptr && (reinterpret_cast<uintptr_t>(fp) % 256) == 0,
+        "StaticArena::alloc<T>");
+  check(align_up(13, 256) == 256 && align_up(512, 256) == 512, "align_up");
+  check(bf16_bits_to_f32(0x3F80u) == 1.0f, "bf16_bits_to_f32");
+  const HostMemInfo hmem = probe_host_mem_info();
+  check(hmem.total_bytes > 0, "probe_host_mem_info");
+
+  // EDGENG_TRY + ErrorCode constructors.
+  auto try_helper = [](bool fail) -> Status {
+    EDGENG_TRY(fail ? Status::invalid_arg("bad") : Status::ok());
+    return Status::ok();
+  };
+  check(try_helper(false).is_ok() && !try_helper(true).is_ok() &&
+            try_helper(true).code ==
+                static_cast<int>(ErrorCode::InvalidArgument),
+        "EDGENG_TRY + ErrorCode");
+
+  std::printf("[PASS] Core RAII (DeviceBuffer, PinnedHostBuffer, Arena::alloc, "
+              "EDGENG_TRY)\n");
+}
+
 void test_parallel_spi(const std::vector<int> &device_ids) {
   using namespace edgeng;
 
@@ -1036,6 +1090,7 @@ int main() {
   test_cuda_graph_pool_while(devs[0].device_id);
   test_scheduler_and_mtp(devs[0].device_id);
   test_async_serving_engine();
+  test_raii_and_host_utils(devs[0].device_id);
   test_parallel_spi(ids);
 
   std::printf("test_core ALL PASSED\n");

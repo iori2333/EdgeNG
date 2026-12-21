@@ -65,6 +65,16 @@ inline constexpr const char *dtype_name(DType dt) {
   }
 }
 
+enum class ErrorCode : int32_t {
+  Ok = 0,
+  InvalidArgument = -1,
+  OutOfMemory = -2,
+  IoError = -3,
+  CudaError = -4,
+  Unsupported = -5,
+  Internal = -6,
+};
+
 struct Status {
   int code = 0;
   std::string message;
@@ -73,10 +83,36 @@ struct Status {
   static Status error(int c, std::string msg) {
     return Status{c == 0 ? -1 : c, std::move(msg)};
   }
+  static Status error(ErrorCode ec, std::string msg) {
+    return error(static_cast<int>(ec), std::move(msg));
+  }
+  static Status invalid_arg(std::string msg) {
+    return error(ErrorCode::InvalidArgument, std::move(msg));
+  }
+  static Status oom(std::string msg) {
+    return error(ErrorCode::OutOfMemory, std::move(msg));
+  }
+  static Status io_error(std::string msg) {
+    return error(ErrorCode::IoError, std::move(msg));
+  }
+  static Status unsupported(std::string msg) {
+    return error(ErrorCode::Unsupported, std::move(msg));
+  }
+  static Status internal(std::string msg) {
+    return error(ErrorCode::Internal, std::move(msg));
+  }
 
   bool is_ok() const { return code == 0; }
   explicit operator bool() const { return is_ok(); }
 };
+
+#define EDGENG_TRY(expr)                                                       \
+  do {                                                                         \
+    ::edgeng::Status edgeng_st__ = (expr);                                     \
+    if (!edgeng_st__.is_ok()) {                                                \
+      return edgeng_st__;                                                      \
+    }                                                                          \
+  } while (0)
 
 struct DeviceInfo {
   int device_id = -1;

@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/common/host_utils.h"
 #include "edgeng/io/safetensors.h"
 
 namespace edgeng {
@@ -58,28 +59,6 @@ bool split_ints(const std::string &s, char delim, std::vector<int32_t> &out) {
     out.push_back(v);
   }
   return !out.empty();
-}
-
-void probe_host_meminfo(size_t &total_bytes, size_t &avail_bytes) {
-  total_bytes = 0;
-  avail_bytes = 0;
-  std::ifstream f("/proc/meminfo");
-  if (!f.is_open())
-    return;
-  std::string line;
-  while (std::getline(f, line)) {
-    if (line.rfind("MemTotal:", 0) == 0) {
-      std::istringstream iss(line.substr(9));
-      size_t kb = 0;
-      if (iss >> kb)
-        total_bytes = kb * 1024ULL;
-    } else if (line.rfind("MemAvailable:", 0) == 0) {
-      std::istringstream iss(line.substr(13));
-      size_t kb = 0;
-      if (iss >> kb)
-        avail_bytes = kb * 1024ULL;
-    }
-  }
 }
 
 Status parse_int_array_json(const JsonValue &arr, const std::string &field,
@@ -274,7 +253,9 @@ Status DeviceMesh::probe(const std::vector<int> &device_ids, DeviceMesh &out) {
     }
   }
 
-  probe_host_meminfo(out.host_ram_total_bytes, out.host_ram_avail_bytes);
+  const HostMemInfo hmem = probe_host_mem_info();
+  out.host_ram_total_bytes = hmem.total_bytes;
+  out.host_ram_avail_bytes = hmem.avail_bytes;
   return Status::ok();
 }
 

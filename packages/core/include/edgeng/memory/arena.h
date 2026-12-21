@@ -22,6 +22,12 @@ public:
   void release();
 
   void *allocate(size_t bytes, size_t alignment = kDefaultAlignment);
+
+  template <typename T>
+  T *alloc(size_t count, size_t alignment = kDefaultAlignment) {
+    return static_cast<T *>(allocate(count * sizeof(T), alignment));
+  }
+
   void reset();
 
   size_t mark() const { return offset_; }

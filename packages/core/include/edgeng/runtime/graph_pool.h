@@ -10,24 +10,27 @@
 
 namespace edgeng {
 
-// Lookup key for bucketed whole-step CUDA Graphs.
+// Strongly-typed lookup key for bucketed whole-step CUDA Graphs.
+// `tag` is a model-defined category ID (keeping core model-agnostic while
+// eliminating magic integer offsets in `batch_size`).
 struct GraphKey {
   StepKind kind = StepKind::DecodeVerify;
+  uint16_t tag = 0;
   int32_t batch_size = 1;
   int32_t num_tokens = 1;
-  int32_t variant_id = 0; // E.g. dense vs sparse, or sub-mode selector.
+  int32_t sub_id = 0;
+  uint32_t variant_id = 0;
 
-  bool operator==(const GraphKey &o) const {
-    return kind == o.kind && batch_size == o.batch_size &&
-           num_tokens == o.num_tokens && variant_id == o.variant_id;
-  }
+  bool operator==(const GraphKey &) const = default;
 };
 
 struct GraphKeyHash {
   size_t operator()(const GraphKey &k) const noexcept {
     uint64_t h = static_cast<uint64_t>(k.kind);
+    h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.tag);
     h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.batch_size);
     h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.num_tokens);
+    h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.sub_id);
     h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.variant_id);
     return static_cast<size_t>(h);
   }

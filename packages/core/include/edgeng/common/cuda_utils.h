@@ -97,8 +97,17 @@ public:
     }
   }
 
-  cudaStream_t get() const { return stream_; }
-  int device_id() const { return device_id_; }
+  cudaStream_t get() const noexcept { return stream_; }
+  int device_id() const noexcept { return device_id_; }
+  explicit operator bool() const noexcept { return stream_ != nullptr; }
+
+  Status synchronize() const {
+    if (stream_ == nullptr)
+      return Status::ok();
+    CudaDeviceGuard guard(device_id_);
+    EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return Status::ok();
+  }
 
 private:
   int device_id_ = -1;
@@ -147,11 +156,165 @@ public:
     }
   }
 
-  cudaEvent_t get() const { return event_; }
+  cudaEvent_t get() const noexcept { return event_; }
+  int device_id() const noexcept { return device_id_; }
+  explicit operator bool() const noexcept { return event_ != nullptr; }
 
 private:
   int device_id_ = -1;
   cudaEvent_t event_ = nullptr;
+};
+
+// Move-only RAII owner for a device-side `cudaMalloc` allocation.
+template <typename T> class DeviceBuffer {
+public:
+  DeviceBuffer() = default;
+  ~DeviceBuffer() { reset(); }
+
+  DeviceBuffer(const DeviceBuffer &) = delete;
+  DeviceBuffer &operator=(const DeviceBuffer &) = delete;
+
+  DeviceBuffer(DeviceBuffer &&other) noexcept
+      : device_id_(other.device_id_), ptr_(other.ptr_), count_(other.count_) {
+    other.device_id_ = -1;
+    other.ptr_ = nullptr;
+    other.count_ = 0;
+  }
+
+  DeviceBuffer &operator=(DeviceBuffer &&other) noexcept {
+    if (this != &other) {
+      reset();
+      device_id_ = other.device_id_;
+      ptr_ = other.ptr_;
+      count_ = other.count_;
+      other.device_id_ = -1;
+      other.ptr_ = nullptr;
+      other.count_ = 0;
+    }
+    return *this;
+  }
+
+  Status allocate(int device_id, size_t count) {
+    reset();
+    if (count == 0) {
+      device_id_ = device_id;
+      return Status::ok();
+    }
+    CudaDeviceGuard guard(device_id);
+    T *raw = nullptr;
+    EDGENG_CUDA_CHECK(cudaMalloc(&raw, count * sizeof(T)));
+    device_id_ = device_id;
+    ptr_ = raw;
+    count_ = count;
+    return Status::ok();
+  }
+
+  Status allocate_zeroed(int device_id, size_t count,
+                         cudaStream_t stream = nullptr) {
+    EDGENG_TRY(allocate(device_id, count));
+    if (ptr_ != nullptr) {
+      CudaDeviceGuard guard(device_id_);
+      if (stream != nullptr) {
+        EDGENG_CUDA_CHECK(cudaMemsetAsync(ptr_, 0, bytes(), stream));
+      } else {
+        EDGENG_CUDA_CHECK(cudaMemset(ptr_, 0, bytes()));
+      }
+    }
+    return Status::ok();
+  }
+
+  void reset() noexcept {
+    if (ptr_ != nullptr) {
+      CudaDeviceGuard guard(device_id_);
+      cudaFree(ptr_);
+      ptr_ = nullptr;
+      count_ = 0;
+      device_id_ = -1;
+    }
+  }
+
+  T *data() noexcept { return ptr_; }
+  const T *data() const noexcept { return ptr_; }
+  size_t size() const noexcept { return count_; }
+  size_t bytes() const noexcept { return count_ * sizeof(T); }
+  bool empty() const noexcept { return count_ == 0; }
+  int device_id() const noexcept { return device_id_; }
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+  int device_id_ = -1;
+  T *ptr_ = nullptr;
+  size_t count_ = 0;
+};
+
+// Move-only RAII owner for a pinned/mapped `cudaHostAlloc` buffer.
+template <typename T> class PinnedHostBuffer {
+public:
+  PinnedHostBuffer() = default;
+  ~PinnedHostBuffer() { reset(); }
+
+  PinnedHostBuffer(const PinnedHostBuffer &) = delete;
+  PinnedHostBuffer &operator=(const PinnedHostBuffer &) = delete;
+
+  PinnedHostBuffer(PinnedHostBuffer &&other) noexcept
+      : ptr_(other.ptr_), count_(other.count_) {
+    other.ptr_ = nullptr;
+    other.count_ = 0;
+  }
+
+  PinnedHostBuffer &operator=(PinnedHostBuffer &&other) noexcept {
+    if (this != &other) {
+      reset();
+      ptr_ = other.ptr_;
+      count_ = other.count_;
+      other.ptr_ = nullptr;
+      other.count_ = 0;
+    }
+    return *this;
+  }
+
+  Status allocate(size_t count, unsigned int flags = cudaHostAllocDefault) {
+    reset();
+    if (count == 0)
+      return Status::ok();
+    T *raw = nullptr;
+    EDGENG_CUDA_CHECK(cudaHostAlloc(&raw, count * sizeof(T), flags));
+    ptr_ = raw;
+    count_ = count;
+    return Status::ok();
+  }
+
+  template <typename U = T>
+  Status device_ptr(int device_id, U *&out_dev_ptr) const {
+    out_dev_ptr = nullptr;
+    if (ptr_ == nullptr)
+      return Status::ok();
+    CudaDeviceGuard guard(device_id);
+    EDGENG_CUDA_CHECK(cudaHostGetDevicePointer(
+        reinterpret_cast<void **>(&out_dev_ptr), static_cast<void *>(ptr_), 0));
+    return Status::ok();
+  }
+
+  void reset() noexcept {
+    if (ptr_ != nullptr) {
+      cudaFreeHost(ptr_);
+      ptr_ = nullptr;
+      count_ = 0;
+    }
+  }
+
+  T *data() noexcept { return ptr_; }
+  const T *data() const noexcept { return ptr_; }
+  T &operator[](size_t i) noexcept { return ptr_[i]; }
+  const T &operator[](size_t i) const noexcept { return ptr_[i]; }
+  size_t size() const noexcept { return count_; }
+  size_t bytes() const noexcept { return count_ * sizeof(T); }
+  bool empty() const noexcept { return count_ == 0; }
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+  T *ptr_ = nullptr;
+  size_t count_ = 0;
 };
 
 Status probe_devices(std::vector<DeviceInfo> &out_devices);

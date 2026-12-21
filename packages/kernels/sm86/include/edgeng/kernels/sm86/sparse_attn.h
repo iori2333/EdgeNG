@@ -73,6 +73,18 @@ struct SparseAttnWorkspace {
   uint32_t *idx_scratch =
       nullptr; // Optional [max_T * 272] zero-init scratch for multi-SM Top-K
   int32_t max_comp_blocks = 0;
+
+  // Optional GPU HBM strip-staging scratch for Host-UVA prefill (eliminates
+  // redundant uncached PCIe reads across Q-tiles and GQA Q-heads).
+  int8_t *prefill_stage_k = nullptr; // [prefill_stage_pages, H_kv, 16, D]
+  int8_t *prefill_stage_v = nullptr; // [prefill_stage_pages, H_kv, 16, D]
+  float *prefill_stage_ks = nullptr; // [prefill_stage_pages, H_kv, 16]
+  float *prefill_stage_vs = nullptr; // [prefill_stage_pages, H_kv, 16]
+  float *prefill_acc_o = nullptr;    // [prefill_max_tokens, H_q, D]
+  float *prefill_acc_m = nullptr;    // [prefill_max_tokens, H_q]
+  float *prefill_acc_l = nullptr;    // [prefill_max_tokens, H_q]
+  int32_t prefill_stage_pages = 0;   // Multiple of 8 (e.g. 256 = 4096 tokens)
+  int32_t prefill_max_tokens = 0;    // Max chunk tokens for prefill_acc_*
 };
 
 // Stage 1: Fused Q/K Per-Head RMSNorm + 25% Interleaved MRoPE + Per-Token/Head
@@ -117,6 +129,9 @@ struct IndexerTopKArgs {
   bool shared_across_tokens = false;
   const int32_t *d_kv_len_before = nullptr;
   const int32_t *page_table = nullptr;
+  // Number of physical GPU KV pages; negative page_table entries `-(hp + 1)`
+  // map to GPU-resident mirrored `k_comp` slots `gpu_kv_pages + hp`.
+  int32_t gpu_kv_pages = 0;
 };
 
 Status launch_indexer_topk_blocks(const IndexerTopKArgs &args,
@@ -147,6 +162,7 @@ struct IndexerTopKBatchArgs {
   SparseAttnWorkspace *ws = nullptr;
   const SparseAttnConfig *cfg = nullptr;
   const int32_t *d_kv_lens_before = nullptr;
+  int32_t gpu_kv_pages = 0;
 };
 
 Status launch_indexer_topk_blocks_batch(const IndexerTopKBatchArgs &args,
@@ -170,6 +186,7 @@ struct Int8KvFlashDecodeBatchArgs {
   SparseAttnWorkspace *ws = nullptr;
   const SparseAttnConfig *cfg = nullptr;
   const int32_t *d_kv_lens_before = nullptr;
+  int32_t gpu_kv_pages = 0;
 };
 
 Status launch_int8_kv_flash_decode_batch(const Int8KvFlashDecodeBatchArgs &args,
@@ -211,6 +228,7 @@ Status launch_int8_kv_prefill_attn(
     const int8_t *q_i8, const float *q_scales, const __nv_bfloat16 *q_gate,
     const PagedInt8KvCache &kv, const int32_t *page_table, int32_t kv_len,
     int32_t num_tokens, __nv_bfloat16 *out_bf16, int8_t *out_int8,
-    float *out_scales, const SparseAttnConfig &cfg, cudaStream_t stream);
+    float *out_scales, const SparseAttnConfig &cfg, cudaStream_t stream,
+    const SparseAttnWorkspace *ws = nullptr);
 
 } // namespace edgeng::kernels::sm86

@@ -278,19 +278,16 @@ constexpr int32_t kIdxScratchStride = 272;
 //   - Fuses exact per-token [min, max] reduction over [0 .. hist_end - 1] via
 //     zero-init-compatible uint32 atomicMax into idx_scratch!
 template <bool kSharedUnion = false>
-__global__ void __launch_bounds__(256, 4)
-    indexer_score_kernel(const int8_t *__restrict__ q_idx_i8,
-                         const float *__restrict__ q_idx_scales,
-                         const float *__restrict__ q_idx_w,
-                         const int8_t *__restrict__ k_comp_i8,
-                         const float *__restrict__ k_comp_scale,
-                         float *__restrict__ scores_out,
-                         uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
-                         int32_t num_comp_blocks, int32_t hist_end,
-                         const int32_t *__restrict__ d_kv_len_before = nullptr,
-                         int32_t local_keep_blocks = 0,
-                         const int32_t *__restrict__ page_table = nullptr,
-                         SparseAttnBatchDesc batch = {}) {
+__global__ void __launch_bounds__(256, 4) indexer_score_kernel(
+    const int8_t *__restrict__ q_idx_i8, const float *__restrict__ q_idx_scales,
+    const float *__restrict__ q_idx_w, const int8_t *__restrict__ k_comp_i8,
+    const float *__restrict__ k_comp_scale, float *__restrict__ scores_out,
+    uint32_t *__restrict__ idx_scratch, int32_t num_tokens,
+    int32_t num_comp_blocks, int32_t hist_end,
+    const int32_t *__restrict__ d_kv_len_before = nullptr,
+    int32_t local_keep_blocks = 0,
+    const int32_t *__restrict__ page_table = nullptr,
+    SparseAttnBatchDesc batch = {}, int32_t gpu_kv_pages = 0) {
   constexpr int32_t kSteps = 1; // 32 compressed blocks/CTA -> 4-8 blocks/SM!
   if (batch.batch_size > 1) {
     const int32_t b_slot = static_cast<int32_t>(blockIdx.y);
@@ -330,10 +327,13 @@ __global__ void __launch_bounds__(256, 4)
     best_union[s] = -1.0f;
     const int32_t blk = cta_blk_base + s * 32 + sub_id;
     if (blk < num_comp_blocks) {
-      const int32_t phys_blk =
-          (page_table != nullptr)
-              ? (__ldg(page_table + (blk >> 2)) * 4 + (blk & 3))
-              : blk;
+      int32_t phys_blk = blk;
+      if (page_table != nullptr) {
+        const int32_t raw_p = __ldg(page_table + (blk >> 2));
+        const int32_t comp_p =
+            (raw_p >= 0) ? raw_p : (gpu_kv_pages - raw_p - 1);
+        phys_blk = comp_p * 4 + (blk & 3);
+      }
       k16[s] = __ldg(reinterpret_cast<const uint4 *>(
                          k_comp_i8 + static_cast<size_t>(phys_blk) * 128) +
                      sub_lane);
@@ -502,7 +502,7 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
     const int32_t *__restrict__ d_kv_len_before = nullptr,
     int32_t local_keep_blocks = 0,
     const int32_t *__restrict__ page_table = nullptr,
-    SparseAttnBatchDesc batch = {}) {
+    SparseAttnBatchDesc batch = {}, int32_t gpu_kv_pages = 0) {
   constexpr int32_t kM = kMTiles * 16; // 16 (T<=4) or 32 (T=5..8)
   constexpr int32_t kN = 64;           // 64 compressed blocks/CTA
   constexpr int32_t kK = 128;
@@ -579,10 +579,13 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
     const int32_t sw_c = c ^ (r & 7);
     const int32_t blk = blk_base + r;
     if (blk < num_comp_blocks) {
-      const int32_t phys_blk =
-          (page_table != nullptr)
-              ? (__ldg(page_table + (blk >> 2)) * 4 + (blk & 3))
-              : blk;
+      int32_t phys_blk = blk;
+      if (page_table != nullptr) {
+        const int32_t raw_p = __ldg(page_table + (blk >> 2));
+        const int32_t comp_p =
+            (raw_p >= 0) ? raw_p : (gpu_kv_pages - raw_p - 1);
+        phys_blk = comp_p * 4 + (blk & 3);
+      }
       cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kK + (sw_c << 4)),
                      k_comp_i8 + static_cast<size_t>(phys_blk) * kK + (c << 4));
     } else {
@@ -593,10 +596,13 @@ __global__ void __launch_bounds__(128, 4) indexer_score_tc_kernel(
   if (tid < kN) {
     const int32_t blk = blk_base + tid;
     if (blk < num_comp_blocks) {
-      const int32_t phys_blk =
-          (page_table != nullptr)
-              ? (__ldg(page_table + (blk >> 2)) * 4 + (blk & 3))
-              : blk;
+      int32_t phys_blk = blk;
+      if (page_table != nullptr) {
+        const int32_t raw_p = __ldg(page_table + (blk >> 2));
+        const int32_t comp_p =
+            (raw_p >= 0) ? raw_p : (gpu_kv_pages - raw_p - 1);
+        phys_blk = comp_p * 4 + (blk & 3);
+      }
       s_ks[tid] = __ldg(k_comp_scale + phys_blk);
     } else {
       s_ks[tid] = 0.0f;
@@ -2108,6 +2114,75 @@ __global__ void __launch_bounds__(256, 4)
 //     cp.async.cg K prefetch overlapped with Softmax+PV, 4x less FP32 O-update
 //     overhead per KV token, and LPT causal block scheduling!
 // ============================================================================
+// Gathers one contiguous KV strip (`strip_pages` pages) from hybrid GPU+Host
+// UVA KV cache into GPU HBM staging memory ONCE over PCIe so all prefill Q-tile
+// and GQA Q-head CTAs read the strip from HBM/L2 instead of repeating uncached
+// PCIe loads. Grid = (strip_pages, H_kv), Block = 256.
+__global__ void gather_hybrid_kv_strip_kernel(
+    const int8_t *__restrict__ k_cache, const float *__restrict__ k_scales,
+    const int8_t *__restrict__ v_cache, const float *__restrict__ v_scales,
+    const uint8_t *__restrict__ host_kv_uva, size_t host_page_stride,
+    const int32_t *__restrict__ page_table, int32_t strip_start_page,
+    int32_t H_kv, int8_t *__restrict__ stage_k, float *__restrict__ stage_ks,
+    int8_t *__restrict__ stage_v, float *__restrict__ stage_vs) {
+  constexpr int32_t kD = 256;
+  const int32_t local_p = static_cast<int32_t>(blockIdx.x);
+  const int32_t h_kv = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..255
+
+  const int32_t raw_p = __ldg(page_table + strip_start_page + local_p);
+  const size_t dst_row_base =
+      (static_cast<size_t>(local_p) * H_kv + h_kv) * kKvPageSize;
+  auto *dst_k = reinterpret_cast<uint4 *>(stage_k + dst_row_base * kD);
+  auto *dst_v = reinterpret_cast<uint4 *>(stage_v + dst_row_base * kD);
+
+  if (raw_p < 0) {
+    const size_t hp = static_cast<size_t>(-(raw_p + 1));
+    const uint8_t *hpage = host_kv_uva + hp * host_page_stride;
+    const size_t kv_pg_bytes = static_cast<size_t>(H_kv) * kKvPageSize * kD;
+    const size_t sc_pg_bytes =
+        static_cast<size_t>(H_kv) * kKvPageSize * sizeof(float);
+    const size_t src_row_base = static_cast<size_t>(h_kv) * kKvPageSize;
+    const auto *src_k =
+        reinterpret_cast<const uint4 *>(hpage + src_row_base * kD);
+    const auto *src_v = reinterpret_cast<const uint4 *>(hpage + kv_pg_bytes +
+                                                        src_row_base * kD);
+    uint4 kv_val, vv_val;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(kv_val.x), "=r"(kv_val.y), "=r"(kv_val.z),
+                   "=r"(kv_val.w)
+                 : "l"(src_k + tid));
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(vv_val.x), "=r"(vv_val.y), "=r"(vv_val.z),
+                   "=r"(vv_val.w)
+                 : "l"(src_v + tid));
+    dst_k[tid] = kv_val;
+    dst_v[tid] = vv_val;
+    if (tid < kKvPageSize) {
+      const float *h_ks =
+          reinterpret_cast<const float *>(hpage + 2 * kv_pg_bytes);
+      const float *h_vs = reinterpret_cast<const float *>(
+          hpage + 2 * kv_pg_bytes + sc_pg_bytes);
+      stage_ks[dst_row_base + tid] = __ldg(h_ks + src_row_base + tid);
+      stage_vs[dst_row_base + tid] = __ldg(h_vs + src_row_base + tid);
+    }
+  } else {
+    const size_t src_row_base =
+        (static_cast<size_t>(raw_p) * H_kv + h_kv) * kKvPageSize;
+    const auto *src_k =
+        reinterpret_cast<const uint4 *>(k_cache + src_row_base * kD);
+    const auto *src_v =
+        reinterpret_cast<const uint4 *>(v_cache + src_row_base * kD);
+    dst_k[tid] = __ldg(src_k + tid);
+    dst_v[tid] = __ldg(src_v + tid);
+    if (tid < kKvPageSize) {
+      stage_ks[dst_row_base + tid] = __ldg(k_scales + src_row_base + tid);
+      stage_vs[dst_row_base + tid] = __ldg(v_scales + src_row_base + tid);
+    }
+  }
+}
+
+template <bool HasHostUva = false, bool StagedStrip = false>
 __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
     const int8_t *__restrict__ q_i8, const float *__restrict__ q_scales,
     const __nv_bfloat16 *__restrict__ q_gate,
@@ -2115,7 +2190,13 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
     const int8_t *__restrict__ v_cache, const float *__restrict__ v_scales,
     const int32_t *__restrict__ page_table, int32_t kv_len, int32_t T,
     int32_t H_q, int32_t H_kv, int32_t gate_stride, float sm_scale,
-    __nv_bfloat16 *__restrict__ out_bf16) {
+    __nv_bfloat16 *__restrict__ out_bf16,
+    const uint8_t *__restrict__ host_kv_uva = nullptr,
+    size_t host_page_stride = 0, int32_t strip_kv_start = 0,
+    int32_t strip_kv_end = 0, float *__restrict__ o_accum = nullptr,
+    float *__restrict__ m_accum = nullptr,
+    float *__restrict__ l_accum = nullptr, bool is_first_strip = true,
+    bool is_last_strip = true) {
   constexpr int32_t kBr = 64;
   constexpr int32_t kBc = 128;
   constexpr int32_t kD = 256;
@@ -2189,19 +2270,88 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
                      q_head) *
                (sm_scale * kLog2e))
             : 0.0f;
-    s_m[tid] = -FLT_MAX;
-    s_l[tid] = 0.0f;
+    if constexpr (StagedStrip) {
+      if (!is_first_strip && tid < q_len) {
+        const size_t ml_off = static_cast<size_t>(q_start + tid) * H_q + q_head;
+        s_m[tid] = m_accum[ml_off];
+        s_l[tid] = l_accum[ml_off];
+      } else {
+        s_m[tid] = -FLT_MAX;
+        s_l[tid] = 0.0f;
+      }
+    } else {
+      s_m[tid] = -FLT_MAX;
+      s_l[tid] = 0.0f;
+    }
   }
 
   const int32_t prefix_offset = kv_len - T;
   const int32_t max_kv_pos = prefix_offset + q_start + q_len;
-  const int32_t num_kv_tiles = (min(kv_len, max_kv_pos) + kBc - 1) / kBc;
+  const int32_t eff_strip_start = StagedStrip ? strip_kv_start : 0;
+  const int32_t eff_strip_end =
+      StagedStrip ? min(kv_len, strip_kv_end) : kv_len;
+  const int32_t strip_total_len = max(0, eff_strip_end - eff_strip_start);
+  const int32_t active_kv_len =
+      max(0, min(eff_strip_end, max_kv_pos) - eff_strip_start);
+  const int32_t num_kv_tiles = (active_kv_len + kBc - 1) / kBc;
 
   // Helper: issue cp.async.cg prefetch of K_i8[128, 256] + K/V scales
-  // (2048 uint4 / 512 threads = 4 uint4/thread).
+  // (2048 uint4 / 512 threads = 4 uint4/thread), or ld.global.cs for Host UVA
+  // cold pages (`phys_page < 0`).
+  auto load_k_row = [&](int32_t r, int32_t c, int32_t sw_c, int32_t pos,
+                        int32_t sc_buf) {
+    if constexpr (StagedStrip) {
+      const size_t sc_idx =
+          (static_cast<size_t>(pos >> 4) * H_kv + h_kv) * kKvPageSize +
+          (pos & 15);
+      cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kD + (sw_c << 4)),
+                     k_cache + sc_idx * kD + (c << 4));
+      if (c == 0) {
+        s_ksc[sc_buf][r] = __ldg(k_scales + sc_idx);
+        s_vsc[sc_buf][r] = __ldg(v_scales + sc_idx);
+      }
+      return;
+    }
+    const int32_t phys_page = __ldg(page_table + (pos >> 4));
+    const int32_t page_off = pos & 15;
+    if constexpr (HasHostUva) {
+      if (phys_page < 0) {
+        const size_t hp = static_cast<size_t>(-(phys_page + 1));
+        const uint8_t *hpage = host_kv_uva + hp * host_page_stride;
+        const size_t kv_pg_bytes = static_cast<size_t>(H_kv) * kKvPageSize * kD;
+        const size_t sc_pg_bytes =
+            static_cast<size_t>(H_kv) * kKvPageSize * sizeof(float);
+        const size_t local_row =
+            static_cast<size_t>(h_kv) * kKvPageSize + page_off;
+        uint4 kv_v;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(kv_v.x), "=r"(kv_v.y), "=r"(kv_v.z), "=r"(kv_v.w)
+                     : "l"(hpage + local_row * kD + (c << 4)));
+        *reinterpret_cast<uint4 *>(s_K + r * kD + (sw_c << 4)) = kv_v;
+        if (c == 0) {
+          const float *h_ks =
+              reinterpret_cast<const float *>(hpage + 2 * kv_pg_bytes);
+          const float *h_vs = reinterpret_cast<const float *>(
+              hpage + 2 * kv_pg_bytes + sc_pg_bytes);
+          s_ksc[sc_buf][r] = __ldg(h_ks + local_row);
+          s_vsc[sc_buf][r] = __ldg(h_vs + local_row);
+        }
+        return;
+      }
+    }
+    const size_t sc_idx =
+        (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize + page_off;
+    cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kD + (sw_c << 4)),
+                   k_cache + sc_idx * kD + (c << 4));
+    if (c == 0) {
+      s_ksc[sc_buf][r] = __ldg(k_scales + sc_idx);
+      s_vsc[sc_buf][r] = __ldg(v_scales + sc_idx);
+    }
+  };
+
   auto issue_k_tile = [&](int32_t kv_tile, int32_t sc_buf) {
     const int32_t kv_start = kv_tile * kBc;
-    const int32_t kv_tile_len = min(kBc, kv_len - kv_start);
+    const int32_t kv_tile_len = min(kBc, strip_total_len - kv_start);
     if (kv_tile_len == kBc) {
 #pragma unroll
       for (int32_t step = 0; step < 4; ++step) {
@@ -2209,18 +2359,7 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
         const int32_t r = idx >> 4;
         const int32_t c = idx & 15;
         const int32_t sw_c = c ^ (r & 7);
-        const int32_t pos = kv_start + r;
-        const int32_t phys_page = __ldg(page_table + (pos >> 4));
-        const int32_t page_off = pos & 15;
-        const size_t sc_idx =
-            (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
-            page_off;
-        cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kD + (sw_c << 4)),
-                       k_cache + sc_idx * kD + (c << 4));
-        if (c == 0) {
-          s_ksc[sc_buf][r] = __ldg(k_scales + sc_idx);
-          s_vsc[sc_buf][r] = __ldg(v_scales + sc_idx);
-        }
+        load_k_row(r, c, sw_c, kv_start + r, sc_buf);
       }
     } else {
 #pragma unroll
@@ -2230,18 +2369,7 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
         const int32_t c = idx & 15;
         const int32_t sw_c = c ^ (r & 7);
         if (r < kv_tile_len) {
-          const int32_t pos = kv_start + r;
-          const int32_t phys_page = __ldg(page_table + (pos >> 4));
-          const int32_t page_off = pos & 15;
-          const size_t sc_idx =
-              (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
-              page_off;
-          cp_async_cg_16(sK_u32 + static_cast<uint32_t>(r * kD + (sw_c << 4)),
-                         k_cache + sc_idx * kD + (c << 4));
-          if (c == 0) {
-            s_ksc[sc_buf][r] = __ldg(k_scales + sc_idx);
-            s_vsc[sc_buf][r] = __ldg(v_scales + sc_idx);
-          }
+          load_k_row(r, c, sw_c, kv_start + r, sc_buf);
         } else {
           *reinterpret_cast<uint4 *>(s_K + r * kD + (sw_c << 4)) =
               make_uint4(0u, 0u, 0u, 0u);
@@ -2261,21 +2389,58 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
   cp_async_wait<0>();
   __syncthreads();
 
-  // Only 32 FP32 registers/thread for O (16 Q rows x 64 D-cols = 8 N-tiles)!
-  float o_acc[8][4];
-#pragma unroll
-  for (int ni = 0; ni < 8; ++ni) {
-    o_acc[ni][0] = 0.0f;
-    o_acc[ni][1] = 0.0f;
-    o_acc[ni][2] = 0.0f;
-    o_acc[ni][3] = 0.0f;
-  }
-
   const int32_t rm = warp_m * 16;
   const int32_t cn = warp_c * 32;
   const int32_t dn = warp_c * 64;
   const int32_t r0 = rm + group_id;
   const int32_t r1 = r0 + 8;
+
+  // Only 32 FP32 registers/thread for O (16 Q rows x 64 D-cols = 8 N-tiles)!
+  float o_acc[8][4];
+  if constexpr (StagedStrip) {
+    if (!is_first_strip) {
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        const int32_t col = dn + ni * 8 + (tid_g << 1);
+        if (r0 < q_len) {
+          const size_t off =
+              (static_cast<size_t>(q_start + r0) * H_q + q_head) * kD + col;
+          const float2 v01 = *reinterpret_cast<const float2 *>(o_accum + off);
+          o_acc[ni][0] = v01.x;
+          o_acc[ni][1] = v01.y;
+        } else {
+          o_acc[ni][0] = 0.0f;
+          o_acc[ni][1] = 0.0f;
+        }
+        if (r1 < q_len) {
+          const size_t off =
+              (static_cast<size_t>(q_start + r1) * H_q + q_head) * kD + col;
+          const float2 v23 = *reinterpret_cast<const float2 *>(o_accum + off);
+          o_acc[ni][2] = v23.x;
+          o_acc[ni][3] = v23.y;
+        } else {
+          o_acc[ni][2] = 0.0f;
+          o_acc[ni][3] = 0.0f;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        o_acc[ni][0] = 0.0f;
+        o_acc[ni][1] = 0.0f;
+        o_acc[ni][2] = 0.0f;
+        o_acc[ni][3] = 0.0f;
+      }
+    }
+  } else {
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+      o_acc[ni][0] = 0.0f;
+      o_acc[ni][1] = 0.0f;
+      o_acc[ni][2] = 0.0f;
+      o_acc[ni][3] = 0.0f;
+    }
+  }
 
   const int32_t a_lane_r = lane & 15;
   const int32_t a_lane_c = lane >> 4;
@@ -2316,10 +2481,11 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
     const int32_t sc_buf = kv_tile & 1;
     const int32_t next_sc_buf = sc_buf ^ 1;
     const int32_t kv_start = kv_tile * kBc;
-    const int32_t kv_tile_len = min(kBc, kv_len - kv_start);
+    const int32_t global_kv_start = eff_strip_start + kv_start;
+    const int32_t kv_tile_len = min(kBc, strip_total_len - kv_start);
     const bool full_unmasked =
         (q_len == kBr) && (kv_tile_len == kBc) &&
-        ((kv_start + kBc - 1) <= (prefix_offset + q_start));
+        ((global_kv_start + kBc - 1) <= (prefix_offset + q_start));
 
     // 2. INT8 Tensor Core QK^T: S[16, 32] per warp (32 MMAs/warp, 16 warps/SM).
     int32_t acc_s[4][4] = {
@@ -2374,14 +2540,14 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
         const int32_t c1 = c0 + 1;
         const float ks0 = s_ksc[sc_buf][c0];
         const float ks1 = s_ksc[sc_buf][c1];
-        const bool v00 =
-            (r0 < q_len && c0 < kv_tile_len && (kv_start + c0) <= q_pos0);
-        const bool v01 =
-            (r0 < q_len && c1 < kv_tile_len && (kv_start + c1) <= q_pos0);
-        const bool v10 =
-            (r1 < q_len && c0 < kv_tile_len && (kv_start + c0) <= q_pos1);
-        const bool v11 =
-            (r1 < q_len && c1 < kv_tile_len && (kv_start + c1) <= q_pos1);
+        const bool v00 = (r0 < q_len && c0 < kv_tile_len &&
+                          (global_kv_start + c0) <= q_pos0);
+        const bool v01 = (r0 < q_len && c1 < kv_tile_len &&
+                          (global_kv_start + c1) <= q_pos0);
+        const bool v10 = (r1 < q_len && c0 < kv_tile_len &&
+                          (global_kv_start + c0) <= q_pos1);
+        const bool v11 = (r1 < q_len && c1 < kv_tile_len &&
+                          (global_kv_start + c1) <= q_pos1);
         s0[ni * 2 + 0] =
             v00 ? (static_cast<float>(acc_s[ni][0]) * (qsc0 * ks0)) : -FLT_MAX;
         s0[ni * 2 + 1] =
@@ -2408,15 +2574,54 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
       uint4 vr[4];
       if (full_unmasked) {
         const int32_t pos0 = kv_start + v_tok_base;
-        const int32_t phys_page = __ldg(page_table + (pos0 >> 4));
-        const int32_t page_off = pos0 & 15;
-        const size_t sc_base =
-            (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
-            page_off;
+        if constexpr (StagedStrip) {
+          const size_t sc_base =
+              (static_cast<size_t>(pos0 >> 4) * H_kv + h_kv) * kKvPageSize +
+              (pos0 & 15);
 #pragma unroll
-        for (int tr = 0; tr < 4; ++tr) {
-          vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
-              v_cache + (sc_base + tr) * kD + v_d_start));
+          for (int tr = 0; tr < 4; ++tr) {
+            vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                v_cache + (sc_base + tr) * kD + v_d_start));
+          }
+        } else {
+          const int32_t phys_page = __ldg(page_table + (pos0 >> 4));
+          const int32_t page_off = pos0 & 15;
+          if constexpr (HasHostUva) {
+            if (phys_page < 0) {
+              const size_t hp = static_cast<size_t>(-(phys_page + 1));
+              const uint8_t *hpage = host_kv_uva + hp * host_page_stride;
+              const size_t kv_pg_bytes =
+                  static_cast<size_t>(H_kv) * kKvPageSize * kD;
+              const size_t local_row =
+                  static_cast<size_t>(h_kv) * kKvPageSize + page_off;
+#pragma unroll
+              for (int tr = 0; tr < 4; ++tr) {
+                asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(vr[tr].x), "=r"(vr[tr].y), "=r"(vr[tr].z),
+                               "=r"(vr[tr].w)
+                             : "l"(hpage + kv_pg_bytes + (local_row + tr) * kD +
+                                   v_d_start));
+              }
+            } else {
+              const size_t sc_base =
+                  (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
+                  page_off;
+#pragma unroll
+              for (int tr = 0; tr < 4; ++tr) {
+                vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                    v_cache + (sc_base + tr) * kD + v_d_start));
+              }
+            }
+          } else {
+            const size_t sc_base =
+                (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
+                page_off;
+#pragma unroll
+            for (int tr = 0; tr < 4; ++tr) {
+              vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                  v_cache + (sc_base + tr) * kD + v_d_start));
+            }
+          }
         }
       } else {
 #pragma unroll
@@ -2424,13 +2629,45 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
           const int32_t r = v_tok_base + tr;
           if (r < kv_tile_len) {
             const int32_t pos = kv_start + r;
-            const int32_t phys_page = __ldg(page_table + (pos >> 4));
-            const int32_t page_off = pos & 15;
-            const size_t sc_idx =
-                (static_cast<size_t>(phys_page) * H_kv + h_kv) * kKvPageSize +
-                page_off;
-            vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
-                v_cache + sc_idx * kD + v_d_start));
+            if constexpr (StagedStrip) {
+              const size_t sc_idx =
+                  (static_cast<size_t>(pos >> 4) * H_kv + h_kv) * kKvPageSize +
+                  (pos & 15);
+              vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                  v_cache + sc_idx * kD + v_d_start));
+            } else {
+              const int32_t phys_page = __ldg(page_table + (pos >> 4));
+              const int32_t page_off = pos & 15;
+              if constexpr (HasHostUva) {
+                if (phys_page < 0) {
+                  const size_t hp = static_cast<size_t>(-(phys_page + 1));
+                  const uint8_t *hpage = host_kv_uva + hp * host_page_stride;
+                  const size_t kv_pg_bytes =
+                      static_cast<size_t>(H_kv) * kKvPageSize * kD;
+                  const size_t local_row =
+                      static_cast<size_t>(h_kv) * kKvPageSize + page_off;
+                  asm volatile(
+                      "ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                      : "=r"(vr[tr].x), "=r"(vr[tr].y), "=r"(vr[tr].z),
+                        "=r"(vr[tr].w)
+                      : "l"(hpage + kv_pg_bytes + local_row * kD + v_d_start));
+                } else {
+                  const size_t sc_idx =
+                      (static_cast<size_t>(phys_page) * H_kv + h_kv) *
+                          kKvPageSize +
+                      page_off;
+                  vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                      v_cache + sc_idx * kD + v_d_start));
+                }
+              } else {
+                const size_t sc_idx =
+                    (static_cast<size_t>(phys_page) * H_kv + h_kv) *
+                        kKvPageSize +
+                    page_off;
+                vr[tr] = __ldg(reinterpret_cast<const uint4 *>(
+                    v_cache + sc_idx * kD + v_d_start));
+              }
+            }
           } else {
             vr[tr] = make_uint4(0u, 0u, 0u, 0u);
           }
@@ -2699,7 +2936,33 @@ __global__ void __launch_bounds__(512, 1) int8_kv_prefill_mma_kernel(
     __syncthreads();
   }
 
-  // 7. Epilogue: O / l + Fused Sigmoid Output Gate -> vectorized BF16 store!
+  // 7. Epilogue: save intermediate strip state or normalize O/l + Gate -> BF16!
+  if constexpr (StagedStrip) {
+    if (!is_last_strip) {
+      if (tid < q_len) {
+        const size_t ml_off = static_cast<size_t>(q_start + tid) * H_q + q_head;
+        m_accum[ml_off] = s_m[tid];
+        l_accum[ml_off] = s_l[tid];
+      }
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        const int32_t col = dn + ni * 8 + (tid_g << 1);
+        if (r0 < q_len) {
+          const size_t off =
+              (static_cast<size_t>(q_start + r0) * H_q + q_head) * kD + col;
+          *reinterpret_cast<float2 *>(o_accum + off) =
+              make_float2(o_acc[ni][0], o_acc[ni][1]);
+        }
+        if (r1 < q_len) {
+          const size_t off =
+              (static_cast<size_t>(q_start + r1) * H_q + q_head) * kD + col;
+          *reinterpret_cast<float2 *>(o_accum + off) =
+              make_float2(o_acc[ni][2], o_acc[ni][3]);
+        }
+      }
+      return;
+    }
+  }
   const float inv_l0 = (r0 < q_len && s_l[r0] > 0.0f) ? (1.0f / s_l[r0]) : 0.0f;
   const float inv_l1 = (r1 < q_len && s_l[r1] > 0.0f) ? (1.0f / s_l[r1]) : 0.0f;
 #pragma unroll
@@ -2812,24 +3075,28 @@ Status launch_indexer_topk_blocks(const IndexerTopKArgs &a,
         indexer_score_tc_kernel<true, 1><<<tc_blocks, 128, 0, stream>>>(
             a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
             ws.idx_scores, score_scratch, a.num_tokens, a.num_comp_blocks,
-            hist_end, a.d_kv_len_before, keep_local, a.page_table);
+            hist_end, a.d_kv_len_before, keep_local, a.page_table, {},
+            a.gpu_kv_pages);
       } else {
         indexer_score_tc_kernel<true, 2><<<tc_blocks, 128, 0, stream>>>(
             a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
             ws.idx_scores, score_scratch, a.num_tokens, a.num_comp_blocks,
-            hist_end, a.d_kv_len_before, keep_local, a.page_table);
+            hist_end, a.d_kv_len_before, keep_local, a.page_table, {},
+            a.gpu_kv_pages);
       }
     } else {
       if (a.num_tokens <= 4) {
         indexer_score_tc_kernel<false, 1><<<tc_blocks, 128, 0, stream>>>(
             a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
             ws.idx_scores, score_scratch, a.num_tokens, a.num_comp_blocks,
-            hist_end, a.d_kv_len_before, keep_local, a.page_table);
+            hist_end, a.d_kv_len_before, keep_local, a.page_table, {},
+            a.gpu_kv_pages);
       } else {
         indexer_score_tc_kernel<false, 2><<<tc_blocks, 128, 0, stream>>>(
             a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
             ws.idx_scores, score_scratch, a.num_tokens, a.num_comp_blocks,
-            hist_end, a.d_kv_len_before, keep_local, a.page_table);
+            hist_end, a.d_kv_len_before, keep_local, a.page_table, {},
+            a.gpu_kv_pages);
       }
     }
   } else {
@@ -2838,12 +3105,14 @@ Status launch_indexer_topk_blocks(const IndexerTopKArgs &a,
       indexer_score_kernel<true><<<sblocks, 256, 0, stream>>>(
           a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
           ws.idx_scores, score_scratch, a.num_tokens, a.num_comp_blocks,
-          hist_end, a.d_kv_len_before, keep_local, a.page_table);
+          hist_end, a.d_kv_len_before, keep_local, a.page_table, {},
+          a.gpu_kv_pages);
     } else {
       indexer_score_kernel<false><<<sblocks, 256, 0, stream>>>(
           a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
           ws.idx_scores, score_scratch, a.num_tokens, a.num_comp_blocks,
-          hist_end, a.d_kv_len_before, keep_local, a.page_table);
+          hist_end, a.d_kv_len_before, keep_local, a.page_table, {},
+          a.gpu_kv_pages);
     }
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
@@ -3050,12 +3319,14 @@ Status launch_indexer_topk_blocks_batch(const IndexerTopKBatchArgs &a,
       indexer_score_tc_kernel<true, 1><<<tc_grid, 128, 0, stream>>>(
           a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
           ws.idx_scores, nullptr, a.tokens_per_slot, a.max_comp_blocks_bucket,
-          hist_end, a.d_kv_lens_before, keep_local, nullptr, batch);
+          hist_end, a.d_kv_lens_before, keep_local, nullptr, batch,
+          a.gpu_kv_pages);
     } else {
       indexer_score_tc_kernel<true, 2><<<tc_grid, 128, 0, stream>>>(
           a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
           ws.idx_scores, nullptr, a.tokens_per_slot, a.max_comp_blocks_bucket,
-          hist_end, a.d_kv_lens_before, keep_local, nullptr, batch);
+          hist_end, a.d_kv_lens_before, keep_local, nullptr, batch,
+          a.gpu_kv_pages);
     }
   } else {
     dim3 sgrid(static_cast<unsigned int>((a.max_comp_blocks_bucket + 31) / 32),
@@ -3063,7 +3334,8 @@ Status launch_indexer_topk_blocks_batch(const IndexerTopKBatchArgs &a,
     indexer_score_kernel<false><<<sgrid, 256, 0, stream>>>(
         a.q_idx_i8, a.q_idx_scales, a.q_idx_w, a.k_comp_i8, a.k_comp_scale,
         ws.idx_scores, nullptr, a.tokens_per_slot, a.max_comp_blocks_bucket,
-        hist_end, a.d_kv_lens_before, keep_local, nullptr, batch);
+        hist_end, a.d_kv_lens_before, keep_local, nullptr, batch,
+        a.gpu_kv_pages);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
@@ -3194,7 +3466,8 @@ Status launch_int8_kv_prefill_attn(
     const int8_t *q_i8, const float *q_scales, const __nv_bfloat16 *q_gate,
     const PagedInt8KvCache &kv, const int32_t *page_table, int32_t kv_len,
     int32_t num_tokens, __nv_bfloat16 *out_bf16, int8_t *out_int8,
-    float *out_scales, const SparseAttnConfig &cfg, cudaStream_t stream) {
+    float *out_scales, const SparseAttnConfig &cfg, cudaStream_t stream,
+    const SparseAttnWorkspace *ws) {
   if (num_tokens <= 0 || kv_len <= 0)
     return Status::ok();
   if (cfg.head_dim != 256) {
@@ -3207,9 +3480,18 @@ Status launch_int8_kv_prefill_attn(
   EDGENG_CUDA_CHECK(cudaGetDevice(&dev));
   const uint32_t bit = 1u << (dev & 31);
   if ((smem_dev_mask.load(std::memory_order_acquire) & bit) == 0u) {
-    EDGENG_CUDA_CHECK(cudaFuncSetAttribute(
-        int8_kv_prefill_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(kPrefillSmemBytes)));
+    EDGENG_CUDA_CHECK(
+        cudaFuncSetAttribute(int8_kv_prefill_mma_kernel<false, false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(kPrefillSmemBytes)));
+    EDGENG_CUDA_CHECK(
+        cudaFuncSetAttribute(int8_kv_prefill_mma_kernel<true, false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(kPrefillSmemBytes)));
+    EDGENG_CUDA_CHECK(
+        cudaFuncSetAttribute(int8_kv_prefill_mma_kernel<false, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(kPrefillSmemBytes)));
     smem_dev_mask.fetch_or(bit, std::memory_order_release);
   }
   const int32_t gate_stride = (cfg.gate_row_stride > 0)
@@ -3217,11 +3499,60 @@ Status launch_int8_kv_prefill_attn(
                                   : (cfg.num_q_heads * cfg.head_dim);
   dim3 grid(static_cast<unsigned int>(cfg.num_q_heads),
             static_cast<unsigned int>((num_tokens + 63) / 64));
-  int8_kv_prefill_mma_kernel<<<grid, 512, kPrefillSmemBytes, stream>>>(
-      q_i8, q_scales, q_gate, kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales,
-      page_table, kv_len, num_tokens, cfg.num_q_heads, cfg.num_kv_heads,
-      gate_stride, cfg.softmax_scale, out_bf16);
-  EDGENG_CUDA_CHECK(cudaGetLastError());
+  const bool has_host_uva =
+      (kv.host_kv_uva != nullptr && kv.host_page_stride > 0);
+  const bool use_staged_strips =
+      has_host_uva && ws != nullptr && ws->prefill_stage_k != nullptr &&
+      ws->prefill_stage_v != nullptr && ws->prefill_stage_ks != nullptr &&
+      ws->prefill_stage_vs != nullptr && ws->prefill_acc_o != nullptr &&
+      ws->prefill_acc_m != nullptr && ws->prefill_acc_l != nullptr &&
+      ws->prefill_stage_pages >= 8 && (ws->prefill_stage_pages % 8) == 0 &&
+      num_tokens <= ws->prefill_max_tokens;
+  if (use_staged_strips) {
+    const int32_t strip_cap_pages = ws->prefill_stage_pages;
+    const int32_t strip_cap_toks = strip_cap_pages * kKvPageSize;
+    const int32_t num_strips = (kv_len + strip_cap_toks - 1) / strip_cap_toks;
+    for (int32_t s = 0; s < num_strips; ++s) {
+      const int32_t start_page = s * strip_cap_pages;
+      const int32_t kv_start = start_page * kKvPageSize;
+      const int32_t kv_end = std::min(kv_len, kv_start + strip_cap_toks);
+      const int32_t strip_pages =
+          (kv_end - kv_start + kKvPageSize - 1) / kKvPageSize;
+      dim3 ggrid(static_cast<unsigned int>(strip_pages),
+                 static_cast<unsigned int>(cfg.num_kv_heads));
+      gather_hybrid_kv_strip_kernel<<<ggrid, 256, 0, stream>>>(
+          kv.k_cache, kv.k_scales, kv.v_cache, kv.v_scales, kv.host_kv_uva,
+          kv.host_page_stride, page_table, start_page, cfg.num_kv_heads,
+          ws->prefill_stage_k, ws->prefill_stage_ks, ws->prefill_stage_v,
+          ws->prefill_stage_vs);
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+      int8_kv_prefill_mma_kernel<false, true>
+          <<<grid, 512, kPrefillSmemBytes, stream>>>(
+              q_i8, q_scales, q_gate, ws->prefill_stage_k, ws->prefill_stage_ks,
+              ws->prefill_stage_v, ws->prefill_stage_vs, nullptr, kv_len,
+              num_tokens, cfg.num_q_heads, cfg.num_kv_heads, gate_stride,
+              cfg.softmax_scale, out_bf16, nullptr, 0, kv_start, kv_end,
+              ws->prefill_acc_o, ws->prefill_acc_m, ws->prefill_acc_l,
+              /*is_first_strip=*/(s == 0),
+              /*is_last_strip=*/(s + 1 == num_strips));
+      EDGENG_CUDA_CHECK(cudaGetLastError());
+    }
+  } else if (has_host_uva) {
+    int8_kv_prefill_mma_kernel<true, false>
+        <<<grid, 512, kPrefillSmemBytes, stream>>>(
+            q_i8, q_scales, q_gate, kv.k_cache, kv.k_scales, kv.v_cache,
+            kv.v_scales, page_table, kv_len, num_tokens, cfg.num_q_heads,
+            cfg.num_kv_heads, gate_stride, cfg.softmax_scale, out_bf16,
+            kv.host_kv_uva, kv.host_page_stride);
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+  } else {
+    int8_kv_prefill_mma_kernel<false, false>
+        <<<grid, 512, kPrefillSmemBytes, stream>>>(
+            q_i8, q_scales, q_gate, kv.k_cache, kv.k_scales, kv.v_cache,
+            kv.v_scales, page_table, kv_len, num_tokens, cfg.num_q_heads,
+            cfg.num_kv_heads, gate_stride, cfg.softmax_scale, out_bf16);
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+  }
 
   if (out_int8 != nullptr && out_scales != nullptr) {
     return quantize_bf16_to_int8_per_token(

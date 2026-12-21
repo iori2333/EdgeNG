@@ -1081,6 +1081,326 @@ void test_batched_sparse_attn() {
   cudaFree(ws.selected_blocks);
 }
 
+// Verifies decoupled GPU-resident k_comp mirror (`gpu_kv_pages + hp`) on
+// negative page_table entries AND Hybrid GPU+Host-UVA Prefill INT8 TC FA2
+// match 100%-GPU outputs bit-for-bit!
+void test_hybrid_uva_indexer_and_prefill() {
+  constexpr int32_t kKvLen = 2560; // 160 pages = 640 comp blocks
+  constexpr int32_t kT = 200; // suffix chunk > 64 (multiple Q tiles + tail)
+  constexpr int32_t kPages = kKvLen / kKvPageSize;
+  constexpr int32_t kGpuPages = 96; // Odd pages (80 pages) offloaded to Host!
+  constexpr int32_t kHostPages = 80;
+  constexpr int32_t kCompPages = kGpuPages + kHostPages;
+  constexpr int32_t H_q = 8, H_kv = 1, D = 256;
+
+  SparseAttnConfig cfg{};
+  cfg.num_q_heads = H_q;
+  cfg.num_kv_heads = H_kv;
+  cfg.head_dim = D;
+  cfg.softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+  const size_t kv_pg_bytes = static_cast<size_t>(H_kv) * kKvPageSize * D;
+  const size_t sc_pg_bytes =
+      static_cast<size_t>(H_kv) * kKvPageSize * sizeof(float);
+  const size_t host_stride =
+      (2 * kv_pg_bytes + 2 * sc_pg_bytes + 512 + 16 + 63) & ~63ULL;
+
+  std::mt19937 rng(20261221);
+  std::uniform_int_distribution<int> i8d(-110, 110);
+  std::uniform_real_distribution<float> scd(0.01f, 0.06f);
+
+  std::vector<int8_t> h_q(kT * H_q * D), h_qidx(4 * 4 * 128);
+  std::vector<float> h_qs(kT * H_q), h_qidxs(4 * 4);
+  for (auto &x : h_q)
+    x = static_cast<int8_t>(i8d(rng));
+  for (auto &x : h_qidx)
+    x = static_cast<int8_t>(i8d(rng));
+  for (auto &x : h_qs)
+    x = scd(rng);
+  for (auto &x : h_qidxs)
+    x = scd(rng);
+
+  std::vector<int8_t> h_k(kPages * kv_pg_bytes), h_v(kPages * kv_pg_bytes);
+  std::vector<float> h_ks(kPages * kKvPageSize), h_vs(kPages * kKvPageSize);
+  std::vector<int8_t> h_kc_ref(kPages * 4 * 128);
+  std::vector<float> h_kcs_ref(kPages * 4);
+  for (auto &x : h_k)
+    x = static_cast<int8_t>(i8d(rng));
+  for (auto &x : h_v)
+    x = static_cast<int8_t>(i8d(rng));
+  for (auto &x : h_ks)
+    x = scd(rng);
+  for (auto &x : h_vs)
+    x = scd(rng);
+  for (auto &x : h_kc_ref)
+    x = static_cast<int8_t>(i8d(rng));
+  for (auto &x : h_kcs_ref)
+    x = scd(rng);
+
+  // Build hybrid page table: even pages -> GPU [0..79], odd pages -> Host
+  // [-(0..79)-1] with k_comp mirrored into GPU [kGpuPages + hp]!
+  std::vector<int32_t> h_pt_ref(kPages), h_pt_hyb(kPages);
+  std::vector<int8_t> h_k_hyb(kGpuPages * kv_pg_bytes, 0x5A);
+  std::vector<int8_t> h_v_hyb(kGpuPages * kv_pg_bytes, 0x5A);
+  std::vector<float> h_ks_hyb(kGpuPages * kKvPageSize, 0.0f);
+  std::vector<float> h_vs_hyb(kGpuPages * kKvPageSize, 0.0f);
+  std::vector<int8_t> h_kc_hyb(kCompPages * 4 * 128, 0);
+  std::vector<float> h_kcs_hyb(kCompPages * 4, 0.0f);
+
+  edgeng::UvaBuffer<uint8_t> host_uva;
+  check(host_uva.allocate_for_device(0, kHostPages * host_stride).is_ok(),
+        "uva alloc");
+
+  int32_t next_gp = 0, next_hp = 0;
+  for (int32_t p = 0; p < kPages; ++p) {
+    h_pt_ref[p] = p;
+    if ((p & 1) == 0) {
+      const int32_t gp = next_gp++;
+      h_pt_hyb[p] = gp;
+      std::memcpy(h_k_hyb.data() + gp * kv_pg_bytes,
+                  h_k.data() + p * kv_pg_bytes, kv_pg_bytes);
+      std::memcpy(h_v_hyb.data() + gp * kv_pg_bytes,
+                  h_v.data() + p * kv_pg_bytes, kv_pg_bytes);
+      std::memcpy(h_ks_hyb.data() + gp * kKvPageSize,
+                  h_ks.data() + p * kKvPageSize, sc_pg_bytes);
+      std::memcpy(h_vs_hyb.data() + gp * kKvPageSize,
+                  h_vs.data() + p * kKvPageSize, sc_pg_bytes);
+      std::memcpy(h_kc_hyb.data() + gp * 512, h_kc_ref.data() + p * 512, 512);
+      std::memcpy(h_kcs_hyb.data() + gp * 4, h_kcs_ref.data() + p * 4, 16);
+    } else {
+      const int32_t hp = next_hp++;
+      h_pt_hyb[p] = -(hp + 1);
+      uint8_t *dst = host_uva.host_data() + hp * host_stride;
+      std::memcpy(dst, h_k.data() + p * kv_pg_bytes, kv_pg_bytes);
+      std::memcpy(dst + kv_pg_bytes, h_v.data() + p * kv_pg_bytes, kv_pg_bytes);
+      std::memcpy(dst + 2 * kv_pg_bytes, h_ks.data() + p * kKvPageSize,
+                  sc_pg_bytes);
+      std::memcpy(dst + 2 * kv_pg_bytes + sc_pg_bytes,
+                  h_vs.data() + p * kKvPageSize, sc_pg_bytes);
+      const int32_t comp_p = kGpuPages + hp;
+      std::memcpy(h_kc_hyb.data() + comp_p * 512, h_kc_ref.data() + p * 512,
+                  512);
+      std::memcpy(h_kcs_hyb.data() + comp_p * 4, h_kcs_ref.data() + p * 4, 16);
+    }
+  }
+
+  edgeng::DeviceBuffer<int8_t> d_q, d_qidx, d_k_ref, d_v_ref, d_k_hyb, d_v_hyb,
+      d_kc_ref, d_kc_hyb;
+  edgeng::DeviceBuffer<float> d_qs, d_qidxs, d_ks_ref, d_vs_ref, d_ks_hyb,
+      d_vs_hyb, d_kcs_ref, d_kcs_hyb, d_scores_ref, d_scores_hyb;
+  edgeng::DeviceBuffer<int32_t> d_pt_ref, d_pt_hyb, d_sel_ref, d_sel_hyb;
+  edgeng::DeviceBuffer<__nv_bfloat16> d_out_ref, d_out_hyb;
+  check(d_q.allocate(0, h_q.size()).is_ok() &&
+            d_qidx.allocate(0, h_qidx.size()).is_ok() &&
+            d_qs.allocate(0, h_qs.size()).is_ok() &&
+            d_qidxs.allocate(0, h_qidxs.size()).is_ok() &&
+            d_k_ref.allocate(0, h_k.size()).is_ok() &&
+            d_v_ref.allocate(0, h_v.size()).is_ok() &&
+            d_ks_ref.allocate(0, h_ks.size()).is_ok() &&
+            d_vs_ref.allocate(0, h_vs.size()).is_ok() &&
+            d_k_hyb.allocate(0, h_k_hyb.size()).is_ok() &&
+            d_v_hyb.allocate(0, h_v_hyb.size()).is_ok() &&
+            d_ks_hyb.allocate(0, h_ks_hyb.size()).is_ok() &&
+            d_vs_hyb.allocate(0, h_vs_hyb.size()).is_ok() &&
+            d_kc_ref.allocate(0, h_kc_ref.size()).is_ok() &&
+            d_kcs_ref.allocate(0, h_kcs_ref.size()).is_ok() &&
+            d_kc_hyb.allocate(0, h_kc_hyb.size()).is_ok() &&
+            d_kcs_hyb.allocate(0, h_kcs_hyb.size()).is_ok() &&
+            d_pt_ref.allocate(0, kPages).is_ok() &&
+            d_pt_hyb.allocate(0, kPages).is_ok() &&
+            d_scores_ref.allocate(0, 4 * kPages * 4).is_ok() &&
+            d_scores_hyb.allocate(0, 4 * kPages * 4).is_ok() &&
+            d_sel_ref.allocate(0, 4 * 512).is_ok() &&
+            d_sel_hyb.allocate(0, 4 * 512).is_ok() &&
+            d_out_ref.allocate(0, kT * H_q * D).is_ok() &&
+            d_out_hyb.allocate(0, kT * H_q * D).is_ok(),
+        "alloc hybrid test bufs");
+
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_q.data(), h_q.data(), h_q.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_qidx.data(), h_qidx.data(), h_qidx.size(),
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_qs.data(), h_qs.data(), h_qs.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_qidxs.data(), h_qidxs.data(),
+                               h_qidxs.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_k_ref.data(), h_k.data(), h_k.size(),
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_v_ref.data(), h_v.data(), h_v.size(),
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_ks_ref.data(), h_ks.data(), h_ks.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_vs_ref.data(), h_vs.data(), h_vs.size() * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_k_hyb.data(), h_k_hyb.data(), h_k_hyb.size(),
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_v_hyb.data(), h_v_hyb.data(), h_v_hyb.size(),
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_ks_hyb.data(), h_ks_hyb.data(),
+                               h_ks_hyb.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_vs_hyb.data(), h_vs_hyb.data(),
+                               h_vs_hyb.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_kc_ref.data(), h_kc_ref.data(),
+                               h_kc_ref.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_kcs_ref.data(), h_kcs_ref.data(),
+                               h_kcs_ref.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_kc_hyb.data(), h_kc_hyb.data(),
+                               h_kc_hyb.size(), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_kcs_hyb.data(), h_kcs_hyb.data(),
+                               h_kcs_hyb.size() * 4, cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_pt_ref.data(), h_pt_ref.data(), kPages * 4,
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_pt_hyb.data(), h_pt_hyb.data(), kPages * 4,
+                               cudaMemcpyHostToDevice));
+
+  // 1. Verify decoupled GPU k_comp mirror for both T=1 (scalar) and T=4 (TC)!
+  SparseAttnWorkspace ws_ref{}, ws_hyb{};
+  ws_ref.max_comp_blocks = kPages * 4;
+  ws_ref.idx_scores = d_scores_ref.data();
+  ws_ref.selected_blocks = d_sel_ref.data();
+  ws_hyb.max_comp_blocks = kPages * 4;
+  ws_hyb.idx_scores = d_scores_hyb.data();
+  ws_hyb.selected_blocks = d_sel_hyb.data();
+
+  for (int32_t nt : {1, 4}) {
+    check(launch_indexer_topk_blocks({.q_idx_i8 = d_qidx.data(),
+                                      .q_idx_scales = d_qidxs.data(),
+                                      .k_comp_i8 = d_kc_ref.data(),
+                                      .k_comp_scale = d_kcs_ref.data(),
+                                      .num_tokens = nt,
+                                      .num_comp_blocks = kPages * 4,
+                                      .top_k_blocks = 512,
+                                      .local_keep_blocks = 32,
+                                      .ws = &ws_ref,
+                                      .cfg = &cfg,
+                                      .shared_across_tokens = (nt > 1),
+                                      .page_table = d_pt_ref.data(),
+                                      .gpu_kv_pages = kPages},
+                                     nullptr)
+              .is_ok(),
+          "ref indexer");
+    check(launch_indexer_topk_blocks({.q_idx_i8 = d_qidx.data(),
+                                      .q_idx_scales = d_qidxs.data(),
+                                      .k_comp_i8 = d_kc_hyb.data(),
+                                      .k_comp_scale = d_kcs_hyb.data(),
+                                      .num_tokens = nt,
+                                      .num_comp_blocks = kPages * 4,
+                                      .top_k_blocks = 512,
+                                      .local_keep_blocks = 32,
+                                      .ws = &ws_hyb,
+                                      .cfg = &cfg,
+                                      .shared_across_tokens = (nt > 1),
+                                      .page_table = d_pt_hyb.data(),
+                                      .gpu_kv_pages = kGpuPages},
+                                     nullptr)
+              .is_ok(),
+          "hyb indexer");
+    EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+    std::vector<float> sr(kPages * 4), sh(kPages * 4);
+    EDGENG_CUDA_ABORT(cudaMemcpy(sr.data(), d_scores_ref.data(), sr.size() * 4,
+                                 cudaMemcpyDeviceToHost));
+    EDGENG_CUDA_ABORT(cudaMemcpy(sh.data(), d_scores_hyb.data(), sh.size() * 4,
+                                 cudaMemcpyDeviceToHost));
+    float max_sc_err = 0.0f;
+    for (size_t i = 0; i < sr.size(); ++i)
+      max_sc_err = std::max(max_sc_err, std::fabs(sr[i] - sh[i]));
+    check(max_sc_err == 0.0f, "hybrid mirrored k_comp indexer score mismatch!");
+  }
+
+  // 2. Verify Hybrid GPU+Host-UVA Prefill INT8 TC FA2!
+  PagedInt8KvCache kv_ref{}, kv_hyb{};
+  kv_ref.num_pages = kPages;
+  kv_ref.k_cache = d_k_ref.data();
+  kv_ref.v_cache = d_v_ref.data();
+  kv_ref.k_scales = d_ks_ref.data();
+  kv_ref.v_scales = d_vs_ref.data();
+
+  kv_hyb.num_pages = kGpuPages;
+  kv_hyb.k_cache = d_k_hyb.data();
+  kv_hyb.v_cache = d_v_hyb.data();
+  kv_hyb.k_scales = d_ks_hyb.data();
+  kv_hyb.v_scales = d_vs_hyb.data();
+  kv_hyb.host_kv_uva = host_uva.device_data(0);
+  kv_hyb.host_page_stride = host_stride;
+
+  check(launch_int8_kv_prefill_attn(
+            d_q.data(), d_qs.data(), nullptr, kv_ref, d_pt_ref.data(), kKvLen,
+            kT, d_out_ref.data(), nullptr, nullptr, cfg, nullptr)
+            .is_ok(),
+        "ref prefill");
+  check(launch_int8_kv_prefill_attn(
+            d_q.data(), d_qs.data(), nullptr, kv_hyb, d_pt_hyb.data(), kKvLen,
+            kT, d_out_hyb.data(), nullptr, nullptr, cfg, nullptr)
+            .is_ok(),
+        "hyb prefill");
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+
+  // 2b. Verify Strip-Staged Hybrid GPU+Host-UVA Prefill (5 strips x 32 pages)!
+  constexpr int32_t kStagePages = 32;
+  edgeng::DeviceBuffer<int8_t> d_stk, d_stv;
+  edgeng::DeviceBuffer<float> d_stks, d_stvs, d_acco, d_accm, d_accl;
+  edgeng::DeviceBuffer<__nv_bfloat16> d_out_staged;
+  check(d_stk.allocate(0, static_cast<size_t>(kStagePages) * H_kv *
+                              kKvPageSize * D)
+                .is_ok() &&
+            d_stv
+                .allocate(0, static_cast<size_t>(kStagePages) * H_kv *
+                                 kKvPageSize * D)
+                .is_ok() &&
+            d_stks
+                .allocate(0,
+                          static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
+                .is_ok() &&
+            d_stvs
+                .allocate(0,
+                          static_cast<size_t>(kStagePages) * H_kv * kKvPageSize)
+                .is_ok() &&
+            d_acco.allocate(0, static_cast<size_t>(kT) * H_q * D).is_ok() &&
+            d_accm.allocate(0, static_cast<size_t>(kT) * H_q).is_ok() &&
+            d_accl.allocate(0, static_cast<size_t>(kT) * H_q).is_ok() &&
+            d_out_staged.allocate(0, static_cast<size_t>(kT) * H_q * D).is_ok(),
+        "alloc staged prefill bufs");
+  SparseAttnWorkspace stg_ws{};
+  stg_ws.prefill_stage_k = d_stk.data();
+  stg_ws.prefill_stage_v = d_stv.data();
+  stg_ws.prefill_stage_ks = d_stks.data();
+  stg_ws.prefill_stage_vs = d_stvs.data();
+  stg_ws.prefill_acc_o = d_acco.data();
+  stg_ws.prefill_acc_m = d_accm.data();
+  stg_ws.prefill_acc_l = d_accl.data();
+  stg_ws.prefill_stage_pages = kStagePages;
+  stg_ws.prefill_max_tokens = kT;
+  check(launch_int8_kv_prefill_attn(
+            d_q.data(), d_qs.data(), nullptr, kv_hyb, d_pt_hyb.data(), kKvLen,
+            kT, d_out_staged.data(), nullptr, nullptr, cfg, nullptr, &stg_ws)
+            .is_ok(),
+        "staged hyb prefill");
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+
+  std::vector<__nv_bfloat16> oref(kT * H_q * D), ohyb(kT * H_q * D),
+      ostg(kT * H_q * D);
+  EDGENG_CUDA_ABORT(cudaMemcpy(oref.data(), d_out_ref.data(), oref.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(ohyb.data(), d_out_hyb.data(), ohyb.size() * 2,
+                               cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(cudaMemcpy(ostg.data(), d_out_staged.data(),
+                               ostg.size() * 2, cudaMemcpyDeviceToHost));
+  float max_pre_err = 0.0f;
+  float max_stg_err = 0.0f;
+  for (size_t i = 0; i < oref.size(); ++i) {
+    max_pre_err = std::max(max_pre_err, std::fabs(__bfloat162float(oref[i]) -
+                                                  __bfloat162float(ohyb[i])));
+    max_stg_err = std::max(max_stg_err, std::fabs(__bfloat162float(oref[i]) -
+                                                  __bfloat162float(ostg[i])));
+  }
+  std::printf("[PASS] Hybrid UVA Prefill+Idx (2.5K,50%%) | idx_err=0.000000 "
+              "prefill_err=%.6f staged_err=%.6f\n",
+              max_pre_err, max_stg_err);
+  check(max_pre_err == 0.0f, "Hybrid UVA Prefill mismatch vs 100%-GPU!");
+  check(max_stg_err == 0.0f,
+        "Strip-Staged Hybrid UVA Prefill mismatch vs 100%-GPU!");
+}
+
 } // namespace
 
 int main() {
@@ -1106,6 +1426,7 @@ int main() {
                              false);
   test_qknorm_mrope_and_attn("Prefix Prefill (KV=200,T=75)", 200, 75, true,
                              false);
+  test_hybrid_uva_indexer_and_prefill();
   std::printf("test_sparse_attn ALL PASSED\n");
   return 0;
 }

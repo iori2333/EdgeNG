@@ -1116,21 +1116,47 @@ struct Qwen4DualGpuEngine::Impl {
       return st;
 
     // 2. Q/K (1+w) RMSNorm + 25% MRoPE + INT8 KV Cache Append.
-    st = launch_qknorm_mrope_int8_kv_append(
-        rt.proj_buf + q_off, rt.proj_buf + k_off, rt.proj_buf + v_off,
-        aw.q_norm_w, aw.k_norm_w, rt.d_pos_ids, rt.d_slot_mapping, rt.q_i8,
-        rt.q_sc, cache.kv, T, rt.attn_cfg, stream);
+    st = launch_qknorm_mrope_int8_kv_append({.q_in = rt.proj_buf + q_off,
+                                             .k_in = rt.proj_buf + k_off,
+                                             .v_in = rt.proj_buf + v_off,
+                                             .q_norm_w = aw.q_norm_w,
+                                             .k_norm_w = aw.k_norm_w,
+                                             .pos_ids = rt.d_pos_ids,
+                                             .slot_mapping = rt.d_slot_mapping,
+                                             .q_i8_out = rt.q_i8,
+                                             .q_scales_out = rt.q_sc,
+                                             .kv = &cache.kv,
+                                             .num_tokens = T,
+                                             .cfg = &rt.attn_cfg},
+                                            stream);
     if (!st.is_ok())
       return st;
 
     // 3. Always update Indexer Q/K and 4-token compressed keys.
-    st = launch_qwen4_indexer_prep(
-        rt.sub_in_i8, rt.sub_in_sc, aw.index_qk_proj, aw.idx_q_ln_w,
-        aw.idx_k_ln_w, rt.d_pos_ids, kv_len_before, T, cfg.rms_norm_eps,
-        cfg.rope_theta, cfg.mrope_section[0], cfg.mrope_section[1],
-        cfg.mrope_section[2], rt.idx_qk_scratch, rt.q_idx_i8, rt.q_idx_sc,
-        cache.k_raw_ring, cache.k_pos_ring, cache.k_comp_i8, cache.k_comp_scale,
-        &rt.lin_ws, stream, d_kv_ptr, rt.page_table);
+    st = launch_qwen4_indexer_prep({.x_int8 = rt.sub_in_i8,
+                                    .x_scales = rt.sub_in_sc,
+                                    .index_qk_proj = &aw.index_qk_proj,
+                                    .qk_scratch = rt.idx_qk_scratch,
+                                    .lin_ws = &rt.lin_ws,
+                                    .prep = {.q_ln_w = aw.idx_q_ln_w,
+                                             .k_ln_w = aw.idx_k_ln_w,
+                                             .pos_ids = rt.d_pos_ids,
+                                             .kv_len_before = kv_len_before,
+                                             .num_tokens = T,
+                                             .eps = cfg.rms_norm_eps,
+                                             .rope_theta = cfg.rope_theta,
+                                             .mrope_sec0 = cfg.mrope_section[0],
+                                             .mrope_sec1 = cfg.mrope_section[1],
+                                             .mrope_sec2 = cfg.mrope_section[2],
+                                             .q_idx_i8 = rt.q_idx_i8,
+                                             .q_idx_scales = rt.q_idx_sc,
+                                             .k_raw_cache = cache.k_raw_ring,
+                                             .k_pos_cache = cache.k_pos_ring,
+                                             .k_comp_i8 = cache.k_comp_i8,
+                                             .k_comp_scale = cache.k_comp_scale,
+                                             .d_kv_len_before = d_kv_ptr,
+                                             .page_table = rt.page_table}},
+                                   stream);
     if (!st.is_ok())
       return st;
 
@@ -1144,10 +1170,20 @@ struct Qwen4DualGpuEngine::Impl {
     } else if (use_dev ? !dev_bkt->is_sparse[0]
                        : (total_kv <= cfg.indexer_budget)) {
       const int32_t kv_arg = use_dev ? dev_bkt->dense_kv_bucket : total_kv;
-      st = launch_int8_kv_flash_decode(
-          rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, cache.kv, rt.page_table,
-          kv_arg, nullptr, 0, T, rt.attn_out_bf16, rt.attn_out_i8,
-          rt.attn_out_sc, rt.attn_ws, rt.attn_cfg, stream, false, d_kv_ptr);
+      st = launch_int8_kv_flash_decode({.q_i8 = rt.q_i8,
+                                        .q_scales = rt.q_sc,
+                                        .q_gate = rt.proj_buf + gate_off,
+                                        .kv = &cache.kv,
+                                        .page_table = rt.page_table,
+                                        .kv_len = kv_arg,
+                                        .num_tokens = T,
+                                        .out_bf16 = rt.attn_out_bf16,
+                                        .out_int8 = rt.attn_out_i8,
+                                        .out_scales = rt.attn_out_sc,
+                                        .ws = &rt.attn_ws,
+                                        .cfg = &rt.attn_cfg,
+                                        .d_kv_len_before = d_kv_ptr},
+                                       stream);
     } else {
       const int32_t num_comp_blocks =
           use_dev ? dev_bkt->sparse_comp_bucket : ((total_kv + 3) / 4);
@@ -1156,17 +1192,40 @@ struct Qwen4DualGpuEngine::Impl {
       const int32_t top_k_blocks = cfg.indexer_budget / 4;
       const int32_t local_keep = 32;
       const bool shared = (T > 1);
-      st = launch_indexer_topk_blocks(
-          rt.q_idx_i8, rt.q_idx_sc, nullptr, cache.k_comp_i8,
-          cache.k_comp_scale, T, num_comp_blocks, top_k_blocks, local_keep,
-          rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_ptr, rt.page_table);
+      st = launch_indexer_topk_blocks({.q_idx_i8 = rt.q_idx_i8,
+                                       .q_idx_scales = rt.q_idx_sc,
+                                       .k_comp_i8 = cache.k_comp_i8,
+                                       .k_comp_scale = cache.k_comp_scale,
+                                       .num_tokens = T,
+                                       .num_comp_blocks = num_comp_blocks,
+                                       .top_k_blocks = top_k_blocks,
+                                       .local_keep_blocks = local_keep,
+                                       .ws = &rt.attn_ws,
+                                       .cfg = &rt.attn_cfg,
+                                       .shared_across_tokens = shared,
+                                       .d_kv_len_before = d_kv_ptr,
+                                       .page_table = rt.page_table},
+                                      stream);
       if (!st.is_ok())
         return st;
       st = launch_int8_kv_flash_decode(
-          rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, cache.kv, rt.page_table,
-          kv_arg, rt.attn_ws.selected_blocks, top_k_blocks, T, rt.attn_out_bf16,
-          rt.attn_out_i8, rt.attn_out_sc, rt.attn_ws, rt.attn_cfg, stream,
-          shared, d_kv_ptr);
+          {.q_i8 = rt.q_i8,
+           .q_scales = rt.q_sc,
+           .q_gate = rt.proj_buf + gate_off,
+           .kv = &cache.kv,
+           .page_table = rt.page_table,
+           .kv_len = kv_arg,
+           .selected_blocks = rt.attn_ws.selected_blocks,
+           .num_selected_blocks = top_k_blocks,
+           .num_tokens = T,
+           .out_bf16 = rt.attn_out_bf16,
+           .out_int8 = rt.attn_out_i8,
+           .out_scales = rt.attn_out_sc,
+           .ws = &rt.attn_ws,
+           .cfg = &rt.attn_cfg,
+           .shared_selected_blocks = shared,
+           .d_kv_len_before = d_kv_ptr},
+          stream);
     }
     if (!st.is_ok())
       return st;
@@ -1356,24 +1415,46 @@ struct Qwen4DualGpuEngine::Impl {
           EDGENG_CUDA_CHECK(
               cudaStreamWaitEvent(stream, layer_wait->meta_ready, 0));
         }
-        auto st = launch_qwen4_ple_layer(
-            rt.x_hc, rt.ple_emb_dev, lw.ple.key_proj, lw.ple.value_proj,
-            lw.ple.norm_key_w, lw.ple.norm_query_w, lw.ple.norm_conv_w,
-            lw.ple.conv1d_w, rt.ple_conv_state, T, cfg.rms_norm_eps,
-            update_state, rt.ple_ws, &rt.lin_ws, stream);
+        auto st = launch_qwen4_ple_layer({.x_hc = rt.x_hc,
+                                          .ple_emb_bf16 = rt.ple_emb_dev,
+                                          .key_proj = &lw.ple.key_proj,
+                                          .value_proj = &lw.ple.value_proj,
+                                          .norm_key_w = lw.ple.norm_key_w,
+                                          .norm_query_w = lw.ple.norm_query_w,
+                                          .norm_conv_w = lw.ple.norm_conv_w,
+                                          .conv1d_w = lw.ple.conv1d_w,
+                                          .ple_conv_state = rt.ple_conv_state,
+                                          .num_tokens = T,
+                                          .eps = cfg.rms_norm_eps,
+                                          .update_conv_state = update_state,
+                                          .ws = &rt.ple_ws,
+                                          .lin_ws = &rt.lin_ws},
+                                         stream);
         if (!st.is_ok())
           return st;
       }
 
       // Attn GatedResidual (fused with previous layer's MLP PostInject!).
       auto st = launch_qwen4_gated_residual(
-          rt.x_hc, pending_mlp_inject ? rt.sub_out_reduced : nullptr, nullptr,
-          pending_mlp_inject ? rt.shared_out : nullptr,
-          pending_mlp_inject ? rt.shared_gate_logit : nullptr,
-          pending_mlp_inject ? rt.alpha_inj : nullptr, lw.attn_hc.hc_norm_w,
-          lw.attn_hc.block_inject_w, lw.attn_hc.down, lw.attn_hc.up,
-          rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj, T,
-          cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+          {.x_hc = rt.x_hc,
+           .prev_sub_out = pending_mlp_inject ? rt.sub_out_reduced : nullptr,
+           .prev_shared_out = pending_mlp_inject ? rt.shared_out : nullptr,
+           .prev_shared_gate_logit =
+               pending_mlp_inject ? rt.shared_gate_logit : nullptr,
+           .prev_alpha_inj = pending_mlp_inject ? rt.alpha_inj : nullptr,
+           .hc_norm_w = lw.attn_hc.hc_norm_w,
+           .block_inject_w = lw.attn_hc.block_inject_w,
+           .down_w = &lw.attn_hc.down,
+           .up_w = &lw.attn_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
+          stream);
       if (!st.is_ok())
         return st;
       pending_mlp_inject = false;
@@ -1422,10 +1503,22 @@ struct Qwen4DualGpuEngine::Impl {
 
       // MLP GatedResidual (ALWAYS fused with Attn/GDN PostInject!).
       st = launch_qwen4_gated_residual(
-          rt.x_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr, rt.alpha_inj,
-          lw.mlp_hc.hc_norm_w, lw.mlp_hc.block_inject_w, lw.mlp_hc.down,
-          lw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc,
-          rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+          {.x_hc = rt.x_hc,
+           .prev_sub_out = rt.sub_out_reduced,
+           .prev_alpha_inj = rt.alpha_inj,
+           .hc_norm_w = lw.mlp_hc.hc_norm_w,
+           .block_inject_w = lw.mlp_hc.block_inject_w,
+           .down_w = &lw.mlp_hc.down,
+           .up_w = &lw.mlp_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
+          stream);
       if (!st.is_ok())
         return st;
 
@@ -1464,13 +1557,25 @@ struct Qwen4DualGpuEngine::Impl {
         const auto &lw = rt.weights.layers[static_cast<size_t>(l)];
         // 1. Attn GatedResidual + Full Attention (kv_len-dependent!).
         st = launch_qwen4_gated_residual(
-            rt.x_hc, pending_mlp_inject ? rt.sub_out_reduced : nullptr, nullptr,
-            pending_mlp_inject ? rt.shared_out : nullptr,
-            pending_mlp_inject ? rt.shared_gate_logit : nullptr,
-            pending_mlp_inject ? rt.alpha_inj : nullptr, lw.attn_hc.hc_norm_w,
-            lw.attn_hc.block_inject_w, lw.attn_hc.down, lw.attn_hc.up,
-            rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj, T,
-            cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+            {.x_hc = rt.x_hc,
+             .prev_sub_out = pending_mlp_inject ? rt.sub_out_reduced : nullptr,
+             .prev_shared_out = pending_mlp_inject ? rt.shared_out : nullptr,
+             .prev_shared_gate_logit =
+                 pending_mlp_inject ? rt.shared_gate_logit : nullptr,
+             .prev_alpha_inj = pending_mlp_inject ? rt.alpha_inj : nullptr,
+             .hc_norm_w = lw.attn_hc.hc_norm_w,
+             .block_inject_w = lw.attn_hc.block_inject_w,
+             .down_w = &lw.attn_hc.down,
+             .up_w = &lw.attn_hc.up,
+             .out_bf16 = rt.sub_in_bf16,
+             .out_int8 = rt.sub_in_i8,
+             .out_scales = rt.sub_in_sc,
+             .next_alpha_inj = rt.alpha_inj,
+             .num_tokens = T,
+             .eps = cfg.rms_norm_eps,
+             .ws = &rt.hc_ws,
+             .lin_ws = &rt.lin_ws},
+            stream);
         if (!st.is_ok())
           return st;
         pending_mlp_inject = false;
@@ -1506,11 +1611,22 @@ struct Qwen4DualGpuEngine::Impl {
         //    kv_len-invariant -> CUDA Graph capturable across all 10 layers!).
         auto run_moe_half = [&](cudaStream_t s) -> Status {
           auto ms = launch_qwen4_gated_residual(
-              rt.x_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr,
-              rt.alpha_inj, lw.mlp_hc.hc_norm_w, lw.mlp_hc.block_inject_w,
-              lw.mlp_hc.down, lw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8,
-              rt.sub_in_sc, rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws,
-              &rt.lin_ws, s);
+              {.x_hc = rt.x_hc,
+               .prev_sub_out = rt.sub_out_reduced,
+               .prev_alpha_inj = rt.alpha_inj,
+               .hc_norm_w = lw.mlp_hc.hc_norm_w,
+               .block_inject_w = lw.mlp_hc.block_inject_w,
+               .down_w = &lw.mlp_hc.down,
+               .up_w = &lw.mlp_hc.up,
+               .out_bf16 = rt.sub_in_bf16,
+               .out_int8 = rt.sub_in_i8,
+               .out_scales = rt.sub_in_sc,
+               .next_alpha_inj = rt.alpha_inj,
+               .num_tokens = T,
+               .eps = cfg.rms_norm_eps,
+               .ws = &rt.hc_ws,
+               .lin_ws = &rt.lin_ws},
+              s);
           if (!ms.is_ok())
             return ms;
           ms = run_nvfp4_moe_and_shared(rt, lw, T, cfg, s);
@@ -1596,11 +1712,18 @@ struct Qwen4DualGpuEngine::Impl {
                                 bool use_draft_i4, const Qwen4Config &cfg,
                                 cudaStream_t stream,
                                 int32_t rand_u_offset = 0) {
-    auto st = launch_qwen4_gated_residual(
-        hc_src, nullptr, nullptr, nullptr, nullptr, nullptr, mixer.hc_norm_w,
-        nullptr, mixer.down, mixer.up, rt.sub_in_bf16, rt.sub_in_i8,
-        rt.sub_in_sc, nullptr, M_logits, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws,
-        stream);
+    auto st = launch_qwen4_gated_residual({.x_hc = hc_src,
+                                           .hc_norm_w = mixer.hc_norm_w,
+                                           .down_w = &mixer.down,
+                                           .up_w = &mixer.up,
+                                           .out_bf16 = rt.sub_in_bf16,
+                                           .out_int8 = rt.sub_in_i8,
+                                           .out_scales = rt.sub_in_sc,
+                                           .num_tokens = M_logits,
+                                           .eps = cfg.rms_norm_eps,
+                                           .ws = &rt.hc_ws,
+                                           .lin_ws = &rt.lin_ws},
+                                          stream);
     if (!st.is_ok())
       return st;
 
@@ -1672,31 +1795,73 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
     st = launch_qwen4_gated_residual(
-        rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-        mw.attn_hc.hc_norm_w, mw.attn_hc.block_inject_w, mw.attn_hc.down,
-        mw.attn_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, nullptr, T,
-        cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+        {.x_hc = rt.mtp_hc,
+         .hc_norm_w = mw.attn_hc.hc_norm_w,
+         .block_inject_w = mw.attn_hc.block_inject_w,
+         .down_w = &mw.attn_hc.down,
+         .up_w = &mw.attn_hc.up,
+         .out_bf16 = rt.sub_in_bf16,
+         .out_int8 = rt.sub_in_i8,
+         .out_scales = rt.sub_in_sc,
+         .num_tokens = T,
+         .eps = cfg.rms_norm_eps,
+         .ws = &rt.hc_ws,
+         .lin_ws = &rt.lin_ws},
+        stream);
     if (!st.is_ok())
       return st;
     st = launch_int8_linear(rt.sub_in_i8, rt.sub_in_sc, rt.proj_buf, nullptr, T,
                             mw.attn.qgkv_proj, &rt.lin_ws, stream);
     if (!st.is_ok())
       return st;
-    st = launch_qknorm_mrope_int8_kv_append(
-        rt.proj_buf + q_off, rt.proj_buf + k_off, rt.proj_buf + v_off,
-        mw.attn.q_norm_w, mw.attn.k_norm_w, rt.d_pos_ids, rt.d_slot_mapping,
-        rt.q_i8, rt.q_sc, rt.mtp_kv.kv, T, rt.attn_cfg, stream,
-        /*kv_only=*/true, d_valid_accept, pos_stride, pos_offset);
+    st = launch_qknorm_mrope_int8_kv_append({.q_in = rt.proj_buf + q_off,
+                                             .k_in = rt.proj_buf + k_off,
+                                             .v_in = rt.proj_buf + v_off,
+                                             .q_norm_w = mw.attn.q_norm_w,
+                                             .k_norm_w = mw.attn.k_norm_w,
+                                             .pos_ids = rt.d_pos_ids,
+                                             .slot_mapping = rt.d_slot_mapping,
+                                             .q_i8_out = rt.q_i8,
+                                             .q_scales_out = rt.q_sc,
+                                             .kv = &rt.mtp_kv.kv,
+                                             .num_tokens = T,
+                                             .cfg = &rt.attn_cfg,
+                                             .kv_only = true,
+                                             .d_valid_accept = d_valid_accept,
+                                             .pos_stride = pos_stride,
+                                             .pos_offset = pos_offset},
+                                            stream);
     if (!st.is_ok())
       return st;
     return launch_qwen4_indexer_prep(
-        rt.sub_in_i8, rt.sub_in_sc, mw.attn.index_qk_proj, mw.attn.idx_q_ln_w,
-        mw.attn.idx_k_ln_w, rt.d_pos_ids, mtp_kv_before, T, cfg.rms_norm_eps,
-        cfg.rope_theta, cfg.mrope_section[0], cfg.mrope_section[1],
-        cfg.mrope_section[2], rt.idx_qk_scratch, rt.q_idx_i8, rt.q_idx_sc,
-        rt.mtp_kv.k_raw_ring, rt.mtp_kv.k_pos_ring, rt.mtp_kv.k_comp_i8,
-        rt.mtp_kv.k_comp_scale, &rt.lin_ws, stream, d_kv_ptr, rt.page_table,
-        /*kv_only=*/true, d_valid_accept, pos_stride, pos_offset);
+        {.x_int8 = rt.sub_in_i8,
+         .x_scales = rt.sub_in_sc,
+         .index_qk_proj = &mw.attn.index_qk_proj,
+         .qk_scratch = rt.idx_qk_scratch,
+         .lin_ws = &rt.lin_ws,
+         .prep = {.q_ln_w = mw.attn.idx_q_ln_w,
+                  .k_ln_w = mw.attn.idx_k_ln_w,
+                  .pos_ids = rt.d_pos_ids,
+                  .kv_len_before = mtp_kv_before,
+                  .num_tokens = T,
+                  .eps = cfg.rms_norm_eps,
+                  .rope_theta = cfg.rope_theta,
+                  .mrope_sec0 = cfg.mrope_section[0],
+                  .mrope_sec1 = cfg.mrope_section[1],
+                  .mrope_sec2 = cfg.mrope_section[2],
+                  .q_idx_i8 = rt.q_idx_i8,
+                  .q_idx_scales = rt.q_idx_sc,
+                  .k_raw_cache = rt.mtp_kv.k_raw_ring,
+                  .k_pos_cache = rt.mtp_kv.k_pos_ring,
+                  .k_comp_i8 = rt.mtp_kv.k_comp_i8,
+                  .k_comp_scale = rt.mtp_kv.k_comp_scale,
+                  .d_kv_len_before = d_kv_ptr,
+                  .page_table = rt.page_table,
+                  .kv_only = true,
+                  .d_valid_accept = d_valid_accept,
+                  .pos_stride = pos_stride,
+                  .pos_offset = pos_offset}},
+        stream);
   }
 
   // Capturable single-step MTP Draft body on an explicit stream `s` (used both
@@ -1721,21 +1886,43 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
     st = launch_qwen4_gated_residual(
-        rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-        mw.attn_hc.hc_norm_w, mw.attn_hc.block_inject_w, mw.attn_hc.down,
-        mw.attn_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj,
-        1, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+        {.x_hc = rt.mtp_hc,
+         .hc_norm_w = mw.attn_hc.hc_norm_w,
+         .block_inject_w = mw.attn_hc.block_inject_w,
+         .down_w = &mw.attn_hc.down,
+         .up_w = &mw.attn_hc.up,
+         .out_bf16 = rt.sub_in_bf16,
+         .out_int8 = rt.sub_in_i8,
+         .out_scales = rt.sub_in_sc,
+         .next_alpha_inj = rt.alpha_inj,
+         .num_tokens = 1,
+         .eps = cfg.rms_norm_eps,
+         .ws = &rt.hc_ws,
+         .lin_ws = &rt.lin_ws},
+        s);
     if (!st.is_ok())
       return st;
     st = run_full_attn_sublayer(rt, mw.attn, rt.mtp_kv, mtp_kv_before, 1, cfg,
                                 s, dev_bkt);
     if (!st.is_ok())
       return st;
-    st = launch_qwen4_gated_residual(
-        rt.mtp_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr, rt.alpha_inj,
-        mw.mlp_hc.hc_norm_w, mw.mlp_hc.block_inject_w, mw.mlp_hc.down,
-        mw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj,
-        1, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+    st =
+        launch_qwen4_gated_residual({.x_hc = rt.mtp_hc,
+                                     .prev_sub_out = rt.sub_out_reduced,
+                                     .prev_alpha_inj = rt.alpha_inj,
+                                     .hc_norm_w = mw.mlp_hc.hc_norm_w,
+                                     .block_inject_w = mw.mlp_hc.block_inject_w,
+                                     .down_w = &mw.mlp_hc.down,
+                                     .up_w = &mw.mlp_hc.up,
+                                     .out_bf16 = rt.sub_in_bf16,
+                                     .out_int8 = rt.sub_in_i8,
+                                     .out_scales = rt.sub_in_sc,
+                                     .next_alpha_inj = rt.alpha_inj,
+                                     .num_tokens = 1,
+                                     .eps = cfg.rms_norm_eps,
+                                     .ws = &rt.hc_ws,
+                                     .lin_ws = &rt.lin_ws},
+                                    s);
     if (!st.is_ok())
       return st;
     st = launch_moe_router_slice_permute(
@@ -1748,11 +1935,21 @@ struct Qwen4DualGpuEngine::Impl {
     __nv_bfloat16 *moe_dst =
         do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_qwen4_mtp_w8a8_experts(
-        rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
-        mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
-        rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
-        rt.moe_ws.permuted_weights, rt.d_total_local_assign, moe_dst,
-        rt.mtp_moe_ws, 1, e_local, s);
+        {.x_int8 = rt.sub_in_i8,
+         .x_scales = rt.sub_in_sc,
+         .gate_up_i8 = mw.experts_gate_up_i8,
+         .gate_up_scales = mw.experts_gate_up_scales,
+         .down_i8 = mw.experts_down_i8,
+         .down_scales = mw.experts_down_scales,
+         .expert_offsets = rt.moe_ws.expert_offsets,
+         .permuted_tok_ids = rt.moe_ws.permuted_tok_ids,
+         .permuted_weights = rt.moe_ws.permuted_weights,
+         .d_total_local_assignments = rt.d_total_local_assign,
+         .out_bf16 = moe_dst,
+         .ws = &rt.mtp_moe_ws,
+         .num_tokens = 1,
+         .num_local_experts = e_local},
+        s);
     if (!st.is_ok())
       return st;
     if (do_split_ar) {
@@ -1822,18 +2019,39 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ps.is_ok())
         return ps;
       return launch_qwen4_gated_residual(
-          rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-          mw.attn_hc.hc_norm_w, mw.attn_hc.block_inject_w, mw.attn_hc.down,
-          mw.attn_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc,
-          rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+          {.x_hc = rt.mtp_hc,
+           .hc_norm_w = mw.attn_hc.hc_norm_w,
+           .block_inject_w = mw.attn_hc.block_inject_w,
+           .down_w = &mw.attn_hc.down,
+           .up_w = &mw.attn_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
+          s);
     };
 
     auto run_mtp_tail = [&](cudaStream_t s) -> Status {
       auto ts = launch_qwen4_gated_residual(
-          rt.mtp_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr,
-          rt.alpha_inj, mw.mlp_hc.hc_norm_w, mw.mlp_hc.block_inject_w,
-          mw.mlp_hc.down, mw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8,
-          rt.sub_in_sc, rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws,
+          {.x_hc = rt.mtp_hc,
+           .prev_sub_out = rt.sub_out_reduced,
+           .prev_alpha_inj = rt.alpha_inj,
+           .hc_norm_w = mw.mlp_hc.hc_norm_w,
+           .block_inject_w = mw.mlp_hc.block_inject_w,
+           .down_w = &mw.mlp_hc.down,
+           .up_w = &mw.mlp_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
           s);
       if (!ts.is_ok())
         return ts;
@@ -1849,11 +2067,21 @@ struct Qwen4DualGpuEngine::Impl {
       __nv_bfloat16 *moe_dst =
           do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
       ts = launch_qwen4_mtp_w8a8_experts(
-          rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
-          mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
-          rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
-          rt.moe_ws.permuted_weights, rt.d_total_local_assign, moe_dst,
-          rt.mtp_moe_ws, T, e_local, s);
+          {.x_int8 = rt.sub_in_i8,
+           .x_scales = rt.sub_in_sc,
+           .gate_up_i8 = mw.experts_gate_up_i8,
+           .gate_up_scales = mw.experts_gate_up_scales,
+           .down_i8 = mw.experts_down_i8,
+           .down_scales = mw.experts_down_scales,
+           .expert_offsets = rt.moe_ws.expert_offsets,
+           .permuted_tok_ids = rt.moe_ws.permuted_tok_ids,
+           .permuted_weights = rt.moe_ws.permuted_weights,
+           .d_total_local_assignments = rt.d_total_local_assign,
+           .out_bf16 = moe_dst,
+           .ws = &rt.mtp_moe_ws,
+           .num_tokens = T,
+           .num_local_experts = e_local},
+          s);
       if (!ts.is_ok())
         return ts;
 
@@ -2073,19 +2301,44 @@ struct Qwen4DualGpuEngine::Impl {
         int8_t *q_idx_b = rt.q_idx_i8 + static_cast<size_t>(tok_off) * 4 * 128;
         float *q_idx_sc_b = rt.q_idx_sc + static_cast<size_t>(tok_off) * 4;
 
-        st = launch_qknorm_mrope_int8_kv_append(
-            p_b + q_off, p_b + k_off, p_b + v_off, aw.q_norm_w, aw.k_norm_w,
-            pos_b, slot_b, q_i8_b, q_sc_b, cache.kv, w0, rt.attn_cfg, stream);
+        st = launch_qknorm_mrope_int8_kv_append({.q_in = p_b + q_off,
+                                                 .k_in = p_b + k_off,
+                                                 .v_in = p_b + v_off,
+                                                 .q_norm_w = aw.q_norm_w,
+                                                 .k_norm_w = aw.k_norm_w,
+                                                 .pos_ids = pos_b,
+                                                 .slot_mapping = slot_b,
+                                                 .q_i8_out = q_i8_b,
+                                                 .q_scales_out = q_sc_b,
+                                                 .kv = &cache.kv,
+                                                 .num_tokens = w0,
+                                                 .cfg = &rt.attn_cfg},
+                                                stream);
         if (!st.is_ok())
           return st;
 
         st = launch_qwen4_indexer_prep_from_proj(
-            rt.idx_qk_scratch + static_cast<size_t>(tok_off) * 640,
-            aw.idx_q_ln_w, aw.idx_k_ln_w, pos_b, kv_before, w0,
-            cfg.rms_norm_eps, cfg.rope_theta, cfg.mrope_section[0],
-            cfg.mrope_section[1], cfg.mrope_section[2], q_idx_b, q_idx_sc_b,
-            cache.k_raw_ring, cache.k_pos_ring, cache.k_comp_i8,
-            cache.k_comp_scale, stream, d_kv_b, sl.d_page_table);
+            {.qk_proj_bf16 =
+                 rt.idx_qk_scratch + static_cast<size_t>(tok_off) * 640,
+             .q_ln_w = aw.idx_q_ln_w,
+             .k_ln_w = aw.idx_k_ln_w,
+             .pos_ids = pos_b,
+             .kv_len_before = kv_before,
+             .num_tokens = w0,
+             .eps = cfg.rms_norm_eps,
+             .rope_theta = cfg.rope_theta,
+             .mrope_sec0 = cfg.mrope_section[0],
+             .mrope_sec1 = cfg.mrope_section[1],
+             .mrope_sec2 = cfg.mrope_section[2],
+             .q_idx_i8 = q_idx_b,
+             .q_idx_scales = q_idx_sc_b,
+             .k_raw_cache = cache.k_raw_ring,
+             .k_pos_cache = cache.k_pos_ring,
+             .k_comp_i8 = cache.k_comp_i8,
+             .k_comp_scale = cache.k_comp_scale,
+             .d_kv_len_before = d_kv_b,
+             .page_table = sl.d_page_table},
+            stream);
         if (!st.is_ok())
           return st;
 
@@ -2101,10 +2354,21 @@ struct Qwen4DualGpuEngine::Impl {
       if (all_dense) {
         const int32_t kv_arg =
             use_dev ? dev_bkt->dense_kv_bucket : max_total_kv;
-        st = launch_int8_kv_flash_decode_batch(
-            rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, cache0.kv, bdesc, kv_arg,
-            nullptr, 0, w0, rt.attn_out_bf16, rt.attn_out_i8, rt.attn_out_sc,
-            rt.attn_ws, rt.attn_cfg, stream, d_kv_all);
+        st =
+            launch_int8_kv_flash_decode_batch({.q_i8 = rt.q_i8,
+                                               .q_scales = rt.q_sc,
+                                               .q_gate = rt.proj_buf + gate_off,
+                                               .kv = &cache0.kv,
+                                               .batch = &bdesc,
+                                               .kv_len_bucket = kv_arg,
+                                               .tokens_per_slot = w0,
+                                               .out_bf16 = rt.attn_out_bf16,
+                                               .out_int8 = rt.attn_out_i8,
+                                               .out_scales = rt.attn_out_sc,
+                                               .ws = &rt.attn_ws,
+                                               .cfg = &rt.attn_cfg,
+                                               .d_kv_lens_before = d_kv_all},
+                                              stream);
         if (!st.is_ok())
           return st;
       } else {
@@ -2115,16 +2379,38 @@ struct Qwen4DualGpuEngine::Impl {
         const int32_t top_k_blocks = cfg.indexer_budget / 4;
         const int32_t local_keep = 32;
         st = launch_indexer_topk_blocks_batch(
-            rt.q_idx_i8, rt.q_idx_sc, nullptr, cache0.k_comp_i8,
-            cache0.k_comp_scale, w0, num_comp_bucket, top_k_blocks, local_keep,
-            bdesc, rt.attn_ws, rt.attn_cfg, stream, d_kv_all);
+            {.q_idx_i8 = rt.q_idx_i8,
+             .q_idx_scales = rt.q_idx_sc,
+             .k_comp_i8 = cache0.k_comp_i8,
+             .k_comp_scale = cache0.k_comp_scale,
+             .tokens_per_slot = w0,
+             .max_comp_blocks_bucket = num_comp_bucket,
+             .top_k_blocks = top_k_blocks,
+             .local_keep_blocks = local_keep,
+             .batch = &bdesc,
+             .ws = &rt.attn_ws,
+             .cfg = &rt.attn_cfg,
+             .d_kv_lens_before = d_kv_all},
+            stream);
         if (!st.is_ok())
           return st;
         st = launch_int8_kv_flash_decode_batch(
-            rt.q_i8, rt.q_sc, rt.proj_buf + gate_off, cache0.kv, bdesc, kv_arg,
-            rt.attn_ws.selected_blocks, top_k_blocks, w0, rt.attn_out_bf16,
-            rt.attn_out_i8, rt.attn_out_sc, rt.attn_ws, rt.attn_cfg, stream,
-            d_kv_all);
+            {.q_i8 = rt.q_i8,
+             .q_scales = rt.q_sc,
+             .q_gate = rt.proj_buf + gate_off,
+             .kv = &cache0.kv,
+             .batch = &bdesc,
+             .kv_len_bucket = kv_arg,
+             .selected_blocks = rt.attn_ws.selected_blocks,
+             .num_selected_blocks = top_k_blocks,
+             .tokens_per_slot = w0,
+             .out_bf16 = rt.attn_out_bf16,
+             .out_int8 = rt.attn_out_i8,
+             .out_scales = rt.attn_out_sc,
+             .ws = &rt.attn_ws,
+             .cfg = &rt.attn_cfg,
+             .d_kv_lens_before = d_kv_all},
+            stream);
         if (!st.is_ok())
           return st;
       }
@@ -2147,19 +2433,44 @@ struct Qwen4DualGpuEngine::Impl {
         int8_t *q_i8_b = rt.q_i8 + static_cast<size_t>(tok_off) * hq_l * D;
         float *q_sc_b = rt.q_sc + static_cast<size_t>(tok_off) * hq_l;
 
-        st = launch_qknorm_mrope_int8_kv_append(
-            p_b + q_off, p_b + k_off, p_b + v_off, aw.q_norm_w, aw.k_norm_w,
-            pos_b, slot_b, q_i8_b, q_sc_b, cache.kv, w_b, rt.attn_cfg, stream);
+        st = launch_qknorm_mrope_int8_kv_append({.q_in = p_b + q_off,
+                                                 .k_in = p_b + k_off,
+                                                 .v_in = p_b + v_off,
+                                                 .q_norm_w = aw.q_norm_w,
+                                                 .k_norm_w = aw.k_norm_w,
+                                                 .pos_ids = pos_b,
+                                                 .slot_mapping = slot_b,
+                                                 .q_i8_out = q_i8_b,
+                                                 .q_scales_out = q_sc_b,
+                                                 .kv = &cache.kv,
+                                                 .num_tokens = w_b,
+                                                 .cfg = &rt.attn_cfg},
+                                                stream);
         if (!st.is_ok())
           return st;
 
         st = launch_qwen4_indexer_prep_from_proj(
-            rt.idx_qk_scratch + static_cast<size_t>(tok_off) * 640,
-            aw.idx_q_ln_w, aw.idx_k_ln_w, pos_b, kv_before, w_b,
-            cfg.rms_norm_eps, cfg.rope_theta, cfg.mrope_section[0],
-            cfg.mrope_section[1], cfg.mrope_section[2], rt.q_idx_i8,
-            rt.q_idx_sc, cache.k_raw_ring, cache.k_pos_ring, cache.k_comp_i8,
-            cache.k_comp_scale, stream, d_kv_b, sl.d_page_table);
+            {.qk_proj_bf16 =
+                 rt.idx_qk_scratch + static_cast<size_t>(tok_off) * 640,
+             .q_ln_w = aw.idx_q_ln_w,
+             .k_ln_w = aw.idx_k_ln_w,
+             .pos_ids = pos_b,
+             .kv_len_before = kv_before,
+             .num_tokens = w_b,
+             .eps = cfg.rms_norm_eps,
+             .rope_theta = cfg.rope_theta,
+             .mrope_sec0 = cfg.mrope_section[0],
+             .mrope_sec1 = cfg.mrope_section[1],
+             .mrope_sec2 = cfg.mrope_section[2],
+             .q_idx_i8 = rt.q_idx_i8,
+             .q_idx_scales = rt.q_idx_sc,
+             .k_raw_cache = cache.k_raw_ring,
+             .k_pos_cache = cache.k_pos_ring,
+             .k_comp_i8 = cache.k_comp_i8,
+             .k_comp_scale = cache.k_comp_scale,
+             .d_kv_len_before = d_kv_b,
+             .page_table = sl.d_page_table},
+            stream);
         if (!st.is_ok())
           return st;
 
@@ -2172,10 +2483,20 @@ struct Qwen4DualGpuEngine::Impl {
             use_dev ? dev_bkt->is_sparse[b] : (total_kv > cfg.indexer_budget);
         if (!slot_sparse) {
           const int32_t kv_arg = use_dev ? dev_bkt->dense_kv_bucket : total_kv;
-          st = launch_int8_kv_flash_decode(
-              q_i8_b, q_sc_b, p_b + gate_off, cache.kv, sl.d_page_table, kv_arg,
-              nullptr, 0, w_b, ao_bf, ao_i8, ao_sc, rt.attn_ws, rt.attn_cfg,
-              stream, false, d_kv_b);
+          st = launch_int8_kv_flash_decode({.q_i8 = q_i8_b,
+                                            .q_scales = q_sc_b,
+                                            .q_gate = p_b + gate_off,
+                                            .kv = &cache.kv,
+                                            .page_table = sl.d_page_table,
+                                            .kv_len = kv_arg,
+                                            .num_tokens = w_b,
+                                            .out_bf16 = ao_bf,
+                                            .out_int8 = ao_i8,
+                                            .out_scales = ao_sc,
+                                            .ws = &rt.attn_ws,
+                                            .cfg = &rt.attn_cfg,
+                                            .d_kv_len_before = d_kv_b},
+                                           stream);
         } else {
           const int32_t num_comp_blocks =
               use_dev ? dev_bkt->sparse_comp_bucket : ((total_kv + 3) / 4);
@@ -2184,17 +2505,40 @@ struct Qwen4DualGpuEngine::Impl {
           const int32_t top_k_blocks = cfg.indexer_budget / 4;
           const int32_t local_keep = 32;
           const bool shared = (w_b > 1);
-          st = launch_indexer_topk_blocks(
-              rt.q_idx_i8, rt.q_idx_sc, nullptr, cache.k_comp_i8,
-              cache.k_comp_scale, w_b, num_comp_blocks, top_k_blocks,
-              local_keep, rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_b,
-              sl.d_page_table);
+          st = launch_indexer_topk_blocks({.q_idx_i8 = rt.q_idx_i8,
+                                           .q_idx_scales = rt.q_idx_sc,
+                                           .k_comp_i8 = cache.k_comp_i8,
+                                           .k_comp_scale = cache.k_comp_scale,
+                                           .num_tokens = w_b,
+                                           .num_comp_blocks = num_comp_blocks,
+                                           .top_k_blocks = top_k_blocks,
+                                           .local_keep_blocks = local_keep,
+                                           .ws = &rt.attn_ws,
+                                           .cfg = &rt.attn_cfg,
+                                           .shared_across_tokens = shared,
+                                           .d_kv_len_before = d_kv_b,
+                                           .page_table = sl.d_page_table},
+                                          stream);
           if (!st.is_ok())
             return st;
           st = launch_int8_kv_flash_decode(
-              q_i8_b, q_sc_b, p_b + gate_off, cache.kv, sl.d_page_table, kv_arg,
-              rt.attn_ws.selected_blocks, top_k_blocks, w_b, ao_bf, ao_i8,
-              ao_sc, rt.attn_ws, rt.attn_cfg, stream, shared, d_kv_b);
+              {.q_i8 = q_i8_b,
+               .q_scales = q_sc_b,
+               .q_gate = p_b + gate_off,
+               .kv = &cache.kv,
+               .page_table = sl.d_page_table,
+               .kv_len = kv_arg,
+               .selected_blocks = rt.attn_ws.selected_blocks,
+               .num_selected_blocks = top_k_blocks,
+               .num_tokens = w_b,
+               .out_bf16 = ao_bf,
+               .out_int8 = ao_i8,
+               .out_scales = ao_sc,
+               .ws = &rt.attn_ws,
+               .cfg = &rt.attn_cfg,
+               .shared_selected_blocks = shared,
+               .d_kv_len_before = d_kv_b},
+              stream);
         }
         if (!st.is_ok())
           return st;
@@ -2331,24 +2675,46 @@ struct Qwen4DualGpuEngine::Impl {
           pws.gv_normed =
               rt.ple_ws.gv_normed + static_cast<size_t>(b) * W * hc_dim;
           auto st = launch_qwen4_ple_layer(
-              rt.x_hc + static_cast<size_t>(b) * W * hc_dim,
-              rt.ple_emb_dev + static_cast<size_t>(b) * W * H, lw.ple.key_proj,
-              lw.ple.value_proj, lw.ple.norm_key_w, lw.ple.norm_query_w,
-              lw.ple.norm_conv_w, lw.ple.conv1d_w, sl.ple_conv_state, W,
-              cfg.rms_norm_eps, update_state, pws, &rt.lin_ws, stream);
+              {.x_hc = rt.x_hc + static_cast<size_t>(b) * W * hc_dim,
+               .ple_emb_bf16 = rt.ple_emb_dev + static_cast<size_t>(b) * W * H,
+               .key_proj = &lw.ple.key_proj,
+               .value_proj = &lw.ple.value_proj,
+               .norm_key_w = lw.ple.norm_key_w,
+               .norm_query_w = lw.ple.norm_query_w,
+               .norm_conv_w = lw.ple.norm_conv_w,
+               .conv1d_w = lw.ple.conv1d_w,
+               .ple_conv_state = sl.ple_conv_state,
+               .num_tokens = W,
+               .eps = cfg.rms_norm_eps,
+               .update_conv_state = update_state,
+               .ws = &pws,
+               .lin_ws = &rt.lin_ws},
+              stream);
           if (!st.is_ok())
             return st;
         }
       }
 
       auto st = launch_qwen4_gated_residual(
-          rt.x_hc, pending_mlp_inject ? rt.sub_out_reduced : nullptr, nullptr,
-          pending_mlp_inject ? rt.shared_out : nullptr,
-          pending_mlp_inject ? rt.shared_gate_logit : nullptr,
-          pending_mlp_inject ? rt.alpha_inj : nullptr, lw.attn_hc.hc_norm_w,
-          lw.attn_hc.block_inject_w, lw.attn_hc.down, lw.attn_hc.up,
-          rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj, T,
-          cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+          {.x_hc = rt.x_hc,
+           .prev_sub_out = pending_mlp_inject ? rt.sub_out_reduced : nullptr,
+           .prev_shared_out = pending_mlp_inject ? rt.shared_out : nullptr,
+           .prev_shared_gate_logit =
+               pending_mlp_inject ? rt.shared_gate_logit : nullptr,
+           .prev_alpha_inj = pending_mlp_inject ? rt.alpha_inj : nullptr,
+           .hc_norm_w = lw.attn_hc.hc_norm_w,
+           .block_inject_w = lw.attn_hc.block_inject_w,
+           .down_w = &lw.attn_hc.down,
+           .up_w = &lw.attn_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
+          stream);
       if (!st.is_ok())
         return st;
       pending_mlp_inject = false;
@@ -2376,10 +2742,22 @@ struct Qwen4DualGpuEngine::Impl {
         return st;
 
       st = launch_qwen4_gated_residual(
-          rt.x_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr, rt.alpha_inj,
-          lw.mlp_hc.hc_norm_w, lw.mlp_hc.block_inject_w, lw.mlp_hc.down,
-          lw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc,
-          rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+          {.x_hc = rt.x_hc,
+           .prev_sub_out = rt.sub_out_reduced,
+           .prev_alpha_inj = rt.alpha_inj,
+           .hc_norm_w = lw.mlp_hc.hc_norm_w,
+           .block_inject_w = lw.mlp_hc.block_inject_w,
+           .down_w = &lw.mlp_hc.down,
+           .up_w = &lw.mlp_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
+          stream);
       if (!st.is_ok())
         return st;
 
@@ -2419,13 +2797,25 @@ struct Qwen4DualGpuEngine::Impl {
       if (cfg.layer_types[static_cast<size_t>(l)] == LayerType::FullAttention) {
         const auto &lw = rt.weights.layers[static_cast<size_t>(l)];
         st = launch_qwen4_gated_residual(
-            rt.x_hc, pending_mlp_inject ? rt.sub_out_reduced : nullptr, nullptr,
-            pending_mlp_inject ? rt.shared_out : nullptr,
-            pending_mlp_inject ? rt.shared_gate_logit : nullptr,
-            pending_mlp_inject ? rt.alpha_inj : nullptr, lw.attn_hc.hc_norm_w,
-            lw.attn_hc.block_inject_w, lw.attn_hc.down, lw.attn_hc.up,
-            rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj, T,
-            cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+            {.x_hc = rt.x_hc,
+             .prev_sub_out = pending_mlp_inject ? rt.sub_out_reduced : nullptr,
+             .prev_shared_out = pending_mlp_inject ? rt.shared_out : nullptr,
+             .prev_shared_gate_logit =
+                 pending_mlp_inject ? rt.shared_gate_logit : nullptr,
+             .prev_alpha_inj = pending_mlp_inject ? rt.alpha_inj : nullptr,
+             .hc_norm_w = lw.attn_hc.hc_norm_w,
+             .block_inject_w = lw.attn_hc.block_inject_w,
+             .down_w = &lw.attn_hc.down,
+             .up_w = &lw.attn_hc.up,
+             .out_bf16 = rt.sub_in_bf16,
+             .out_int8 = rt.sub_in_i8,
+             .out_scales = rt.sub_in_sc,
+             .next_alpha_inj = rt.alpha_inj,
+             .num_tokens = T,
+             .eps = cfg.rms_norm_eps,
+             .ws = &rt.hc_ws,
+             .lin_ws = &rt.lin_ws},
+            stream);
         if (!st.is_ok())
           return st;
         pending_mlp_inject = false;
@@ -2448,11 +2838,22 @@ struct Qwen4DualGpuEngine::Impl {
 
         auto run_moe_half = [&](cudaStream_t s) -> Status {
           auto ms = launch_qwen4_gated_residual(
-              rt.x_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr,
-              rt.alpha_inj, lw.mlp_hc.hc_norm_w, lw.mlp_hc.block_inject_w,
-              lw.mlp_hc.down, lw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8,
-              rt.sub_in_sc, rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws,
-              &rt.lin_ws, s);
+              {.x_hc = rt.x_hc,
+               .prev_sub_out = rt.sub_out_reduced,
+               .prev_alpha_inj = rt.alpha_inj,
+               .hc_norm_w = lw.mlp_hc.hc_norm_w,
+               .block_inject_w = lw.mlp_hc.block_inject_w,
+               .down_w = &lw.mlp_hc.down,
+               .up_w = &lw.mlp_hc.up,
+               .out_bf16 = rt.sub_in_bf16,
+               .out_int8 = rt.sub_in_i8,
+               .out_scales = rt.sub_in_sc,
+               .next_alpha_inj = rt.alpha_inj,
+               .num_tokens = T,
+               .eps = cfg.rms_norm_eps,
+               .ws = &rt.hc_ws,
+               .lin_ws = &rt.lin_ws},
+              s);
           if (!ms.is_ok())
             return ms;
           ms = run_nvfp4_moe_and_shared(rt, lw, T, cfg, s);
@@ -2554,18 +2955,39 @@ struct Qwen4DualGpuEngine::Impl {
       if (!ps.is_ok())
         return ps;
       return launch_qwen4_gated_residual(
-          rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-          mw.attn_hc.hc_norm_w, mw.attn_hc.block_inject_w, mw.attn_hc.down,
-          mw.attn_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc,
-          rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+          {.x_hc = rt.mtp_hc,
+           .hc_norm_w = mw.attn_hc.hc_norm_w,
+           .block_inject_w = mw.attn_hc.block_inject_w,
+           .down_w = &mw.attn_hc.down,
+           .up_w = &mw.attn_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
+          s);
     };
 
     auto run_tail = [&](cudaStream_t s) -> Status {
       auto ts = launch_qwen4_gated_residual(
-          rt.mtp_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr,
-          rt.alpha_inj, mw.mlp_hc.hc_norm_w, mw.mlp_hc.block_inject_w,
-          mw.mlp_hc.down, mw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8,
-          rt.sub_in_sc, rt.alpha_inj, T, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws,
+          {.x_hc = rt.mtp_hc,
+           .prev_sub_out = rt.sub_out_reduced,
+           .prev_alpha_inj = rt.alpha_inj,
+           .hc_norm_w = mw.mlp_hc.hc_norm_w,
+           .block_inject_w = mw.mlp_hc.block_inject_w,
+           .down_w = &mw.mlp_hc.down,
+           .up_w = &mw.mlp_hc.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .next_alpha_inj = rt.alpha_inj,
+           .num_tokens = T,
+           .eps = cfg.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
           s);
       if (!ts.is_ok())
         return ts;
@@ -2581,11 +3003,21 @@ struct Qwen4DualGpuEngine::Impl {
       __nv_bfloat16 *moe_dst =
           do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
       ts = launch_qwen4_mtp_w8a8_experts(
-          rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
-          mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
-          rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
-          rt.moe_ws.permuted_weights, rt.d_total_local_assign, moe_dst,
-          rt.mtp_moe_ws, T, e_local, s);
+          {.x_int8 = rt.sub_in_i8,
+           .x_scales = rt.sub_in_sc,
+           .gate_up_i8 = mw.experts_gate_up_i8,
+           .gate_up_scales = mw.experts_gate_up_scales,
+           .down_i8 = mw.experts_down_i8,
+           .down_scales = mw.experts_down_scales,
+           .expert_offsets = rt.moe_ws.expert_offsets,
+           .permuted_tok_ids = rt.moe_ws.permuted_tok_ids,
+           .permuted_weights = rt.moe_ws.permuted_weights,
+           .d_total_local_assignments = rt.d_total_local_assign,
+           .out_bf16 = moe_dst,
+           .ws = &rt.mtp_moe_ws,
+           .num_tokens = T,
+           .num_local_experts = e_local},
+          s);
       if (!ts.is_ok())
         return ts;
 
@@ -2629,11 +3061,18 @@ struct Qwen4DualGpuEngine::Impl {
               cudaMemcpyDeviceToDevice, s));
         }
 
-        ts = launch_qwen4_gated_residual(
-            rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-            mw.final_mixer.hc_norm_w, nullptr, mw.final_mixer.down,
-            mw.final_mixer.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc,
-            nullptr, B, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+        ts = launch_qwen4_gated_residual({.x_hc = rt.mtp_hc,
+                                          .hc_norm_w = mw.final_mixer.hc_norm_w,
+                                          .down_w = &mw.final_mixer.down,
+                                          .up_w = &mw.final_mixer.up,
+                                          .out_bf16 = rt.sub_in_bf16,
+                                          .out_int8 = rt.sub_in_i8,
+                                          .out_scales = rt.sub_in_sc,
+                                          .num_tokens = B,
+                                          .eps = cfg.rms_norm_eps,
+                                          .ws = &rt.hc_ws,
+                                          .lin_ws = &rt.lin_ws},
+                                         s);
         if (!ts.is_ok())
           return ts;
         if (rt.weights.lm_head_draft_i4.w_q4 && B >= 1 && B <= 4) {
@@ -2784,10 +3223,19 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
     st = launch_qwen4_gated_residual(
-        rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-        mw.attn_hc.hc_norm_w, mw.attn_hc.block_inject_w, mw.attn_hc.down,
-        mw.attn_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, nullptr, T,
-        cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, stream);
+        {.x_hc = rt.mtp_hc,
+         .hc_norm_w = mw.attn_hc.hc_norm_w,
+         .block_inject_w = mw.attn_hc.block_inject_w,
+         .down_w = &mw.attn_hc.down,
+         .up_w = &mw.attn_hc.up,
+         .out_bf16 = rt.sub_in_bf16,
+         .out_int8 = rt.sub_in_i8,
+         .out_scales = rt.sub_in_sc,
+         .num_tokens = T,
+         .eps = cfg.rms_norm_eps,
+         .ws = &rt.hc_ws,
+         .lin_ws = &rt.lin_ws},
+        stream);
     if (!st.is_ok())
       return st;
     st = launch_int8_linear(rt.sub_in_i8, rt.sub_in_sc, rt.proj_buf, nullptr, T,
@@ -2811,21 +3259,50 @@ struct Qwen4DualGpuEngine::Impl {
       const int32_t *d_acc_b =
           (d_valid_accept != nullptr) ? (d_valid_accept + b) : nullptr;
 
-      st = launch_qknorm_mrope_int8_kv_append(
-          p_b + q_off, p_b + k_off, p_b + v_off, mw.attn.q_norm_w,
-          mw.attn.k_norm_w, pos_b, slot_b, rt.q_i8, rt.q_sc, sl.mtp_kv.kv, K,
-          rt.attn_cfg, stream, /*kv_only=*/true, d_acc_b, /*pos_stride=*/W,
-          pos_offset);
+      st = launch_qknorm_mrope_int8_kv_append({.q_in = p_b + q_off,
+                                               .k_in = p_b + k_off,
+                                               .v_in = p_b + v_off,
+                                               .q_norm_w = mw.attn.q_norm_w,
+                                               .k_norm_w = mw.attn.k_norm_w,
+                                               .pos_ids = pos_b,
+                                               .slot_mapping = slot_b,
+                                               .q_i8_out = rt.q_i8,
+                                               .q_scales_out = rt.q_sc,
+                                               .kv = &sl.mtp_kv.kv,
+                                               .num_tokens = K,
+                                               .cfg = &rt.attn_cfg,
+                                               .kv_only = true,
+                                               .d_valid_accept = d_acc_b,
+                                               .pos_stride = W,
+                                               .pos_offset = pos_offset},
+                                              stream);
       if (!st.is_ok())
         return st;
       st = launch_qwen4_indexer_prep_from_proj(
-          rt.idx_qk_scratch + static_cast<size_t>(b * K) * 640,
-          mw.attn.idx_q_ln_w, mw.attn.idx_k_ln_w, pos_b, kv_lens_before[b], K,
-          cfg.rms_norm_eps, cfg.rope_theta, cfg.mrope_section[0],
-          cfg.mrope_section[1], cfg.mrope_section[2], rt.q_idx_i8, rt.q_idx_sc,
-          sl.mtp_kv.k_raw_ring, sl.mtp_kv.k_pos_ring, sl.mtp_kv.k_comp_i8,
-          sl.mtp_kv.k_comp_scale, stream, d_kv_b, sl.d_page_table,
-          /*kv_only=*/true, d_acc_b, /*pos_stride=*/W, pos_offset);
+          {.qk_proj_bf16 = rt.idx_qk_scratch + static_cast<size_t>(b * K) * 640,
+           .q_ln_w = mw.attn.idx_q_ln_w,
+           .k_ln_w = mw.attn.idx_k_ln_w,
+           .pos_ids = pos_b,
+           .kv_len_before = kv_lens_before[b],
+           .num_tokens = K,
+           .eps = cfg.rms_norm_eps,
+           .rope_theta = cfg.rope_theta,
+           .mrope_sec0 = cfg.mrope_section[0],
+           .mrope_sec1 = cfg.mrope_section[1],
+           .mrope_sec2 = cfg.mrope_section[2],
+           .q_idx_i8 = rt.q_idx_i8,
+           .q_idx_scales = rt.q_idx_sc,
+           .k_raw_cache = sl.mtp_kv.k_raw_ring,
+           .k_pos_cache = sl.mtp_kv.k_pos_ring,
+           .k_comp_i8 = sl.mtp_kv.k_comp_i8,
+           .k_comp_scale = sl.mtp_kv.k_comp_scale,
+           .d_kv_len_before = d_kv_b,
+           .page_table = sl.d_page_table,
+           .kv_only = true,
+           .d_valid_accept = d_acc_b,
+           .pos_stride = W,
+           .pos_offset = pos_offset},
+          stream);
       if (!st.is_ok())
         return st;
     }
@@ -2861,10 +3338,20 @@ struct Qwen4DualGpuEngine::Impl {
     if (!st.is_ok())
       return st;
     st = launch_qwen4_gated_residual(
-        rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-        mw.attn_hc.hc_norm_w, mw.attn_hc.block_inject_w, mw.attn_hc.down,
-        mw.attn_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj,
-        B, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+        {.x_hc = rt.mtp_hc,
+         .hc_norm_w = mw.attn_hc.hc_norm_w,
+         .block_inject_w = mw.attn_hc.block_inject_w,
+         .down_w = &mw.attn_hc.down,
+         .up_w = &mw.attn_hc.up,
+         .out_bf16 = rt.sub_in_bf16,
+         .out_int8 = rt.sub_in_i8,
+         .out_scales = rt.sub_in_sc,
+         .next_alpha_inj = rt.alpha_inj,
+         .num_tokens = B,
+         .eps = cfg.rms_norm_eps,
+         .ws = &rt.hc_ws,
+         .lin_ws = &rt.lin_ws},
+        s);
     if (!st.is_ok())
       return st;
     st = run_full_attn_sublayer_batch(rt, mw.attn, slot_ids, mtp_kv_before,
@@ -2872,11 +3359,23 @@ struct Qwen4DualGpuEngine::Impl {
                                       0, cfg, s, dev_bkt);
     if (!st.is_ok())
       return st;
-    st = launch_qwen4_gated_residual(
-        rt.mtp_hc, rt.sub_out_reduced, nullptr, nullptr, nullptr, rt.alpha_inj,
-        mw.mlp_hc.hc_norm_w, mw.mlp_hc.block_inject_w, mw.mlp_hc.down,
-        mw.mlp_hc.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, rt.alpha_inj,
-        B, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+    st =
+        launch_qwen4_gated_residual({.x_hc = rt.mtp_hc,
+                                     .prev_sub_out = rt.sub_out_reduced,
+                                     .prev_alpha_inj = rt.alpha_inj,
+                                     .hc_norm_w = mw.mlp_hc.hc_norm_w,
+                                     .block_inject_w = mw.mlp_hc.block_inject_w,
+                                     .down_w = &mw.mlp_hc.down,
+                                     .up_w = &mw.mlp_hc.up,
+                                     .out_bf16 = rt.sub_in_bf16,
+                                     .out_int8 = rt.sub_in_i8,
+                                     .out_scales = rt.sub_in_sc,
+                                     .next_alpha_inj = rt.alpha_inj,
+                                     .num_tokens = B,
+                                     .eps = cfg.rms_norm_eps,
+                                     .ws = &rt.hc_ws,
+                                     .lin_ws = &rt.lin_ws},
+                                    s);
     if (!st.is_ok())
       return st;
     st = launch_moe_router_slice_permute(
@@ -2889,11 +3388,21 @@ struct Qwen4DualGpuEngine::Impl {
     __nv_bfloat16 *moe_dst =
         do_split_ar ? rt.sub_out_local : rt.sub_out_reduced;
     st = launch_qwen4_mtp_w8a8_experts(
-        rt.sub_in_i8, rt.sub_in_sc, mw.experts_gate_up_i8,
-        mw.experts_gate_up_scales, mw.experts_down_i8, mw.experts_down_scales,
-        rt.moe_ws.expert_offsets, rt.moe_ws.permuted_tok_ids,
-        rt.moe_ws.permuted_weights, rt.d_total_local_assign, moe_dst,
-        rt.mtp_moe_ws, B, e_local, s);
+        {.x_int8 = rt.sub_in_i8,
+         .x_scales = rt.sub_in_sc,
+         .gate_up_i8 = mw.experts_gate_up_i8,
+         .gate_up_scales = mw.experts_gate_up_scales,
+         .down_i8 = mw.experts_down_i8,
+         .down_scales = mw.experts_down_scales,
+         .expert_offsets = rt.moe_ws.expert_offsets,
+         .permuted_tok_ids = rt.moe_ws.permuted_tok_ids,
+         .permuted_weights = rt.moe_ws.permuted_weights,
+         .d_total_local_assignments = rt.d_total_local_assign,
+         .out_bf16 = moe_dst,
+         .ws = &rt.mtp_moe_ws,
+         .num_tokens = B,
+         .num_local_experts = e_local},
+        s);
     if (!st.is_ok())
       return st;
     if (do_split_ar) {
@@ -2931,11 +3440,18 @@ struct Qwen4DualGpuEngine::Impl {
           static_cast<size_t>(hc_dim) * sizeof(__nv_bfloat16),
           cudaMemcpyDeviceToDevice, s));
     }
-    st = launch_qwen4_gated_residual(
-        rt.mtp_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-        mw.final_mixer.hc_norm_w, nullptr, mw.final_mixer.down,
-        mw.final_mixer.up, rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, nullptr,
-        B, cfg.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+    st = launch_qwen4_gated_residual({.x_hc = rt.mtp_hc,
+                                      .hc_norm_w = mw.final_mixer.hc_norm_w,
+                                      .down_w = &mw.final_mixer.down,
+                                      .up_w = &mw.final_mixer.up,
+                                      .out_bf16 = rt.sub_in_bf16,
+                                      .out_int8 = rt.sub_in_i8,
+                                      .out_scales = rt.sub_in_sc,
+                                      .num_tokens = B,
+                                      .eps = cfg.rms_norm_eps,
+                                      .ws = &rt.hc_ws,
+                                      .lin_ws = &rt.lin_ws},
+                                     s);
     if (!st.is_ok())
       return st;
     if (rt.weights.lm_head_draft_i4.w_q4 && B >= 1 && B <= 4) {
@@ -4437,7 +4953,7 @@ Status Qwen4DualGpuEngine::step_prefill_chunk(int32_t slot_id,
   return Status::ok();
 }
 
-Status Qwen4DualGpuEngine::force_tokens(const std::vector<int32_t> &tokens,
+Status Qwen4DualGpuEngine::force_tokens(std::span<const int32_t> tokens,
                                         float temperature,
                                         int32_t &next_token_out,
                                         int32_t slot_id, float top_p,
@@ -5029,7 +5545,8 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
       rt.bind_slot(slot_id);
       cudaStream_t stream = rt.stream.get();
 
-      auto bst = rt.dflash2.bind_slots(&slot_id, 1, stream);
+      auto bst =
+          rt.dflash2.bind_slots(std::span<const int32_t>{&slot_id, 1}, stream);
       if (!bst.is_ok())
         return bst;
       EDGENG_CUDA_CHECK(
@@ -5192,10 +5709,21 @@ Status Qwen4DualGpuEngine::mtp_step(int32_t num_draft_k, float temperature,
                 if (!ds.is_ok())
                   return ds;
                 ds = launch_qwen4_uva_draft_prep(
-                    rt.d_embed_uva, model_cfg_.vocab_size, H,
-                    rt.d_accepted_tokens, rt.d_draft_tokens, nullptr,
-                    rt.embed_dev, rt.d_kv_lens, rt.d_pos_ids, rt.d_slot_mapping,
-                    uva_slots, s, K, W, /*advance_state=*/(s + 1 < K), cap_s);
+                    {.d_embed_uva = rt.d_embed_uva,
+                     .vocab_size = model_cfg_.vocab_size,
+                     .hidden_size = H,
+                     .d_sampled_tokens = rt.d_accepted_tokens,
+                     .d_draft_tokens = rt.d_draft_tokens,
+                     .verify_embed_dev = rt.embed_dev,
+                     .d_kv_lens = rt.d_kv_lens,
+                     .d_pos_ids = rt.d_pos_ids,
+                     .d_slot_mapping = rt.d_slot_mapping,
+                     .slots = uva_slots,
+                     .draft_step = s,
+                     .K = K,
+                     .W = W,
+                     .advance_state = (s + 1 < K)},
+                    cap_s);
                 if (!ds.is_ok())
                   return ds;
               }
@@ -5681,7 +6209,9 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
       auto &rt = *impl_->ranks[static_cast<size_t>(rank)];
       cudaStream_t stream = rt.stream.get();
 
-      auto bst = rt.dflash2.bind_slots(slot_ids.data(), B, stream);
+      auto bst = rt.dflash2.bind_slots(
+          std::span<const int32_t>{slot_ids.data(), static_cast<size_t>(B)},
+          stream);
       if (!bst.is_ok())
         return bst;
       EDGENG_CUDA_CHECK(
@@ -5876,12 +6406,22 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
                 if (!ds.is_ok())
                   return ds;
                 ds = launch_qwen4_uva_draft_prep(
-                    rt.d_embed_uva, model_cfg_.vocab_size, H,
-                    rt.d_accepted_tokens, rt.d_draft_tokens,
-                    /*draft_embed_dev=*/(s + 1 < K) ? draft_emb_buf : nullptr,
-                    /*verify_embed_dev=*/rt.embed_dev, rt.d_kv_lens,
-                    rt.d_pos_ids, rt.d_slot_mapping, uva_slots, s, K, W,
-                    /*advance_state=*/(s + 1 < K), cap_s);
+                    {.d_embed_uva = rt.d_embed_uva,
+                     .vocab_size = model_cfg_.vocab_size,
+                     .hidden_size = H,
+                     .d_sampled_tokens = rt.d_accepted_tokens,
+                     .d_draft_tokens = rt.d_draft_tokens,
+                     .draft_embed_dev = (s + 1 < K) ? draft_emb_buf : nullptr,
+                     .verify_embed_dev = rt.embed_dev,
+                     .d_kv_lens = rt.d_kv_lens,
+                     .d_pos_ids = rt.d_pos_ids,
+                     .d_slot_mapping = rt.d_slot_mapping,
+                     .slots = uva_slots,
+                     .draft_step = s,
+                     .K = K,
+                     .W = W,
+                     .advance_state = (s + 1 < K)},
+                    cap_s);
                 if (!ds.is_ok())
                   return ds;
               }
@@ -6103,7 +6643,9 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
                                       static_cast<size_t>(B) * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, stream));
     if (rt.dflash2.active) {
-      auto bst = rt.dflash2.bind_slots(slot_ids.data(), B, stream);
+      auto bst = rt.dflash2.bind_slots(
+          std::span<const int32_t>{slot_ids.data(), static_cast<size_t>(B)},
+          stream);
       if (!bst.is_ok())
         return bst;
     }
@@ -6115,11 +6657,18 @@ Status Qwen4DualGpuEngine::step_batch(const std::vector<BatchedStepItem> &items,
                                         cudaMemcpyDeviceToDevice, s));
 
       auto vs = launch_qwen4_gated_residual(
-          rt.x_hc, nullptr, nullptr, nullptr, nullptr, nullptr,
-          rt.weights.final_mixer.hc_norm_w, nullptr,
-          rt.weights.final_mixer.down, rt.weights.final_mixer.up,
-          rt.sub_in_bf16, rt.sub_in_i8, rt.sub_in_sc, nullptr, T,
-          model_cfg_.rms_norm_eps, rt.hc_ws, &rt.lin_ws, s);
+          {.x_hc = rt.x_hc,
+           .hc_norm_w = rt.weights.final_mixer.hc_norm_w,
+           .down_w = &rt.weights.final_mixer.down,
+           .up_w = &rt.weights.final_mixer.up,
+           .out_bf16 = rt.sub_in_bf16,
+           .out_int8 = rt.sub_in_i8,
+           .out_scales = rt.sub_in_sc,
+           .num_tokens = T,
+           .eps = model_cfg_.rms_norm_eps,
+           .ws = &rt.hc_ws,
+           .lin_ws = &rt.lin_ws},
+          s);
       if (!vs.is_ok())
         return vs;
       vs = launch_int8_linear(rt.sub_in_i8, rt.sub_in_sc, rt.lm_logits, nullptr,

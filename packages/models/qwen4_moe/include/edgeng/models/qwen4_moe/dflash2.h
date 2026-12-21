@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -246,10 +247,8 @@ struct DFlash2RankRuntime {
 
   Status clear_slot(int32_t slot, cudaStream_t stream);
 
-  // Updates `d_k_ring_ptrs` / `d_v_ring_ptrs` on GPU for active slots
-  // `slot_ids[0..B-1]`.
-  Status bind_slots(const int32_t *slot_ids, int32_t batch_size,
-                    cudaStream_t stream);
+  // Updates `d_k_ring_ptrs` / `d_v_ring_ptrs` on GPU for active `slot_ids`.
+  Status bind_slots(std::span<const int32_t> slot_ids, cudaStream_t stream);
 
   // Materializes `aux_hidden[0..num_tokens-1]` into `slot`'s 5-layer sliding
   // ring KV cache (supports both prefill chunks and Graph-captured verify

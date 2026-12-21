@@ -1609,126 +1609,108 @@ Status launch_quantize_bf16_rows_int8(const __nv_bfloat16 *src_bf16,
   return Status::ok();
 }
 
-Status launch_qwen4_gated_residual(
-    __nv_bfloat16 *x_hc, const __nv_bfloat16 *prev_sub_out,
-    const __nv_bfloat16 *prev_peer_out, const __nv_bfloat16 *prev_shared_out,
-    const float *prev_shared_gate_logit, const float *prev_alpha_inj,
-    const __nv_bfloat16 *hc_norm_w, const __nv_bfloat16 *block_inject_w,
-    const kernels::sm86::Sm86Int8LinearWeights &down_w,
-    const kernels::sm86::Sm86Int8LinearWeights &up_w, __nv_bfloat16 *out_bf16,
-    int8_t *out_int8, float *out_scales, float *next_alpha_inj,
-    int32_t num_tokens, float eps, const Qwen4GatedResidualWorkspace &ws,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream) {
-  if (num_tokens <= 0)
+Status launch_qwen4_gated_residual(const Qwen4GatedResidualArgs &a,
+                                   cudaStream_t stream) {
+  if (a.num_tokens <= 0)
     return Status::ok();
+  if (a.ws == nullptr || a.down_w == nullptr || a.up_w == nullptr) {
+    return Status::invalid_arg("Qwen4GatedResidualArgs missing ws/weights");
+  }
+  const auto &ws = *a.ws;
+  const auto &down_w = *a.down_w;
+  const auto &up_w = *a.up_w;
 
-  const bool do_post = (prev_sub_out != nullptr && prev_alpha_inj != nullptr);
-  const bool do_inj = (block_inject_w != nullptr && next_alpha_inj != nullptr);
+  const bool do_post =
+      (a.prev_sub_out != nullptr && a.prev_alpha_inj != nullptr);
+  const bool do_inj =
+      (a.block_inject_w != nullptr && a.next_alpha_inj != nullptr);
 
   if (do_post && do_inj) {
     qwen4_hc_group_norm_quant_inject_kernel<true, true>
-        <<<num_tokens, 1024, 0, stream>>>(
-            x_hc, prev_sub_out, prev_peer_out, prev_shared_out,
-            prev_shared_gate_logit, prev_alpha_inj, hc_norm_w, block_inject_w,
-            ws.x_norm_bf16, ws.x_norm_int8, ws.x_norm_scales, next_alpha_inj,
-            eps);
+        <<<a.num_tokens, 1024, 0, stream>>>(
+            a.x_hc, a.prev_sub_out, a.prev_peer_out, a.prev_shared_out,
+            a.prev_shared_gate_logit, a.prev_alpha_inj, a.hc_norm_w,
+            a.block_inject_w, ws.x_norm_bf16, ws.x_norm_int8, ws.x_norm_scales,
+            a.next_alpha_inj, a.eps);
   } else if (do_post && !do_inj) {
     qwen4_hc_group_norm_quant_inject_kernel<true, false>
-        <<<num_tokens, 1024, 0, stream>>>(
-            x_hc, prev_sub_out, prev_peer_out, prev_shared_out,
-            prev_shared_gate_logit, prev_alpha_inj, hc_norm_w, nullptr,
-            ws.x_norm_bf16, ws.x_norm_int8, ws.x_norm_scales, nullptr, eps);
+        <<<a.num_tokens, 1024, 0, stream>>>(
+            a.x_hc, a.prev_sub_out, a.prev_peer_out, a.prev_shared_out,
+            a.prev_shared_gate_logit, a.prev_alpha_inj, a.hc_norm_w, nullptr,
+            ws.x_norm_bf16, ws.x_norm_int8, ws.x_norm_scales, nullptr, a.eps);
   } else if (!do_post && do_inj) {
     qwen4_hc_group_norm_quant_inject_kernel<false, true>
-        <<<num_tokens, 1024, 0, stream>>>(
-            x_hc, nullptr, nullptr, nullptr, nullptr, nullptr, hc_norm_w,
-            block_inject_w, ws.x_norm_bf16, ws.x_norm_int8, ws.x_norm_scales,
-            next_alpha_inj, eps);
+        <<<a.num_tokens, 1024, 0, stream>>>(
+            a.x_hc, nullptr, nullptr, nullptr, nullptr, nullptr, a.hc_norm_w,
+            a.block_inject_w, ws.x_norm_bf16, ws.x_norm_int8, ws.x_norm_scales,
+            a.next_alpha_inj, a.eps);
   } else {
     qwen4_hc_group_norm_quant_inject_kernel<false, false>
-        <<<num_tokens, 1024, 0, stream>>>(x_hc, nullptr, nullptr, nullptr,
-                                          nullptr, nullptr, hc_norm_w, nullptr,
-                                          ws.x_norm_bf16, ws.x_norm_int8,
-                                          ws.x_norm_scales, nullptr, eps);
+        <<<a.num_tokens, 1024, 0, stream>>>(
+            a.x_hc, nullptr, nullptr, nullptr, nullptr, nullptr, a.hc_norm_w,
+            nullptr, ws.x_norm_bf16, ws.x_norm_int8, ws.x_norm_scales, nullptr,
+            a.eps);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   // Down projection: [T, 8192] -> [T, 256]
-  auto st = kernels::sm86::launch_int8_linear(ws.x_norm_int8, ws.x_norm_scales,
-                                              ws.down_bf16, nullptr, num_tokens,
-                                              down_w, lin_ws, stream);
-  if (!st.is_ok())
-    return st;
+  EDGENG_TRY(kernels::sm86::launch_int8_linear(
+      ws.x_norm_int8, ws.x_norm_scales, ws.down_bf16, nullptr, a.num_tokens,
+      down_w, a.lin_ws, stream));
 
   // Fused SiLU(down / 4) + INT8 quant + Up projection [T, 256] -> [T, 8192]
-  if (num_tokens <= 8 && up_w.in_features == 256 &&
+  if (a.num_tokens <= 8 && up_w.in_features == 256 &&
       (up_w.out_features % 128) == 0) {
-    st = kernels::sm86::launch_int8_shortk_silu_linear(
-        ws.down_bf16, 0.25f, ws.up_bf16, num_tokens, up_w, stream);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(kernels::sm86::launch_int8_shortk_silu_linear(
+        ws.down_bf16, 0.25f, ws.up_bf16, a.num_tokens, up_w, stream));
   } else {
-    const int32_t q_blocks = (num_tokens + 7) / 8;
+    const int32_t q_blocks = (a.num_tokens + 7) / 8;
     qwen4_hc_silu_div4_quant_kernel<<<q_blocks, 256, 0, stream>>>(
-        ws.down_bf16, ws.down_int8, ws.down_scales, num_tokens);
+        ws.down_bf16, ws.down_int8, ws.down_scales, a.num_tokens);
     EDGENG_CUDA_CHECK(cudaGetLastError());
 
-    st = kernels::sm86::launch_int8_linear(ws.down_int8, ws.down_scales,
-                                           ws.up_bf16, nullptr, num_tokens,
-                                           up_w, lin_ws, stream);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(kernels::sm86::launch_int8_linear(
+        ws.down_int8, ws.down_scales, ws.up_bf16, nullptr, a.num_tokens, up_w,
+        a.lin_ws, stream));
   }
 
   // Mean across 4 streams of sigmoid(up) * x_norm -> BF16 + optional INT8
-  if (out_int8 != nullptr && out_scales != nullptr) {
-    qwen4_hc_sigmoid_mean_quant_kernel<true><<<num_tokens, 256, 0, stream>>>(
-        ws.up_bf16, ws.x_norm_bf16, out_bf16, out_int8, out_scales);
+  if (a.out_int8 != nullptr && a.out_scales != nullptr) {
+    qwen4_hc_sigmoid_mean_quant_kernel<true><<<a.num_tokens, 256, 0, stream>>>(
+        ws.up_bf16, ws.x_norm_bf16, a.out_bf16, a.out_int8, a.out_scales);
   } else {
-    qwen4_hc_sigmoid_mean_quant_kernel<false><<<num_tokens, 256, 0, stream>>>(
-        ws.up_bf16, ws.x_norm_bf16, out_bf16, nullptr, nullptr);
+    qwen4_hc_sigmoid_mean_quant_kernel<false><<<a.num_tokens, 256, 0, stream>>>(
+        ws.up_bf16, ws.x_norm_bf16, a.out_bf16, nullptr, nullptr);
   }
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
 
-Status launch_qwen4_ple_layer(
-    __nv_bfloat16 *x_hc, const __nv_bfloat16 *ple_emb_bf16,
-    const kernels::sm86::Sm86Int8LinearWeights &key_proj,
-    const kernels::sm86::Sm86Int8LinearWeights &value_proj,
-    const __nv_bfloat16 *norm_key_w, const __nv_bfloat16 *norm_query_w,
-    const __nv_bfloat16 *norm_conv_w, const __nv_bfloat16 *conv1d_w,
-    __nv_bfloat16 *ple_conv_state, int32_t num_tokens, float eps,
-    bool update_conv_state, const Qwen4PleWorkspace &ws,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream) {
-  if (num_tokens <= 0)
+Status launch_qwen4_ple_layer(const Qwen4PleLayerArgs &a, cudaStream_t stream) {
+  if (a.num_tokens <= 0)
     return Status::ok();
+  if (a.ws == nullptr || a.key_proj == nullptr || a.value_proj == nullptr) {
+    return Status::invalid_arg("Qwen4PleLayerArgs missing ws/weights");
+  }
+  const auto &ws = *a.ws;
 
-  auto st = launch_quantize_bf16_rows_int8(
-      ple_emb_bf16, ws.emb_int8, ws.emb_scales, num_tokens, 2048, stream);
-  if (!st.is_ok())
-    return st;
+  EDGENG_TRY(launch_quantize_bf16_rows_int8(
+      a.ple_emb_bf16, ws.emb_int8, ws.emb_scales, a.num_tokens, 2048, stream));
+  EDGENG_TRY(kernels::sm86::launch_int8_linear(ws.emb_int8, ws.emb_scales,
+                                               ws.k_bf16, nullptr, a.num_tokens,
+                                               *a.key_proj, a.lin_ws, stream));
+  EDGENG_TRY(kernels::sm86::launch_int8_linear(
+      ws.emb_int8, ws.emb_scales, ws.v_bf16, nullptr, a.num_tokens,
+      *a.value_proj, a.lin_ws, stream));
 
-  st = kernels::sm86::launch_int8_linear(ws.emb_int8, ws.emb_scales, ws.k_bf16,
-                                         nullptr, num_tokens, key_proj, lin_ws,
-                                         stream);
-  if (!st.is_ok())
-    return st;
-
-  st = kernels::sm86::launch_int8_linear(ws.emb_int8, ws.emb_scales, ws.v_bf16,
-                                         nullptr, num_tokens, value_proj,
-                                         lin_ws, stream);
-  if (!st.is_ok())
-    return st;
-
-  qwen4_ple_gate_and_norm_kernel<<<num_tokens, 1024, 0, stream>>>(
-      x_hc, ws.k_bf16, ws.v_bf16, norm_key_w, norm_query_w, norm_conv_w,
-      ws.gv_bf16, ws.gv_normed, eps);
+  qwen4_ple_gate_and_norm_kernel<<<a.num_tokens, 1024, 0, stream>>>(
+      a.x_hc, ws.k_bf16, ws.v_bf16, a.norm_key_w, a.norm_query_w, a.norm_conv_w,
+      ws.gv_bf16, ws.gv_normed, a.eps);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   qwen4_ple_dilated_conv_add_kernel<<<8192 / 256, 256, 0, stream>>>(
-      x_hc, ws.gv_bf16, ws.gv_normed, conv1d_w, ple_conv_state, num_tokens,
-      update_conv_state);
+      a.x_hc, ws.gv_bf16, ws.gv_normed, a.conv1d_w, a.ple_conv_state,
+      a.num_tokens, a.update_conv_state);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
@@ -1776,76 +1758,61 @@ Status launch_qwen4_shared_mlp(
   return Status::ok();
 }
 
-Status launch_qwen4_indexer_prep_from_proj(
-    const __nv_bfloat16 *qk_proj_bf16, const __nv_bfloat16 *q_ln_w,
-    const __nv_bfloat16 *k_ln_w, const int32_t *pos_ids, int32_t kv_len_before,
-    int32_t num_tokens, float eps, float rope_theta, int32_t mrope_sec0,
-    int32_t mrope_sec1, int32_t mrope_sec2, int8_t *q_idx_i8,
-    float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
-    int8_t *k_comp_i8, float *k_comp_scale, cudaStream_t stream,
-    const int32_t *d_kv_len_before, const int32_t *page_table, bool kv_only,
-    const int32_t *d_valid_accept, int32_t pos_stride, int32_t pos_offset) {
-  if (num_tokens <= 0)
+Status
+launch_qwen4_indexer_prep_from_proj(const Qwen4IndexerPrepFromProjArgs &a,
+                                    cudaStream_t stream) {
+  if (a.num_tokens <= 0)
     return Status::ok();
 
-  const int32_t eff_pos_stride = (pos_stride > 0) ? pos_stride : num_tokens;
-  dim3 qgrid(static_cast<unsigned int>(num_tokens), kv_only ? 1u : 5u);
-  const int32_t head_offset = kv_only ? 4 : 0;
+  const int32_t eff_pos_stride =
+      (a.pos_stride > 0) ? a.pos_stride : a.num_tokens;
+  dim3 qgrid(static_cast<unsigned int>(a.num_tokens), a.kv_only ? 1u : 5u);
+  const int32_t head_offset = a.kv_only ? 4 : 0;
   qwen4_indexer_q_and_kraw_kernel<<<qgrid, 128, 0, stream>>>(
-      qk_proj_bf16, q_ln_w, pos_ids, kv_len_before, num_tokens, eff_pos_stride,
-      pos_offset, head_offset, eps, rope_theta, mrope_sec0, mrope_sec1,
-      mrope_sec2, q_idx_i8, q_idx_scales, k_raw_cache, k_pos_cache,
-      d_kv_len_before, k_comp_scale, page_table, d_valid_accept);
+      a.qk_proj_bf16, a.q_ln_w, a.pos_ids, a.kv_len_before, a.num_tokens,
+      eff_pos_stride, a.pos_offset, head_offset, a.eps, a.rope_theta,
+      a.mrope_sec0, a.mrope_sec1, a.mrope_sec2, a.q_idx_i8, a.q_idx_scales,
+      a.k_raw_cache, a.k_pos_cache, a.d_kv_len_before, a.k_comp_scale,
+      a.page_table, a.d_valid_accept);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
-  if (d_kv_len_before != nullptr) {
-    const int32_t max_new_blks = (num_tokens + 3) / 4;
+  if (a.d_kv_len_before != nullptr) {
+    const int32_t max_new_blks = (a.num_tokens + 3) / 4;
     qwen4_indexer_k_compress_kernel<<<max_new_blks, 128, 0, stream>>>(
-        k_raw_cache, k_pos_cache, k_ln_w, 0, eps, rope_theta, mrope_sec0,
-        mrope_sec1, mrope_sec2, k_comp_i8, k_comp_scale, d_kv_len_before,
-        num_tokens, page_table, d_valid_accept);
+        a.k_raw_cache, a.k_pos_cache, a.k_ln_w, 0, a.eps, a.rope_theta,
+        a.mrope_sec0, a.mrope_sec1, a.mrope_sec2, a.k_comp_i8, a.k_comp_scale,
+        a.d_kv_len_before, a.num_tokens, a.page_table, a.d_valid_accept);
     EDGENG_CUDA_CHECK(cudaGetLastError());
   } else {
-    const int32_t blk_begin = kv_len_before / 4;
-    const int32_t blk_end = (kv_len_before + num_tokens) / 4;
+    const int32_t blk_begin = a.kv_len_before / 4;
+    const int32_t blk_end = (a.kv_len_before + a.num_tokens) / 4;
     if (blk_end > blk_begin) {
       qwen4_indexer_k_compress_kernel<<<blk_end - blk_begin, 128, 0, stream>>>(
-          k_raw_cache, k_pos_cache, k_ln_w, blk_begin, eps, rope_theta,
-          mrope_sec0, mrope_sec1, mrope_sec2, k_comp_i8, k_comp_scale, nullptr,
-          num_tokens, page_table, d_valid_accept);
+          a.k_raw_cache, a.k_pos_cache, a.k_ln_w, blk_begin, a.eps,
+          a.rope_theta, a.mrope_sec0, a.mrope_sec1, a.mrope_sec2, a.k_comp_i8,
+          a.k_comp_scale, nullptr, a.num_tokens, a.page_table,
+          a.d_valid_accept);
       EDGENG_CUDA_CHECK(cudaGetLastError());
     }
   }
   return Status::ok();
 }
 
-Status launch_qwen4_indexer_prep(
-    const int8_t *x_int8, const float *x_scales,
-    const kernels::sm86::Sm86Int8LinearWeights &index_qk_proj,
-    const __nv_bfloat16 *q_ln_w, const __nv_bfloat16 *k_ln_w,
-    const int32_t *pos_ids, int32_t kv_len_before, int32_t num_tokens,
-    float eps, float rope_theta, int32_t mrope_sec0, int32_t mrope_sec1,
-    int32_t mrope_sec2, __nv_bfloat16 *qk_scratch, int8_t *q_idx_i8,
-    float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
-    int8_t *k_comp_i8, float *k_comp_scale,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream,
-    const int32_t *d_kv_len_before, const int32_t *page_table, bool kv_only,
-    const int32_t *d_valid_accept, int32_t pos_stride, int32_t pos_offset) {
-  if (num_tokens <= 0)
+Status launch_qwen4_indexer_prep(const Qwen4IndexerPrepArgs &a,
+                                 cudaStream_t stream) {
+  if (a.prep.num_tokens <= 0)
     return Status::ok();
+  if (a.index_qk_proj == nullptr) {
+    return Status::invalid_arg("Qwen4IndexerPrepArgs missing index_qk_proj");
+  }
 
-  auto st = kernels::sm86::launch_int8_linear(x_int8, x_scales, qk_scratch,
-                                              nullptr, num_tokens,
-                                              index_qk_proj, lin_ws, stream);
-  if (!st.is_ok())
-    return st;
+  EDGENG_TRY(kernels::sm86::launch_int8_linear(
+      a.x_int8, a.x_scales, a.qk_scratch, nullptr, a.prep.num_tokens,
+      *a.index_qk_proj, a.lin_ws, stream));
 
-  return launch_qwen4_indexer_prep_from_proj(
-      qk_scratch, q_ln_w, k_ln_w, pos_ids, kv_len_before, num_tokens, eps,
-      rope_theta, mrope_sec0, mrope_sec1, mrope_sec2, q_idx_i8, q_idx_scales,
-      k_raw_cache, k_pos_cache, k_comp_i8, k_comp_scale, stream,
-      d_kv_len_before, page_table, kv_only, d_valid_accept, pos_stride,
-      pos_offset);
+  Qwen4IndexerPrepFromProjArgs p = a.prep;
+  p.qk_proj_bf16 = a.qk_scratch;
+  return launch_qwen4_indexer_prep_from_proj(p, stream);
 }
 
 Status launch_qwen4_mtp_input_fuse(
@@ -1888,46 +1855,44 @@ Status launch_qwen4_mtp_input_fuse(
   return Status::ok();
 }
 
-Status launch_qwen4_mtp_w8a8_experts(
-    const int8_t *x_int8, const float *x_scales, const int8_t *gate_up_i8,
-    const float *gate_up_scales, const int8_t *down_i8,
-    const float *down_scales, const int32_t *expert_offsets,
-    const int32_t *permuted_tok_ids, const float *permuted_weights,
-    const int32_t *d_total_local_assignments, __nv_bfloat16 *out_bf16,
-    const Qwen4MtpMoeWorkspace &ws, int32_t num_tokens,
-    int32_t num_local_experts, cudaStream_t stream) {
-  if (num_tokens <= 0)
+Status launch_qwen4_mtp_w8a8_experts(const Qwen4MtpW8A8ExpertsArgs &a,
+                                     cudaStream_t stream) {
+  if (a.num_tokens <= 0)
     return Status::ok();
-  const int32_t max_pairs = num_tokens * 8;
+  if (a.ws == nullptr) {
+    return Status::invalid_arg("Qwen4MtpW8A8ExpertsArgs missing ws");
+  }
+  const auto &ws = *a.ws;
+  const int32_t max_pairs = a.num_tokens * 8;
 
   EDGENG_CUDA_CHECK(cudaMemsetAsync(
-      ws.out_f32, 0, static_cast<size_t>(num_tokens) * 2048 * sizeof(float),
+      ws.out_f32, 0, static_cast<size_t>(a.num_tokens) * 2048 * sizeof(float),
       stream));
 
-  qwen4_mtp_pair_to_expert_kernel<<<num_local_experts, 32, 0, stream>>>(
-      expert_offsets, ws.pair_to_expert, num_local_experts);
+  qwen4_mtp_pair_to_expert_kernel<<<a.num_local_experts, 32, 0, stream>>>(
+      a.expert_offsets, ws.pair_to_expert, a.num_local_experts);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   dim3 gu_grid(static_cast<unsigned int>(max_pairs), 16u);
   qwen4_mtp_w8a8_gate_up_f32_kernel<<<gu_grid, 256, 0, stream>>>(
-      x_int8, x_scales, gate_up_i8, gate_up_scales, permuted_tok_ids,
-      ws.pair_to_expert, d_total_local_assignments, ws.inter_f32);
+      a.x_int8, a.x_scales, a.gate_up_i8, a.gate_up_scales, a.permuted_tok_ids,
+      ws.pair_to_expert, a.d_total_local_assignments, ws.inter_f32);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   qwen4_mtp_inter_quant_kernel<<<max_pairs, 128, 0, stream>>>(
-      ws.inter_f32, d_total_local_assignments, ws.inter_i8, ws.inter_scales);
+      ws.inter_f32, a.d_total_local_assignments, ws.inter_i8, ws.inter_scales);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
   dim3 dgrid(static_cast<unsigned int>(max_pairs), 16u);
   qwen4_mtp_w8a8_down_kernel<<<dgrid, 256, 0, stream>>>(
-      ws.inter_i8, ws.inter_scales, down_i8, down_scales, permuted_tok_ids,
-      permuted_weights, ws.pair_to_expert, d_total_local_assignments,
-      ws.out_f32);
+      ws.inter_i8, ws.inter_scales, a.down_i8, a.down_scales,
+      a.permuted_tok_ids, a.permuted_weights, ws.pair_to_expert,
+      a.d_total_local_assignments, ws.out_f32);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
-  const int32_t total = num_tokens * 2048;
+  const int32_t total = a.num_tokens * 2048;
   f32_to_bf16_kernel<<<(total / 2 + 255) / 256, 256, 0, stream>>>(
-      ws.out_f32, out_bf16, total);
+      ws.out_f32, a.out_bf16, total);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
@@ -2008,19 +1973,15 @@ Status launch_qwen4_int4_g64_gemv(const int8_t *x_int8, const float *x_scales,
   return Status::ok();
 }
 
-Status launch_qwen4_uva_draft_prep(
-    const uint16_t *d_embed_uva, int32_t vocab_size, int32_t hidden_size,
-    const int32_t *d_sampled_tokens, int32_t *d_draft_tokens,
-    __nv_bfloat16 *draft_embed_dev, __nv_bfloat16 *verify_embed_dev,
-    int32_t *d_kv_lens, int32_t *d_pos_ids, int32_t *d_slot_mapping,
-    const Qwen4DraftUvaSlots &slots, int32_t draft_step, int32_t K, int32_t W,
-    bool advance_state, cudaStream_t stream) {
-  if (slots.batch_size <= 0)
+Status launch_qwen4_uva_draft_prep(const Qwen4UvaDraftPrepArgs &a,
+                                   cudaStream_t stream) {
+  if (a.slots.batch_size <= 0)
     return Status::ok();
-  qwen4_uva_draft_prep_kernel<<<slots.batch_size, 256, 0, stream>>>(
-      d_embed_uva, vocab_size, hidden_size, d_sampled_tokens, d_draft_tokens,
-      draft_embed_dev, verify_embed_dev, d_kv_lens, d_pos_ids, d_slot_mapping,
-      slots, draft_step, K, W, advance_state);
+  qwen4_uva_draft_prep_kernel<<<a.slots.batch_size, 256, 0, stream>>>(
+      a.d_embed_uva, a.vocab_size, a.hidden_size, a.d_sampled_tokens,
+      a.d_draft_tokens, a.draft_embed_dev, a.verify_embed_dev, a.d_kv_lens,
+      a.d_pos_ids, a.d_slot_mapping, a.slots, a.draft_step, a.K, a.W,
+      a.advance_state);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }

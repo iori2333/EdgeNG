@@ -132,9 +132,20 @@ void test_grouped_conv() {
   CHECK_CUDA(cudaMemcpy(d_delta, h_delta.data(), h_delta.size() * 2,
                         cudaMemcpyHostToDevice));
 
-  CHECK_OK(launch_dflash2_grouped_conv(d_x, d_delta, d_base, 0, T, H, kBlock,
-                                       kTaps, kGroup, nullptr, nullptr, kEps,
-                                       d_out, d_i8, d_sc, 0));
+  CHECK_OK(launch_dflash2_grouped_conv({.x = d_x,
+                                        .delta_all = d_delta,
+                                        .base_kernel = d_base,
+                                        .side = 0,
+                                        .num_tokens = T,
+                                        .hidden_size = H,
+                                        .block_size = kBlock,
+                                        .taps = kTaps,
+                                        .group_size = kGroup,
+                                        .eps = kEps,
+                                        .out_bf16 = d_out,
+                                        .out_int8 = d_i8,
+                                        .out_scales = d_sc},
+                                       0));
   CHECK_CUDA(cudaDeviceSynchronize());
 
   std::vector<__nv_bfloat16> got0(T * H);
@@ -145,9 +156,20 @@ void test_grouped_conv() {
     max_err0 = std::max(max_err0, std::fabs(bf2f(got0[i]) - ref0[i]));
   }
 
-  CHECK_OK(launch_dflash2_grouped_conv(d_x, d_delta, d_base, 1, T, H, kBlock,
-                                       kTaps, kGroup, d_res, d_nw, kEps, d_out,
-                                       nullptr, nullptr, 0));
+  CHECK_OK(launch_dflash2_grouped_conv({.x = d_x,
+                                        .delta_all = d_delta,
+                                        .base_kernel = d_base,
+                                        .side = 1,
+                                        .num_tokens = T,
+                                        .hidden_size = H,
+                                        .block_size = kBlock,
+                                        .taps = kTaps,
+                                        .group_size = kGroup,
+                                        .residual_inout = d_res,
+                                        .norm_w = d_nw,
+                                        .eps = kEps,
+                                        .out_bf16 = d_out},
+                                       0));
   CHECK_CUDA(cudaDeviceSynchronize());
 
   std::vector<__nv_bfloat16> got1_norm(T * H), got1_res(T * H);
@@ -227,9 +249,18 @@ void test_sliding_attn_with_ring_wrap() {
     CHECK_CUDA(cudaMalloc(&d_kv, h_kv.size() * 2));
     CHECK_CUDA(
         cudaMemcpy(d_kv, h_kv.data(), h_kv.size() * 2, cudaMemcpyHostToDevice));
-    CHECK_OK(launch_dflash2_context_kv_write(
-        d_kv, d_knw, d_k_rings[b], d_v_rings[b], P, kHkv, kD, kRing, 0, nullptr,
-        nullptr, kEps, kTheta, 0));
+    CHECK_OK(launch_dflash2_context_kv_write({.kv_in = d_kv,
+                                              .k_norm_w = d_knw,
+                                              .k_ring = d_k_rings[b],
+                                              .v_ring = d_v_rings[b],
+                                              .num_tokens = P,
+                                              .h_kv_l = kHkv,
+                                              .head_dim = kD,
+                                              .ring_cap = kRing,
+                                              .pos_start_host = 0,
+                                              .eps = kEps,
+                                              .rope_theta = kTheta},
+                                             0));
     CHECK_CUDA(cudaDeviceSynchronize());
     cudaFree(d_kv);
 
@@ -295,12 +326,37 @@ void test_sliding_attn_with_ring_wrap() {
   CHECK_CUDA(cudaMalloc(&ws.attn_part_l, n_parts * sizeof(float)));
   CHECK_CUDA(cudaMalloc(&ws.attn_part_o, n_parts * kD * sizeof(float)));
 
-  CHECK_OK(launch_dflash2_qk_norm_rope(d_qkv, d_qnw, d_knw, d_pref, B, kBlock,
-                                       kHq, kHkv, kD, kEps, kTheta, d_q, d_k,
-                                       d_v, 0));
-  CHECK_OK(launch_dflash2_sliding_attn(d_q, d_k, d_v, d_k_arr, d_v_arr, d_pref,
-                                       B, kBlock, kHq, kHkv, kD, kWin, kRing,
-                                       ws, d_out, 0));
+  CHECK_OK(launch_dflash2_qk_norm_rope({.qkv_in = d_qkv,
+                                        .q_norm_w = d_qnw,
+                                        .k_norm_w = d_knw,
+                                        .d_prefix_lens = d_pref,
+                                        .batch_size = B,
+                                        .block_size = kBlock,
+                                        .h_q_l = kHq,
+                                        .h_kv_l = kHkv,
+                                        .head_dim = kD,
+                                        .eps = kEps,
+                                        .rope_theta = kTheta,
+                                        .q_out = d_q,
+                                        .k_out = d_k,
+                                        .v_out = d_v},
+                                       0));
+  CHECK_OK(launch_dflash2_sliding_attn({.q_blk = d_q,
+                                        .k_blk = d_k,
+                                        .v_blk = d_v,
+                                        .d_k_rings = d_k_arr,
+                                        .d_v_rings = d_v_arr,
+                                        .d_prefix_lens = d_pref,
+                                        .batch_size = B,
+                                        .block_size = kBlock,
+                                        .h_q_l = kHq,
+                                        .h_kv_l = kHkv,
+                                        .head_dim = kD,
+                                        .window_size = kWin,
+                                        .ring_cap = kRing,
+                                        .ws = &ws,
+                                        .attn_out = d_out},
+                                       0));
   CHECK_CUDA(cudaDeviceSynchronize());
 
   std::vector<__nv_bfloat16> got_q(T * kHq * kD), got_k(T * kHkv * kD),
@@ -528,8 +584,23 @@ void test_selector_host_uva() {
 
   // 1. Greedy check (exact match!)
   CHECK_OK(launch_dflash2_selector_merge_score_walk(
-      d_p0, d_p1, d_hsel, d_anchor, d_pred_uva, d_succ_uva, d_u, B, kGamma,
-      kRank, kTopK, 1.0f, 0.0f, ws, d_out_toks, d_out_probs, 0));
+      {.pkt_rank0 = d_p0,
+       .pkt_rank1 = d_p1,
+       .h_sel = d_hsel,
+       .d_anchor_tokens = d_anchor,
+       .predecessor_codebook = d_pred_uva,
+       .successor_codebook = d_succ_uva,
+       .d_rand_u = d_u,
+       .batch_size = B,
+       .gamma = kGamma,
+       .selector_rank = kRank,
+       .top_k = kTopK,
+       .output_multiplier = 1.0f,
+       .temperature = 0.0f,
+       .ws = &ws,
+       .draft_tokens_out = d_out_toks,
+       .draft_probs_out = d_out_probs},
+      0));
   CHECK_CUDA(cudaDeviceSynchronize());
 
   std::vector<int32_t> got_toks(B * kGamma);
@@ -552,8 +623,23 @@ void test_selector_host_uva() {
 
   // 2. Stochastic check (valid probs in (0, 1] and q_rows sum to 1.0)
   CHECK_OK(launch_dflash2_selector_merge_score_walk(
-      d_p0, d_p1, d_hsel, d_anchor, d_pred_uva, d_succ_uva, d_u, B, kGamma,
-      kRank, kTopK, 1.0f, 1.0f, ws, d_out_toks, d_out_probs, 0));
+      {.pkt_rank0 = d_p0,
+       .pkt_rank1 = d_p1,
+       .h_sel = d_hsel,
+       .d_anchor_tokens = d_anchor,
+       .predecessor_codebook = d_pred_uva,
+       .successor_codebook = d_succ_uva,
+       .d_rand_u = d_u,
+       .batch_size = B,
+       .gamma = kGamma,
+       .selector_rank = kRank,
+       .top_k = kTopK,
+       .output_multiplier = 1.0f,
+       .temperature = 1.0f,
+       .ws = &ws,
+       .draft_tokens_out = d_out_toks,
+       .draft_probs_out = d_out_probs},
+      0));
   CHECK_CUDA(cudaDeviceSynchronize());
   std::vector<float> got_q(B * kGamma * kTopK);
   std::vector<int32_t> got_cids(B * kGamma * kTopK);
@@ -596,8 +682,24 @@ void test_selector_host_uva() {
   CHECK_CUDA(
       cudaMemcpy(d_temps, h_temps, sizeof(h_temps), cudaMemcpyHostToDevice));
   CHECK_OK(launch_dflash2_selector_merge_score_walk(
-      d_p0, d_p1, d_hsel, d_anchor, d_pred_uva, d_succ_uva, d_u, B, kGamma,
-      kRank, kTopK, 1.0f, 0.5f, ws, d_out_toks, d_out_probs, 0, d_temps));
+      {.pkt_rank0 = d_p0,
+       .pkt_rank1 = d_p1,
+       .h_sel = d_hsel,
+       .d_anchor_tokens = d_anchor,
+       .predecessor_codebook = d_pred_uva,
+       .successor_codebook = d_succ_uva,
+       .d_rand_u = d_u,
+       .batch_size = B,
+       .gamma = kGamma,
+       .selector_rank = kRank,
+       .top_k = kTopK,
+       .output_multiplier = 1.0f,
+       .temperature = 0.5f,
+       .d_temperatures = d_temps,
+       .ws = &ws,
+       .draft_tokens_out = d_out_toks,
+       .draft_probs_out = d_out_probs},
+      0));
   CHECK_CUDA(cudaDeviceSynchronize());
   CHECK_CUDA(cudaMemcpy(got_toks.data(), d_out_toks,
                         got_toks.size() * sizeof(int32_t),

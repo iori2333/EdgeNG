@@ -68,30 +68,53 @@ Status launch_qwen4_init_hc(const __nv_bfloat16 *embed_bf16,
 //   6. mixed[t, d] = 0.25 * sum_{s=0..3} w_up[t, s*2048+d] * x_norm[t,
 //   s*2048+d]
 //   7. Writes out_bf16 [T, 2048] and optional per-token INT8 (out_int8/scales).
-Status launch_qwen4_gated_residual(
-    __nv_bfloat16 *x_hc, const __nv_bfloat16 *prev_sub_out,
-    const __nv_bfloat16 *prev_peer_out, const __nv_bfloat16 *prev_shared_out,
-    const float *prev_shared_gate_logit, const float *prev_alpha_inj,
-    const __nv_bfloat16 *hc_norm_w, const __nv_bfloat16 *block_inject_w,
-    const kernels::sm86::Sm86Int8LinearWeights &down_w,
-    const kernels::sm86::Sm86Int8LinearWeights &up_w, __nv_bfloat16 *out_bf16,
-    int8_t *out_int8, float *out_scales, float *next_alpha_inj,
-    int32_t num_tokens, float eps, const Qwen4GatedResidualWorkspace &ws,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream);
+struct Qwen4GatedResidualArgs {
+  __nv_bfloat16 *x_hc = nullptr;
+  const __nv_bfloat16 *prev_sub_out = nullptr;
+  const __nv_bfloat16 *prev_peer_out = nullptr;
+  const __nv_bfloat16 *prev_shared_out = nullptr;
+  const float *prev_shared_gate_logit = nullptr;
+  const float *prev_alpha_inj = nullptr;
+  const __nv_bfloat16 *hc_norm_w = nullptr;
+  const __nv_bfloat16 *block_inject_w = nullptr;
+  const kernels::sm86::Sm86Int8LinearWeights *down_w = nullptr;
+  const kernels::sm86::Sm86Int8LinearWeights *up_w = nullptr;
+  __nv_bfloat16 *out_bf16 = nullptr;
+  int8_t *out_int8 = nullptr;
+  float *out_scales = nullptr;
+  float *next_alpha_inj = nullptr;
+  int32_t num_tokens = 0;
+  float eps = 1e-6f;
+  const Qwen4GatedResidualWorkspace *ws = nullptr;
+  const kernels::sm86::Int8LinearWorkspace *lin_ws = nullptr;
+};
+
+Status launch_qwen4_gated_residual(const Qwen4GatedResidualArgs &args,
+                                   cudaStream_t stream);
 
 // Exact Layer 1 Qwen4MoeTextPLELayer:
 //   x_hc += gv + SiLU(DilatedCausalConv1d(norm_conv(gv), k=4, dilation=3))
 // Supports read-only MTP Verify (`update_conv_state = false`) + explicit
 // `launch_qwen4_ple_commit_conv_state` after rejection sampling.
-Status launch_qwen4_ple_layer(
-    __nv_bfloat16 *x_hc, const __nv_bfloat16 *ple_emb_bf16,
-    const kernels::sm86::Sm86Int8LinearWeights &key_proj,
-    const kernels::sm86::Sm86Int8LinearWeights &value_proj,
-    const __nv_bfloat16 *norm_key_w, const __nv_bfloat16 *norm_query_w,
-    const __nv_bfloat16 *norm_conv_w, const __nv_bfloat16 *conv1d_w,
-    __nv_bfloat16 *ple_conv_state, int32_t num_tokens, float eps,
-    bool update_conv_state, const Qwen4PleWorkspace &ws,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream);
+struct Qwen4PleLayerArgs {
+  __nv_bfloat16 *x_hc = nullptr;
+  const __nv_bfloat16 *ple_emb_bf16 = nullptr;
+  const kernels::sm86::Sm86Int8LinearWeights *key_proj = nullptr;
+  const kernels::sm86::Sm86Int8LinearWeights *value_proj = nullptr;
+  const __nv_bfloat16 *norm_key_w = nullptr;
+  const __nv_bfloat16 *norm_query_w = nullptr;
+  const __nv_bfloat16 *norm_conv_w = nullptr;
+  const __nv_bfloat16 *conv1d_w = nullptr;
+  __nv_bfloat16 *ple_conv_state = nullptr;
+  int32_t num_tokens = 0;
+  float eps = 1e-6f;
+  bool update_conv_state = true;
+  const Qwen4PleWorkspace *ws = nullptr;
+  const kernels::sm86::Int8LinearWorkspace *lin_ws = nullptr;
+};
+
+Status launch_qwen4_ple_layer(const Qwen4PleLayerArgs &args,
+                              cudaStream_t stream);
 
 // Shifts `ple_conv_state [8192, 9]` forward by `*d_num_accept` tokens from
 // `ws.gv_normed [max_W, 8192]` (Graph-safe MTP commit).
@@ -113,40 +136,49 @@ Status launch_qwen4_shared_mlp(
     const Qwen4SharedMlpWorkspace &ws,
     const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream);
 
-// QSA Sparse Indexer Q/K preparation & 4-token key compression:
-//   1. Runs index_qk_proj [640, 2048] -> [T, 640] (Q: 4x128, K: 1x128).
-//   2. Applies (1+w) q_layernorm + 25% MRoPE + per-head INT8 quant -> q_idx_i8.
-//   3. Appends K to raw ring/tail buffer [max_kv_len, 128] & pos_buf, and for
-//      every newly completed 4-token block computes mean4 -> (1+w) k_layernorm
-//      -> MRoPE(group_start_pos) -> INT8 quant into k_comp_i8 / k_comp_scale!
-Status launch_qwen4_indexer_prep(
-    const int8_t *x_int8, const float *x_scales,
-    const kernels::sm86::Sm86Int8LinearWeights &index_qk_proj,
-    const __nv_bfloat16 *q_ln_w, const __nv_bfloat16 *k_ln_w,
-    const int32_t *pos_ids, int32_t kv_len_before, int32_t num_tokens,
-    float eps, float rope_theta, int32_t mrope_sec0, int32_t mrope_sec1,
-    int32_t mrope_sec2, __nv_bfloat16 *qk_scratch, int8_t *q_idx_i8,
-    float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
-    int8_t *k_comp_i8, float *k_comp_scale,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream,
-    const int32_t *d_kv_len_before = nullptr,
-    const int32_t *page_table = nullptr, bool kv_only = false,
-    const int32_t *d_valid_accept = nullptr, int32_t pos_stride = 0,
-    int32_t pos_offset = 0);
+// QSA Sparse Indexer Q/K preparation & 4-token key compression (consumes
+// pre-projected `qk_proj_bf16 [num_tokens, 640]`).
+struct Qwen4IndexerPrepFromProjArgs {
+  const __nv_bfloat16 *qk_proj_bf16 = nullptr;
+  const __nv_bfloat16 *q_ln_w = nullptr;
+  const __nv_bfloat16 *k_ln_w = nullptr;
+  const int32_t *pos_ids = nullptr;
+  int32_t kv_len_before = 0;
+  int32_t num_tokens = 0;
+  float eps = 1e-6f;
+  float rope_theta = 10000000.0f;
+  int32_t mrope_sec0 = 11;
+  int32_t mrope_sec1 = 11;
+  int32_t mrope_sec2 = 10;
+  int8_t *q_idx_i8 = nullptr;
+  float *q_idx_scales = nullptr;
+  float *k_raw_cache = nullptr;
+  int32_t *k_pos_cache = nullptr;
+  int8_t *k_comp_i8 = nullptr;
+  float *k_comp_scale = nullptr;
+  const int32_t *d_kv_len_before = nullptr;
+  const int32_t *page_table = nullptr;
+  bool kv_only = false;
+  const int32_t *d_valid_accept = nullptr;
+  int32_t pos_stride = 0;
+  int32_t pos_offset = 0;
+};
 
-// Same as above, but consumes pre-projected `qk_proj_bf16 [num_tokens, 640]`
-// from a batched `index_qk_proj` linear call across B slots.
-Status launch_qwen4_indexer_prep_from_proj(
-    const __nv_bfloat16 *qk_proj_bf16, const __nv_bfloat16 *q_ln_w,
-    const __nv_bfloat16 *k_ln_w, const int32_t *pos_ids, int32_t kv_len_before,
-    int32_t num_tokens, float eps, float rope_theta, int32_t mrope_sec0,
-    int32_t mrope_sec1, int32_t mrope_sec2, int8_t *q_idx_i8,
-    float *q_idx_scales, float *k_raw_cache, int32_t *k_pos_cache,
-    int8_t *k_comp_i8, float *k_comp_scale, cudaStream_t stream,
-    const int32_t *d_kv_len_before = nullptr,
-    const int32_t *page_table = nullptr, bool kv_only = false,
-    const int32_t *d_valid_accept = nullptr, int32_t pos_stride = 0,
-    int32_t pos_offset = 0);
+struct Qwen4IndexerPrepArgs {
+  const int8_t *x_int8 = nullptr;
+  const float *x_scales = nullptr;
+  const kernels::sm86::Sm86Int8LinearWeights *index_qk_proj = nullptr;
+  __nv_bfloat16 *qk_scratch = nullptr;
+  const kernels::sm86::Int8LinearWorkspace *lin_ws = nullptr;
+  Qwen4IndexerPrepFromProjArgs prep{};
+};
+
+Status launch_qwen4_indexer_prep(const Qwen4IndexerPrepArgs &args,
+                                 cudaStream_t stream);
+
+Status
+launch_qwen4_indexer_prep_from_proj(const Qwen4IndexerPrepFromProjArgs &args,
+                                    cudaStream_t stream);
 
 // Exact Qwen4 MTP input fusion (_fuse_residual_linear_shared):
 //   e_proj = fc_embedding(RMSNorm(emb, pre_fc_norm_embedding, 1+w))
@@ -173,16 +205,25 @@ struct Qwen4MtpMoeWorkspace {
 
 // EP2 W8A8 INT8 routed MoE kernel for the 1-layer MTP module (128 local
 // experts quantized from BF16 at load time -> 0.40 GB/GPU).
-//   gate_up_w: [num_local_experts, 1024, 2048] INT8 + scales [E, 1024]
-//   down_w:    [num_local_experts, 2048, 512]  INT8 + scales [E, 2048]
-Status launch_qwen4_mtp_w8a8_experts(
-    const int8_t *x_int8, const float *x_scales, const int8_t *gate_up_i8,
-    const float *gate_up_scales, const int8_t *down_i8,
-    const float *down_scales, const int32_t *expert_offsets,
-    const int32_t *permuted_tok_ids, const float *permuted_weights,
-    const int32_t *d_total_local_assignments, __nv_bfloat16 *out_bf16,
-    const Qwen4MtpMoeWorkspace &ws, int32_t num_tokens,
-    int32_t num_local_experts, cudaStream_t stream);
+struct Qwen4MtpW8A8ExpertsArgs {
+  const int8_t *x_int8 = nullptr;
+  const float *x_scales = nullptr;
+  const int8_t *gate_up_i8 = nullptr;
+  const float *gate_up_scales = nullptr;
+  const int8_t *down_i8 = nullptr;
+  const float *down_scales = nullptr;
+  const int32_t *expert_offsets = nullptr;
+  const int32_t *permuted_tok_ids = nullptr;
+  const float *permuted_weights = nullptr;
+  const int32_t *d_total_local_assignments = nullptr;
+  __nv_bfloat16 *out_bf16 = nullptr;
+  const Qwen4MtpMoeWorkspace *ws = nullptr;
+  int32_t num_tokens = 0;
+  int32_t num_local_experts = 0;
+};
+
+Status launch_qwen4_mtp_w8a8_experts(const Qwen4MtpW8A8ExpertsArgs &args,
+                                     cudaStream_t stream);
 
 // Quantizes BF16 [T, H] rows to symmetric per-token INT8 [T, H] + scales [T].
 Status launch_quantize_bf16_rows_int8(const __nv_bfloat16 *src_bf16,
@@ -227,19 +268,26 @@ struct Qwen4DraftUvaSlots {
 
 // Zero-host-sync GPU-side UVA embed lookup + draft state advance for fusing
 // all K MTP draft steps into one Whole-Draft CUDA Graph.
-//   - Reads `tok = d_sampled_tokens[b]` for b = 0..B-1
-//   - Stores `d_draft_tokens[b * K + draft_step] = tok`
-//   - Streams `d_embed_uva[tok]` over PCIe UVA into `verify_embed_dev[(b*W +
-//     draft_step + 1)*H]` (and optionally `draft_embed_dev[b*H]` if non-null)
-//   - When `advance_state` is true, increments `d_kv_lens[b]`, `d_pos_ids`, and
-//     updates `d_slot_mapping[b]` from `slots.page_tables[b]`.
-Status launch_qwen4_uva_draft_prep(
-    const uint16_t *d_embed_uva, int32_t vocab_size, int32_t hidden_size,
-    const int32_t *d_sampled_tokens, int32_t *d_draft_tokens,
-    __nv_bfloat16 *draft_embed_dev, __nv_bfloat16 *verify_embed_dev,
-    int32_t *d_kv_lens, int32_t *d_pos_ids, int32_t *d_slot_mapping,
-    const Qwen4DraftUvaSlots &slots, int32_t draft_step, int32_t K, int32_t W,
-    bool advance_state, cudaStream_t stream);
+struct Qwen4UvaDraftPrepArgs {
+  const uint16_t *d_embed_uva = nullptr;
+  int32_t vocab_size = 0;
+  int32_t hidden_size = 2048;
+  const int32_t *d_sampled_tokens = nullptr;
+  int32_t *d_draft_tokens = nullptr;
+  __nv_bfloat16 *draft_embed_dev = nullptr;
+  __nv_bfloat16 *verify_embed_dev = nullptr;
+  int32_t *d_kv_lens = nullptr;
+  int32_t *d_pos_ids = nullptr;
+  int32_t *d_slot_mapping = nullptr;
+  Qwen4DraftUvaSlots slots{};
+  int32_t draft_step = 0;
+  int32_t K = 0;
+  int32_t W = 0;
+  bool advance_state = false;
+};
+
+Status launch_qwen4_uva_draft_prep(const Qwen4UvaDraftPrepArgs &args,
+                                   cudaStream_t stream);
 
 // Packs B*K (embed, hc_verify) rows from strided [B, W, ...] verify buffers
 // into contiguous [B*K, ...] buffers for fused Phase-2 KV-only MTP catch-up.

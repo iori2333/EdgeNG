@@ -140,9 +140,22 @@ int main() {
     const int32_t W = (cfg == 0) ? 8 : 4;
     const float us = bench_us(
         [&]() {
-          launch_dflash2_sliding_attn(d_q, d_k, d_v, d_k_rings, d_v_rings,
-                                      d_pref, B, W, kHqL, kHkvL, kD, kWin,
-                                      kRingCap, ws, d_o, stream);
+          launch_dflash2_sliding_attn({.q_blk = d_q,
+                                       .k_blk = d_k,
+                                       .v_blk = d_v,
+                                       .d_k_rings = d_k_rings,
+                                       .d_v_rings = d_v_rings,
+                                       .d_prefix_lens = d_pref,
+                                       .batch_size = B,
+                                       .block_size = W,
+                                       .h_q_l = kHqL,
+                                       .h_kv_l = kHkvL,
+                                       .head_dim = kD,
+                                       .window_size = kWin,
+                                       .ring_cap = kRingCap,
+                                       .ws = &ws,
+                                       .attn_out = d_o},
+                                      stream);
         },
         20, 100, stream);
     const double kv_bytes =
@@ -161,8 +174,22 @@ int main() {
     const float us = bench_us(
         [&]() {
           launch_dflash2_selector_merge_score_walk(
-              d_p0, d_p1, d_hsel, d_anchor, d_pred_uva, d_succ_uva, nullptr, B,
-              gamma, kRank, kTopK, 1.0f, 0.0f, ws, d_dtok, d_dprob, stream);
+              {.pkt_rank0 = d_p0,
+               .pkt_rank1 = d_p1,
+               .h_sel = d_hsel,
+               .d_anchor_tokens = d_anchor,
+               .predecessor_codebook = d_pred_uva,
+               .successor_codebook = d_succ_uva,
+               .batch_size = B,
+               .gamma = gamma,
+               .selector_rank = kRank,
+               .top_k = kTopK,
+               .output_multiplier = 1.0f,
+               .temperature = 0.0f,
+               .ws = &ws,
+               .draft_tokens_out = d_dtok,
+               .draft_probs_out = d_dprob},
+              stream);
         },
         20, 100, stream);
     std::printf("selector HostUVA (B=%d gamma=%d K=%d):   %6.2f us\n", B, gamma,

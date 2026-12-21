@@ -256,9 +256,19 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
 
   // 1. Run fused Q/K RMSNorm + 25% MRoPE + INT8 KV Append for all kv_len
   // tokens.
-  check(launch_qknorm_mrope_int8_kv_append(d_q_all, d_k_all, d_v_all, d_qn_w,
-                                           d_kn_w, d_pos, d_slots, d_q_i8_all,
-                                           d_q_sc_all, kv, kv_len, cfg, nullptr)
+  check(launch_qknorm_mrope_int8_kv_append({.q_in = d_q_all,
+                                            .k_in = d_k_all,
+                                            .v_in = d_v_all,
+                                            .q_norm_w = d_qn_w,
+                                            .k_norm_w = d_kn_w,
+                                            .pos_ids = d_pos,
+                                            .slot_mapping = d_slots,
+                                            .q_i8_out = d_q_i8_all,
+                                            .q_scales_out = d_q_sc_all,
+                                            .kv = &kv,
+                                            .num_tokens = kv_len,
+                                            .cfg = &cfg},
+                                           nullptr)
             .is_ok(),
         "qknorm_mrope_kv_append");
 
@@ -286,9 +296,22 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
           "prefill tc attn");
   } else {
     check(launch_int8_kv_flash_decode(
-              d_q_slice, d_qsc_slice, d_gate, kv, d_pt, kv_len, d_sel,
-              num_sel_blocks, num_q_tokens, d_out_bf16, d_out_i8, d_out_sc, ws,
-              cfg, nullptr, shared_sparse_blocks)
+              {.q_i8 = d_q_slice,
+               .q_scales = d_qsc_slice,
+               .q_gate = d_gate,
+               .kv = &kv,
+               .page_table = d_pt,
+               .kv_len = kv_len,
+               .selected_blocks = d_sel,
+               .num_selected_blocks = num_sel_blocks,
+               .num_tokens = num_q_tokens,
+               .out_bf16 = d_out_bf16,
+               .out_int8 = d_out_i8,
+               .out_scales = d_out_sc,
+               .ws = &ws,
+               .cfg = &cfg,
+               .shared_selected_blocks = shared_sparse_blocks},
+              nullptr)
               .is_ok(),
           "flash decode");
     // Also verify Graph-safe bucketed device-length override produces bit-exact
@@ -302,9 +325,21 @@ void test_qknorm_mrope_and_attn(const char *name, int32_t kv_len,
     EDGENG_CUDA_ABORT(cudaMalloc(&d_out_bf16_dev, num_q_tokens * H_q * D * 2));
     const int32_t kv_bucket = ((kv_len + 255) / 256) * 256;
     check(launch_int8_kv_flash_decode(
-              d_q_slice, d_qsc_slice, d_gate, kv, d_pt, kv_bucket, d_sel,
-              num_sel_blocks, num_q_tokens, d_out_bf16_dev, nullptr, nullptr,
-              ws, cfg, nullptr, shared_sparse_blocks, d_kv_before)
+              {.q_i8 = d_q_slice,
+               .q_scales = d_qsc_slice,
+               .q_gate = d_gate,
+               .kv = &kv,
+               .page_table = d_pt,
+               .kv_len = kv_bucket,
+               .selected_blocks = d_sel,
+               .num_selected_blocks = num_sel_blocks,
+               .num_tokens = num_q_tokens,
+               .out_bf16 = d_out_bf16_dev,
+               .ws = &ws,
+               .cfg = &cfg,
+               .shared_selected_blocks = shared_sparse_blocks,
+               .d_kv_len_before = d_kv_before},
+              nullptr)
               .is_ok(),
           "flash decode devlen");
     EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
@@ -459,9 +494,20 @@ void test_indexer_topk(const char *label, int32_t num_blocks,
 
   // Run TWICE back-to-back to verify self-resetting scratch for Graph replay!
   for (int rep = 0; rep < 2; ++rep) {
-    check(launch_indexer_topk_blocks(d_q, d_qs, d_qw, d_k, d_ks, kT, num_blocks,
-                                     kTopK, kLocalKeep, ws, cfg, nullptr,
-                                     shared_union, nullptr, d_pt)
+    check(launch_indexer_topk_blocks({.q_idx_i8 = d_q,
+                                      .q_idx_scales = d_qs,
+                                      .q_idx_w = d_qw,
+                                      .k_comp_i8 = d_k,
+                                      .k_comp_scale = d_ks,
+                                      .num_tokens = kT,
+                                      .num_comp_blocks = num_blocks,
+                                      .top_k_blocks = kTopK,
+                                      .local_keep_blocks = kLocalKeep,
+                                      .ws = &ws,
+                                      .cfg = &cfg,
+                                      .shared_across_tokens = shared_union,
+                                      .page_table = d_pt},
+                                     nullptr)
               .is_ok(),
           "indexer topk");
   }
@@ -636,9 +682,19 @@ void test_uva_fused_sparse_attn(const char *label, int32_t kv_len, int32_t T,
       cudaMalloc(&ws.split_l, static_cast<size_t>(T) * 8 * 64 * 4));
 
   // 1. 100%-GPU baseline
-  check(launch_int8_kv_flash_decode(d_q, d_qs, nullptr, kv, d_pt_gpu, kv_len,
-                                    d_sel, top_k, T, d_out_gpu, nullptr,
-                                    nullptr, ws, cfg, nullptr, shared_sparse)
+  check(launch_int8_kv_flash_decode({.q_i8 = d_q,
+                                     .q_scales = d_qs,
+                                     .kv = &kv,
+                                     .page_table = d_pt_gpu,
+                                     .kv_len = kv_len,
+                                     .selected_blocks = d_sel,
+                                     .num_selected_blocks = top_k,
+                                     .num_tokens = T,
+                                     .out_bf16 = d_out_gpu,
+                                     .ws = &ws,
+                                     .cfg = &cfg,
+                                     .shared_selected_blocks = shared_sparse},
+                                    nullptr)
             .is_ok(),
         "gpu ref flash_decode");
 
@@ -653,9 +709,19 @@ void test_uva_fused_sparse_attn(const char *label, int32_t kv_len, int32_t T,
   // 2. Hybrid 50% GPU + 50% Host UVA Fused Attention!
   kv.host_kv_uva = static_cast<const uint8_t *>(h_uva_dev);
   kv.host_page_stride = host_page_stride;
-  check(launch_int8_kv_flash_decode(d_q, d_qs, nullptr, kv, d_pt_hyb, kv_len,
-                                    d_sel, top_k, T, d_out_hyb, nullptr,
-                                    nullptr, ws, cfg, nullptr, shared_sparse)
+  check(launch_int8_kv_flash_decode({.q_i8 = d_q,
+                                     .q_scales = d_qs,
+                                     .kv = &kv,
+                                     .page_table = d_pt_hyb,
+                                     .kv_len = kv_len,
+                                     .selected_blocks = d_sel,
+                                     .num_selected_blocks = top_k,
+                                     .num_tokens = T,
+                                     .out_bf16 = d_out_hyb,
+                                     .ws = &ws,
+                                     .cfg = &cfg,
+                                     .shared_selected_blocks = shared_sparse},
+                                    nullptr)
             .is_ok(),
         "uva fused flash_decode");
   EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
@@ -831,27 +897,60 @@ void test_batched_sparse_attn() {
   std::vector<std::vector<float>> ref_scores(B);
   for (int b = 0; b < B; ++b) {
     const int32_t off = b * W;
-    check(launch_indexer_topk_blocks(d_qidx + off * 4 * 128, d_qidxs + off * 4,
-                                     d_qidxw + off * 4, d_kc, d_kcs, W,
-                                     (max_kv + 3) / 4, top_k, local_keep, ws,
-                                     cfg, nullptr, true, d_kvlens + b, d_pts[b])
+    check(launch_indexer_topk_blocks({.q_idx_i8 = d_qidx + off * 4 * 128,
+                                      .q_idx_scales = d_qidxs + off * 4,
+                                      .q_idx_w = d_qidxw + off * 4,
+                                      .k_comp_i8 = d_kc,
+                                      .k_comp_scale = d_kcs,
+                                      .num_tokens = W,
+                                      .num_comp_blocks = (max_kv + 3) / 4,
+                                      .top_k_blocks = top_k,
+                                      .local_keep_blocks = local_keep,
+                                      .ws = &ws,
+                                      .cfg = &cfg,
+                                      .shared_across_tokens = true,
+                                      .d_kv_len_before = d_kvlens + b,
+                                      .page_table = d_pts[b]},
+                                     nullptr)
               .is_ok(),
           "ref serial indexer");
     ref_scores[b].resize(static_cast<size_t>(bdesc.num_comp_blocks[b]));
     EDGENG_CUDA_ABORT(cudaMemcpy(ref_scores[b].data(), ws.idx_scores,
                                  ref_scores[b].size() * sizeof(float),
                                  cudaMemcpyDeviceToHost));
-    check(launch_int8_kv_flash_decode(
-              d_q + off * H_q * D, d_qs + off * H_q, nullptr, kv, d_pts[b],
-              max_kv, ws.selected_blocks, top_k, W, d_out_ref + off * H_q * D,
-              nullptr, nullptr, ws, cfg, nullptr, true, d_kvlens + b)
+    check(launch_int8_kv_flash_decode({.q_i8 = d_q + off * H_q * D,
+                                       .q_scales = d_qs + off * H_q,
+                                       .kv = &kv,
+                                       .page_table = d_pts[b],
+                                       .kv_len = max_kv,
+                                       .selected_blocks = ws.selected_blocks,
+                                       .num_selected_blocks = top_k,
+                                       .num_tokens = W,
+                                       .out_bf16 = d_out_ref + off * H_q * D,
+                                       .ws = &ws,
+                                       .cfg = &cfg,
+                                       .shared_selected_blocks = true,
+                                       .d_kv_len_before = d_kvlens + b},
+                                      nullptr)
               .is_ok(),
           "ref serial flash_decode");
   }
 
-  check(launch_indexer_topk_blocks_batch(d_qidx, d_qidxs, d_qidxw, d_kc, d_kcs,
-                                         W, (max_kv + 3) / 4, top_k, local_keep,
-                                         bdesc, ws, cfg, nullptr, d_kvlens)
+  check(launch_indexer_topk_blocks_batch(
+            {.q_idx_i8 = d_qidx,
+             .q_idx_scales = d_qidxs,
+             .q_idx_w = d_qidxw,
+             .k_comp_i8 = d_kc,
+             .k_comp_scale = d_kcs,
+             .tokens_per_slot = W,
+             .max_comp_blocks_bucket = (max_kv + 3) / 4,
+             .top_k_blocks = top_k,
+             .local_keep_blocks = local_keep,
+             .batch = &bdesc,
+             .ws = &ws,
+             .cfg = &cfg,
+             .d_kv_lens_before = d_kvlens},
+            nullptr)
             .is_ok(),
         "batched indexer");
   float max_score_err = 0.0f;
@@ -868,11 +967,22 @@ void test_batched_sparse_attn() {
   }
   check(max_score_err == 0.0f, "batched indexer scores mismatch vs serial");
 
-  check(launch_int8_kv_flash_decode_batch(
-            d_q, d_qs, nullptr, kv, bdesc, max_kv, ws.selected_blocks, top_k, W,
-            d_out_bat, nullptr, nullptr, ws, cfg, nullptr, d_kvlens)
-            .is_ok(),
-        "batched flash_decode");
+  check(
+      launch_int8_kv_flash_decode_batch({.q_i8 = d_q,
+                                         .q_scales = d_qs,
+                                         .kv = &kv,
+                                         .batch = &bdesc,
+                                         .kv_len_bucket = max_kv,
+                                         .selected_blocks = ws.selected_blocks,
+                                         .num_selected_blocks = top_k,
+                                         .tokens_per_slot = W,
+                                         .out_bf16 = d_out_bat,
+                                         .ws = &ws,
+                                         .cfg = &cfg,
+                                         .d_kv_lens_before = d_kvlens},
+                                        nullptr)
+          .is_ok(),
+      "batched flash_decode");
   EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
 
   std::vector<__nv_bfloat16> ref(T * H_q * D), bat(T * H_q * D);
@@ -898,18 +1008,40 @@ void test_batched_sparse_attn() {
   for (int b = 0; b < B; ++b) {
     const int32_t off = b * W;
     check(launch_int8_kv_flash_decode(
-              d_q + off * H_q * D, d_qs + off * H_q, nullptr, kv, d_pts[b],
-              max_kv, ws.selected_blocks + static_cast<size_t>(b) * top_k,
-              top_k, W, d_out_ref + off * H_q * D, nullptr, nullptr, ws, cfg,
-              nullptr, true, d_kvlens + b)
+              {.q_i8 = d_q + off * H_q * D,
+               .q_scales = d_qs + off * H_q,
+               .kv = &kv,
+               .page_table = d_pts[b],
+               .kv_len = max_kv,
+               .selected_blocks =
+                   ws.selected_blocks + static_cast<size_t>(b) * top_k,
+               .num_selected_blocks = top_k,
+               .num_tokens = W,
+               .out_bf16 = d_out_ref + off * H_q * D,
+               .ws = &ws,
+               .cfg = &cfg,
+               .shared_selected_blocks = true,
+               .d_kv_len_before = d_kvlens + b},
+              nullptr)
               .is_ok(),
           "ref serial flash_decode matched splits");
   }
-  check(launch_int8_kv_flash_decode_batch(
-            d_q, d_qs, nullptr, kv, bdesc, max_kv, ws.selected_blocks, top_k, W,
-            d_out_bat, nullptr, nullptr, ws, cfg, nullptr, d_kvlens)
-            .is_ok(),
-        "batched flash_decode matched splits");
+  check(
+      launch_int8_kv_flash_decode_batch({.q_i8 = d_q,
+                                         .q_scales = d_qs,
+                                         .kv = &kv,
+                                         .batch = &bdesc,
+                                         .kv_len_bucket = max_kv,
+                                         .selected_blocks = ws.selected_blocks,
+                                         .num_selected_blocks = top_k,
+                                         .tokens_per_slot = W,
+                                         .out_bf16 = d_out_bat,
+                                         .ws = &ws,
+                                         .cfg = &cfg,
+                                         .d_kv_lens_before = d_kvlens},
+                                        nullptr)
+          .is_ok(),
+      "batched flash_decode matched splits");
   EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
   EDGENG_CUDA_ABORT(cudaMemcpy(ref.data(), d_out_ref, ref.size() * 2,
                                cudaMemcpyDeviceToHost));

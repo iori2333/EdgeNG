@@ -557,8 +557,8 @@ Status DFlash2RankRuntime::init_runtime(
   }
 
   // Bind default slot 0 pointers.
-  int32_t s0 = 0;
-  return bind_slots(&s0, 1, stream);
+  const int32_t s0 = 0;
+  return bind_slots(std::span<const int32_t>{&s0, 1}, stream);
 }
 
 void DFlash2RankRuntime::destroy() {
@@ -576,8 +576,9 @@ Status DFlash2RankRuntime::clear_slot(int32_t slot, cudaStream_t stream) {
   return Status::ok();
 }
 
-Status DFlash2RankRuntime::bind_slots(const int32_t *slot_ids,
-                                      int32_t batch_size, cudaStream_t stream) {
+Status DFlash2RankRuntime::bind_slots(std::span<const int32_t> slot_ids,
+                                      cudaStream_t stream) {
+  const int32_t batch_size = static_cast<int32_t>(slot_ids.size());
   if (!active || batch_size <= 0)
     return Status::ok();
   if (batch_size == bound_batch_size) {
@@ -644,9 +645,20 @@ Status DFlash2RankRuntime::materialize_context_kv_single(
                                   num_tokens, lw.kv_proj, use_bf16_backbone,
                                   cublas.get(), lin_ws, stream));
     EDGENG_TRY(kernels::sm86::launch_dflash2_context_kv_write(
-        kv_buf, lw.k_norm_w, k_ring_ptr(slot, l), v_ring_ptr(slot, l),
-        num_tokens, weights.h_kv_l, cfg.head_dim, ring_cap, pos_start_host,
-        d_pos_start, d_num_valid, cfg.rms_norm_eps, cfg.rope_theta, stream));
+        {.kv_in = kv_buf,
+         .k_norm_w = lw.k_norm_w,
+         .k_ring = k_ring_ptr(slot, l),
+         .v_ring = v_ring_ptr(slot, l),
+         .num_tokens = num_tokens,
+         .h_kv_l = weights.h_kv_l,
+         .head_dim = cfg.head_dim,
+         .ring_cap = ring_cap,
+         .pos_start_host = pos_start_host,
+         .d_pos_start = d_pos_start,
+         .d_num_valid = d_num_valid,
+         .eps = cfg.rms_norm_eps,
+         .rope_theta = cfg.rope_theta},
+        stream));
   }
   return Status::ok();
 }
@@ -682,10 +694,20 @@ Status DFlash2RankRuntime::materialize_context_kv_batch(
                                   lw.kv_proj, use_bf16_backbone, cublas.get(),
                                   lin_ws, stream));
     EDGENG_TRY(kernels::sm86::launch_dflash2_context_kv_write_batch(
-        kv_buf, lw.k_norm_w, d_k_ring_ptrs + static_cast<size_t>(l) * kMaxSlots,
-        d_v_ring_ptrs + static_cast<size_t>(l) * kMaxSlots, d_pos_starts,
-        d_num_valid, batch_size, stride_tokens, weights.h_kv_l, cfg.head_dim,
-        ring_cap, cfg.rms_norm_eps, cfg.rope_theta, stream));
+        {.kv_in = kv_buf,
+         .k_norm_w = lw.k_norm_w,
+         .d_k_rings = d_k_ring_ptrs + static_cast<size_t>(l) * kMaxSlots,
+         .d_v_rings = d_v_ring_ptrs + static_cast<size_t>(l) * kMaxSlots,
+         .d_pos_starts = d_pos_starts,
+         .d_num_valid = d_num_valid,
+         .batch_size = batch_size,
+         .stride_tokens = stride_tokens,
+         .h_kv_l = weights.h_kv_l,
+         .head_dim = cfg.head_dim,
+         .ring_cap = ring_cap,
+         .eps = cfg.rms_norm_eps,
+         .rope_theta = cfg.rope_theta},
+        stream));
   }
   return Status::ok();
 }
@@ -735,11 +757,20 @@ Status DFlash2RankRuntime::draft_step(
                                   lw.attn_conv_proj, use_bf16_backbone,
                                   cublas.get(), lin_ws, stream));
     EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
-        blk_h, blk_delta, lw.attn_conv_base, 0, T, H, block_size,
-        cfg.conv_kernel_size, cfg.conv_group_size, nullptr, nullptr,
-        cfg.rms_norm_eps, use_bf16_backbone ? blk_conv : nullptr,
-        use_bf16_backbone ? nullptr : blk_i8,
-        use_bf16_backbone ? nullptr : blk_sc, stream));
+        {.x = blk_h,
+         .delta_all = blk_delta,
+         .base_kernel = lw.attn_conv_base,
+         .side = 0,
+         .num_tokens = T,
+         .hidden_size = H,
+         .block_size = block_size,
+         .taps = cfg.conv_kernel_size,
+         .group_size = cfg.conv_group_size,
+         .eps = cfg.rms_norm_eps,
+         .out_bf16 = use_bf16_backbone ? blk_conv : nullptr,
+         .out_int8 = use_bf16_backbone ? nullptr : blk_i8,
+         .out_scales = use_bf16_backbone ? nullptr : blk_sc},
+        stream));
 
     // 2b. Self-Attention: QKV -> QK-Norm + NeoX RoPE -> Sliding GQA -> o_proj
     //     -> TP2 AllReduce.
@@ -747,14 +778,38 @@ Status DFlash2RankRuntime::draft_step(
                                   lw.qkv_proj, use_bf16_backbone, cublas.get(),
                                   lin_ws, stream));
     EDGENG_TRY(kernels::sm86::launch_dflash2_qk_norm_rope(
-        blk_qkv, lw.q_norm_w, lw.k_norm_w, d_prefix_lens, batch_size,
-        block_size, weights.h_q_l, weights.h_kv_l, D, cfg.rms_norm_eps,
-        cfg.rope_theta, blk_q, blk_k, blk_v, stream));
+        {.qkv_in = blk_qkv,
+         .q_norm_w = lw.q_norm_w,
+         .k_norm_w = lw.k_norm_w,
+         .d_prefix_lens = d_prefix_lens,
+         .batch_size = batch_size,
+         .block_size = block_size,
+         .h_q_l = weights.h_q_l,
+         .h_kv_l = weights.h_kv_l,
+         .head_dim = D,
+         .eps = cfg.rms_norm_eps,
+         .rope_theta = cfg.rope_theta,
+         .q_out = blk_q,
+         .k_out = blk_k,
+         .v_out = blk_v},
+        stream));
     EDGENG_TRY(kernels::sm86::launch_dflash2_sliding_attn(
-        blk_q, blk_k, blk_v, d_k_ring_ptrs + static_cast<size_t>(l) * kMaxSlots,
-        d_v_ring_ptrs + static_cast<size_t>(l) * kMaxSlots, d_prefix_lens,
-        batch_size, block_size, weights.h_q_l, weights.h_kv_l, D,
-        cfg.sliding_window, ring_cap, ws, blk_attn_out, stream));
+        {.q_blk = blk_q,
+         .k_blk = blk_k,
+         .v_blk = blk_v,
+         .d_k_rings = d_k_ring_ptrs + static_cast<size_t>(l) * kMaxSlots,
+         .d_v_rings = d_v_ring_ptrs + static_cast<size_t>(l) * kMaxSlots,
+         .d_prefix_lens = d_prefix_lens,
+         .batch_size = batch_size,
+         .block_size = block_size,
+         .h_q_l = weights.h_q_l,
+         .h_kv_l = weights.h_kv_l,
+         .head_dim = D,
+         .window_size = cfg.sliding_window,
+         .ring_cap = ring_cap,
+         .ws = &ws,
+         .attn_out = blk_attn_out},
+        stream));
 
     if (!use_bf16_backbone) {
       EDGENG_TRY(kernels::sm86::launch_dflash2_quant_int8(
@@ -773,22 +828,42 @@ Status DFlash2RankRuntime::draft_step(
 
     // 2c. Fused attn_conv.finish + residual add + post_attention_layernorm!
     EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
-        attn_reduced, blk_delta, lw.attn_conv_base, 1, T, H, block_size,
-        cfg.conv_kernel_size, cfg.conv_group_size, blk_res,
-        lw.post_attention_layernorm_w, cfg.rms_norm_eps, blk_h,
-        use_bf16_backbone ? nullptr : blk_i8,
-        use_bf16_backbone ? nullptr : blk_sc, stream));
+        {.x = attn_reduced,
+         .delta_all = blk_delta,
+         .base_kernel = lw.attn_conv_base,
+         .side = 1,
+         .num_tokens = T,
+         .hidden_size = H,
+         .block_size = block_size,
+         .taps = cfg.conv_kernel_size,
+         .group_size = cfg.conv_group_size,
+         .residual_inout = blk_res,
+         .norm_w = lw.post_attention_layernorm_w,
+         .eps = cfg.rms_norm_eps,
+         .out_bf16 = blk_h,
+         .out_int8 = use_bf16_backbone ? nullptr : blk_i8,
+         .out_scales = use_bf16_backbone ? nullptr : blk_sc},
+        stream));
 
     // 2d. MLP conv prepare -> gate_up -> SwiGLU -> down -> TP2 AllReduce.
     EDGENG_TRY(run_dflash2_linear(blk_h, blk_i8, blk_sc, blk_delta, T,
                                   lw.mlp_conv_proj, use_bf16_backbone,
                                   cublas.get(), lin_ws, stream));
     EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
-        blk_h, blk_delta, lw.mlp_conv_base, 0, T, H, block_size,
-        cfg.conv_kernel_size, cfg.conv_group_size, nullptr, nullptr,
-        cfg.rms_norm_eps, use_bf16_backbone ? blk_conv : nullptr,
-        use_bf16_backbone ? nullptr : blk_i8,
-        use_bf16_backbone ? nullptr : blk_sc, stream));
+        {.x = blk_h,
+         .delta_all = blk_delta,
+         .base_kernel = lw.mlp_conv_base,
+         .side = 0,
+         .num_tokens = T,
+         .hidden_size = H,
+         .block_size = block_size,
+         .taps = cfg.conv_kernel_size,
+         .group_size = cfg.conv_group_size,
+         .eps = cfg.rms_norm_eps,
+         .out_bf16 = use_bf16_backbone ? blk_conv : nullptr,
+         .out_int8 = use_bf16_backbone ? nullptr : blk_i8,
+         .out_scales = use_bf16_backbone ? nullptr : blk_sc},
+        stream));
 
     EDGENG_TRY(run_dflash2_linear(blk_conv, blk_i8, blk_sc, blk_gate_up, T,
                                   lw.gate_up_proj, use_bf16_backbone,
@@ -816,11 +891,22 @@ Status DFlash2RankRuntime::draft_step(
             ? weights.layers[static_cast<size_t>(l + 1)].input_layernorm_w
             : weights.norm_w;
     EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
-        mlp_reduced, blk_delta, lw.mlp_conv_base, 1, T, H, block_size,
-        cfg.conv_kernel_size, cfg.conv_group_size, blk_res, next_norm_w,
-        cfg.rms_norm_eps, blk_h,
-        (l + 1 < L && !use_bf16_backbone) ? blk_i8 : nullptr,
-        (l + 1 < L && !use_bf16_backbone) ? blk_sc : nullptr, stream));
+        {.x = mlp_reduced,
+         .delta_all = blk_delta,
+         .base_kernel = lw.mlp_conv_base,
+         .side = 1,
+         .num_tokens = T,
+         .hidden_size = H,
+         .block_size = block_size,
+         .taps = cfg.conv_kernel_size,
+         .group_size = cfg.conv_group_size,
+         .residual_inout = blk_res,
+         .norm_w = next_norm_w,
+         .eps = cfg.rms_norm_eps,
+         .out_bf16 = blk_h,
+         .out_int8 = (l + 1 < L && !use_bf16_backbone) ? blk_i8 : nullptr,
+         .out_scales = (l + 1 < L && !use_bf16_backbone) ? blk_sc : nullptr},
+        stream));
   }
 
   // 3. Extract the `B * (block_size - 1)` non-anchor hidden rows `pred_hidden`.
@@ -871,10 +957,24 @@ Status DFlash2RankRuntime::draft_step(
 
   // 6. Merge global Top-16 -> score K x K edges (Host UVA codebooks) -> walk!
   return kernels::sm86::launch_dflash2_selector_merge_score_walk(
-      p0, p1, blk_h_sel, d_anchor_tokens, codebooks.pred_device_ptr(),
-      codebooks.succ_device_ptr(), d_rand_u, batch_size, gamma,
-      cfg.selector_rank, cfg.selector_top_k, cfg.output_multiplier, temperature,
-      ws, d_draft_tokens_out, d_draft_probs_out, stream, d_temperatures);
+      {.pkt_rank0 = p0,
+       .pkt_rank1 = p1,
+       .h_sel = blk_h_sel,
+       .d_anchor_tokens = d_anchor_tokens,
+       .predecessor_codebook = codebooks.pred_device_ptr(),
+       .successor_codebook = codebooks.succ_device_ptr(),
+       .d_rand_u = d_rand_u,
+       .batch_size = batch_size,
+       .gamma = gamma,
+       .selector_rank = cfg.selector_rank,
+       .top_k = cfg.selector_top_k,
+       .output_multiplier = cfg.output_multiplier,
+       .temperature = temperature,
+       .d_temperatures = d_temperatures,
+       .ws = &ws,
+       .draft_tokens_out = d_draft_tokens_out,
+       .draft_probs_out = d_draft_probs_out},
+      stream);
 }
 
 } // namespace edgeng::models::qwen4_moe

@@ -172,18 +172,39 @@ int main() {
         cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
     for (int l = 0; l < kNumLayers; ++l) {
       if (c.sparse) {
-        die_if_err(launch_indexer_topk_blocks(d_q_idx, d_q_idx_sc, nullptr,
-                                              d_k_comp, d_k_comp_sc, c.T,
-                                              c.kv_len / 4, 512, 32, ws, cfg,
-                                              stream.get(), c.shared_sparse),
+        die_if_err(launch_indexer_topk_blocks(
+                       {.q_idx_i8 = d_q_idx,
+                        .q_idx_scales = d_q_idx_sc,
+                        .k_comp_i8 = d_k_comp,
+                        .k_comp_scale = d_k_comp_sc,
+                        .num_tokens = c.T,
+                        .num_comp_blocks = c.kv_len / 4,
+                        .top_k_blocks = 512,
+                        .local_keep_blocks = 32,
+                        .ws = &ws,
+                        .cfg = &cfg,
+                        .shared_across_tokens = c.shared_sparse},
+                       stream.get()),
                    "indexer");
       }
-      die_if_err(launch_int8_kv_flash_decode(
-                     d_q_i8, d_q_sc, d_gate, kvs[l], d_pt, c.kv_len,
-                     c.sparse ? ws.selected_blocks : nullptr,
-                     c.sparse ? 512 : 0, c.T, nullptr, d_out_i8, d_out_sc, ws,
-                     cfg, stream.get(), c.shared_sparse),
-                 "decode");
+      die_if_err(
+          launch_int8_kv_flash_decode(
+              {.q_i8 = d_q_i8,
+               .q_scales = d_q_sc,
+               .q_gate = d_gate,
+               .kv = &kvs[l],
+               .page_table = d_pt,
+               .kv_len = c.kv_len,
+               .selected_blocks = c.sparse ? ws.selected_blocks : nullptr,
+               .num_selected_blocks = c.sparse ? 512 : 0,
+               .num_tokens = c.T,
+               .out_int8 = d_out_i8,
+               .out_scales = d_out_sc,
+               .ws = &ws,
+               .cfg = &cfg,
+               .shared_selected_blocks = c.shared_sparse},
+              stream.get()),
+          "decode");
     }
     EDGENG_CUDA_ABORT(cudaStreamEndCapture(stream.get(), &graph));
     EDGENG_CUDA_ABORT(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -305,11 +326,23 @@ int main() {
           kv_u.host_page_stride = host_stride;
         }
         for (int w = 0; w < 3; ++w) {
-          die_if_err(launch_int8_kv_flash_decode(
-                         d_q_i8, d_q_sc, d_gate, kv_u, d_pt_mix, kCtx,
-                         d_sel_fixed, 512, T, nullptr, d_out_i8, d_out_sc, ws,
-                         cfg, stream.get(), T > 1),
-                     "uva warmup");
+          die_if_err(
+              launch_int8_kv_flash_decode({.q_i8 = d_q_i8,
+                                           .q_scales = d_q_sc,
+                                           .q_gate = d_gate,
+                                           .kv = &kv_u,
+                                           .page_table = d_pt_mix,
+                                           .kv_len = kCtx,
+                                           .selected_blocks = d_sel_fixed,
+                                           .num_selected_blocks = 512,
+                                           .num_tokens = T,
+                                           .out_int8 = d_out_i8,
+                                           .out_scales = d_out_sc,
+                                           .ws = &ws,
+                                           .cfg = &cfg,
+                                           .shared_selected_blocks = (T > 1)},
+                                          stream.get()),
+              "uva warmup");
         }
         EDGENG_CUDA_ABORT(cudaStreamSynchronize(stream.get()));
         double tot_ms = 0.0;
@@ -324,11 +357,23 @@ int main() {
               kv_l.host_kv_uva = static_cast<const uint8_t *>(h_uva_dev);
               kv_l.host_page_stride = host_stride;
             }
-            die_if_err(launch_int8_kv_flash_decode(
-                           d_q_i8, d_q_sc, d_gate, kv_l, d_pt_mix, kCtx,
-                           d_sel_fixed, 512, T, nullptr, d_out_i8, d_out_sc, ws,
-                           cfg, stream.get(), T > 1),
-                       "uva bench");
+            die_if_err(
+                launch_int8_kv_flash_decode({.q_i8 = d_q_i8,
+                                             .q_scales = d_q_sc,
+                                             .q_gate = d_gate,
+                                             .kv = &kv_l,
+                                             .page_table = d_pt_mix,
+                                             .kv_len = kCtx,
+                                             .selected_blocks = d_sel_fixed,
+                                             .num_selected_blocks = 512,
+                                             .num_tokens = T,
+                                             .out_int8 = d_out_i8,
+                                             .out_scales = d_out_sc,
+                                             .ws = &ws,
+                                             .cfg = &cfg,
+                                             .shared_selected_blocks = (T > 1)},
+                                            stream.get()),
+                "uva bench");
           }
           EDGENG_CUDA_ABORT(cudaEventRecord(stop.get(), stream.get()));
           EDGENG_CUDA_ABORT(cudaEventSynchronize(stop.get()));

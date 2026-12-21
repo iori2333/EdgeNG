@@ -1623,157 +1623,136 @@ Status launch_dflash2_swiglu(const __nv_bfloat16 *gate_up,
   return Status::ok();
 }
 
-Status launch_dflash2_grouped_conv(
-    const __nv_bfloat16 *x, const __nv_bfloat16 *delta_all,
-    const __nv_bfloat16 *base_kernel, int32_t side, int32_t num_tokens,
-    int32_t hidden_size, int32_t block_size, int32_t taps, int32_t group_size,
-    __nv_bfloat16 *residual_inout, const __nv_bfloat16 *norm_w, float eps,
-    __nv_bfloat16 *out_bf16, int8_t *out_int8, float *out_scales,
-    cudaStream_t stream) {
-  if (num_tokens <= 0)
+Status launch_dflash2_grouped_conv(const DFlash2GroupedConvArgs &a,
+                                   cudaStream_t stream) {
+  if (a.num_tokens <= 0)
     return Status::ok();
-  if (hidden_size != 2048 || (group_size % 8) != 0 ||
-      (hidden_size % group_size) != 0 || block_size <= 0 || taps <= 0 ||
-      (side != 0 && side != 1)) {
-    return Status::error(-1, "Unsupported dflash2_grouped_conv shape");
+  if (a.hidden_size != 2048 || (a.group_size % 8) != 0 ||
+      (a.hidden_size % a.group_size) != 0 || a.block_size <= 0 || a.taps <= 0 ||
+      (a.side != 0 && a.side != 1)) {
+    return Status::invalid_arg("Unsupported dflash2_grouped_conv shape");
   }
-  dflash2_grouped_conv_h2048_kernel<<<num_tokens, 256, 0, stream>>>(
-      x, delta_all, base_kernel, side, block_size, taps, group_size,
-      residual_inout, norm_w, eps, out_bf16, out_int8, out_scales);
+  dflash2_grouped_conv_h2048_kernel<<<a.num_tokens, 256, 0, stream>>>(
+      a.x, a.delta_all, a.base_kernel, a.side, a.block_size, a.taps,
+      a.group_size, a.residual_inout, a.norm_w, a.eps, a.out_bf16, a.out_int8,
+      a.out_scales);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
 
-Status launch_dflash2_context_kv_write(
-    const __nv_bfloat16 *kv_in, const __nv_bfloat16 *k_norm_w,
-    __nv_bfloat16 *k_ring, __nv_bfloat16 *v_ring, int32_t num_tokens,
-    int32_t h_kv_l, int32_t head_dim, int32_t ring_cap, int32_t pos_start_host,
-    const int32_t *d_pos_start, const int32_t *d_num_valid, float eps,
-    float rope_theta, cudaStream_t stream) {
-  if (num_tokens <= 0)
+Status launch_dflash2_context_kv_write(const DFlash2ContextKvWriteArgs &a,
+                                       cudaStream_t stream) {
+  if (a.num_tokens <= 0)
     return Status::ok();
-  if (head_dim != 128 || ring_cap <= 0 || (ring_cap & (ring_cap - 1)) != 0 ||
-      h_kv_l <= 0) {
-    return Status::error(-1, "dflash2_context_kv_write requires D=128 and "
-                             "power-of-two ring_cap");
+  if (a.head_dim != 128 || a.ring_cap <= 0 ||
+      (a.ring_cap & (a.ring_cap - 1)) != 0 || a.h_kv_l <= 0) {
+    return Status::invalid_arg("dflash2_context_kv_write requires D=128 and "
+                               "power-of-two ring_cap");
   }
-  dim3 grid(static_cast<unsigned>(num_tokens), static_cast<unsigned>(h_kv_l));
+  dim3 grid(static_cast<unsigned>(a.num_tokens),
+            static_cast<unsigned>(a.h_kv_l));
   dflash2_context_kv_write_kernel<<<grid, 64, 0, stream>>>(
-      kv_in, k_norm_w, k_ring, v_ring, h_kv_l, ring_cap, pos_start_host,
-      d_pos_start, d_num_valid, eps, rope_theta);
+      a.kv_in, a.k_norm_w, a.k_ring, a.v_ring, a.h_kv_l, a.ring_cap,
+      a.pos_start_host, a.d_pos_start, a.d_num_valid, a.eps, a.rope_theta);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
 
-Status launch_dflash2_context_kv_write_batch(
-    const __nv_bfloat16 *kv_in, const __nv_bfloat16 *k_norm_w,
-    __nv_bfloat16 *const *d_k_rings, __nv_bfloat16 *const *d_v_rings,
-    const int32_t *d_pos_starts, const int32_t *d_num_valid, int32_t batch_size,
-    int32_t stride_tokens, int32_t h_kv_l, int32_t head_dim, int32_t ring_cap,
-    float eps, float rope_theta, cudaStream_t stream) {
-  if (batch_size <= 0 || stride_tokens <= 0)
+Status
+launch_dflash2_context_kv_write_batch(const DFlash2ContextKvWriteBatchArgs &a,
+                                      cudaStream_t stream) {
+  if (a.batch_size <= 0 || a.stride_tokens <= 0)
     return Status::ok();
-  if (head_dim != 128 || ring_cap <= 0 || (ring_cap & (ring_cap - 1)) != 0 ||
-      h_kv_l <= 0) {
-    return Status::error(-1, "dflash2_context_kv_write_batch requires D=128 "
-                             "and power-of-two ring_cap");
+  if (a.head_dim != 128 || a.ring_cap <= 0 ||
+      (a.ring_cap & (a.ring_cap - 1)) != 0 || a.h_kv_l <= 0) {
+    return Status::invalid_arg("dflash2_context_kv_write_batch requires D=128 "
+                               "and power-of-two ring_cap");
   }
-  dim3 grid(static_cast<unsigned>(batch_size * stride_tokens),
-            static_cast<unsigned>(h_kv_l));
+  dim3 grid(static_cast<unsigned>(a.batch_size * a.stride_tokens),
+            static_cast<unsigned>(a.h_kv_l));
   dflash2_context_kv_write_batch_kernel<<<grid, 64, 0, stream>>>(
-      kv_in, k_norm_w, d_k_rings, d_v_rings, d_pos_starts, d_num_valid,
-      stride_tokens, h_kv_l, ring_cap, eps, rope_theta);
+      a.kv_in, a.k_norm_w, a.d_k_rings, a.d_v_rings, a.d_pos_starts,
+      a.d_num_valid, a.stride_tokens, a.h_kv_l, a.ring_cap, a.eps,
+      a.rope_theta);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
 
-Status launch_dflash2_qk_norm_rope(
-    const __nv_bfloat16 *qkv_in, const __nv_bfloat16 *q_norm_w,
-    const __nv_bfloat16 *k_norm_w, const int32_t *d_prefix_lens,
-    int32_t batch_size, int32_t block_size, int32_t h_q_l, int32_t h_kv_l,
-    int32_t head_dim, float eps, float rope_theta, __nv_bfloat16 *q_out,
-    __nv_bfloat16 *k_out, __nv_bfloat16 *v_out, cudaStream_t stream) {
-  if (batch_size <= 0 || block_size <= 0)
+Status launch_dflash2_qk_norm_rope(const DFlash2QkNormRopeArgs &a,
+                                   cudaStream_t stream) {
+  if (a.batch_size <= 0 || a.block_size <= 0)
     return Status::ok();
-  if (head_dim != 128 || h_q_l <= 0 || h_kv_l <= 0) {
-    return Status::error(-1, "dflash2_qk_norm_rope requires head_dim == 128");
+  if (a.head_dim != 128 || a.h_q_l <= 0 || a.h_kv_l <= 0) {
+    return Status::invalid_arg("dflash2_qk_norm_rope requires head_dim == 128");
   }
-  dim3 grid(static_cast<unsigned>(batch_size * block_size),
-            static_cast<unsigned>(h_q_l + h_kv_l));
+  dim3 grid(static_cast<unsigned>(a.batch_size * a.block_size),
+            static_cast<unsigned>(a.h_q_l + a.h_kv_l));
   dflash2_qk_norm_rope_kernel<<<grid, 64, 0, stream>>>(
-      qkv_in, q_norm_w, k_norm_w, d_prefix_lens, block_size, h_q_l, h_kv_l, eps,
-      rope_theta, q_out, k_out, v_out);
+      a.qkv_in, a.q_norm_w, a.k_norm_w, a.d_prefix_lens, a.block_size, a.h_q_l,
+      a.h_kv_l, a.eps, a.rope_theta, a.q_out, a.k_out, a.v_out);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
 
-Status launch_dflash2_sliding_attn(
-    const __nv_bfloat16 *q_blk, const __nv_bfloat16 *k_blk,
-    const __nv_bfloat16 *v_blk, __nv_bfloat16 *const *d_k_rings,
-    __nv_bfloat16 *const *d_v_rings, const int32_t *d_prefix_lens,
-    int32_t batch_size, int32_t block_size, int32_t h_q_l, int32_t h_kv_l,
-    int32_t head_dim, int32_t window_size, int32_t ring_cap,
-    DFlash2Workspace &ws, __nv_bfloat16 *attn_out, cudaStream_t stream) {
-  if (batch_size <= 0 || block_size <= 0)
+Status launch_dflash2_sliding_attn(const DFlash2SlidingAttnArgs &a,
+                                   cudaStream_t stream) {
+  if (a.batch_size <= 0 || a.block_size <= 0)
     return Status::ok();
-  if (head_dim != 128 || block_size > kDFlash2MaxBlockSize || h_q_l <= 0 ||
-      h_kv_l <= 0 || (h_q_l % h_kv_l) != 0 || ring_cap <= 0 ||
-      (ring_cap & (ring_cap - 1)) != 0 || window_size > ring_cap) {
-    return Status::error(-1, "Invalid dflash2_sliding_attn configuration");
+  if (a.ws == nullptr || a.head_dim != 128 ||
+      a.block_size > kDFlash2MaxBlockSize || a.h_q_l <= 0 || a.h_kv_l <= 0 ||
+      (a.h_q_l % a.h_kv_l) != 0 || a.ring_cap <= 0 ||
+      (a.ring_cap & (a.ring_cap - 1)) != 0 || a.window_size > a.ring_cap) {
+    return Status::invalid_arg("Invalid dflash2_sliding_attn configuration");
   }
 
-  const int32_t gqa_ratio = h_q_l / h_kv_l;
-  const int32_t grp_heads = std::min(gqa_ratio, 64 / block_size);
+  const int32_t gqa_ratio = a.h_q_l / a.h_kv_l;
+  const int32_t grp_heads = std::min(gqa_ratio, 64 / a.block_size);
   const int32_t num_grps_per_kv = (gqa_ratio + grp_heads - 1) / grp_heads;
   dim3 grid_split(static_cast<unsigned>(kDFlash2AttnSplits),
-                  static_cast<unsigned>(h_kv_l * num_grps_per_kv),
-                  static_cast<unsigned>(batch_size));
+                  static_cast<unsigned>(a.h_kv_l * num_grps_per_kv),
+                  static_cast<unsigned>(a.batch_size));
   dflash2_sliding_attn_split_kernel<<<grid_split, 128, 0, stream>>>(
-      q_blk, k_blk, v_blk, d_k_rings, d_v_rings, d_prefix_lens, block_size,
-      h_q_l, h_kv_l, grp_heads, num_grps_per_kv, window_size, ring_cap,
-      ws.attn_part_m, ws.attn_part_l, ws.attn_part_o);
+      a.q_blk, a.k_blk, a.v_blk, a.d_k_rings, a.d_v_rings, a.d_prefix_lens,
+      a.block_size, a.h_q_l, a.h_kv_l, grp_heads, num_grps_per_kv,
+      a.window_size, a.ring_cap, a.ws->attn_part_m, a.ws->attn_part_l,
+      a.ws->attn_part_o);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
-  dim3 grid_comb(static_cast<unsigned>(batch_size * block_size),
-                 static_cast<unsigned>(h_q_l));
+  dim3 grid_comb(static_cast<unsigned>(a.batch_size * a.block_size),
+                 static_cast<unsigned>(a.h_q_l));
   dflash2_sliding_attn_combine_kernel<<<grid_comb, 128, 0, stream>>>(
-      ws.attn_part_m, ws.attn_part_l, ws.attn_part_o, h_q_l, attn_out);
+      a.ws->attn_part_m, a.ws->attn_part_l, a.ws->attn_part_o, a.h_q_l,
+      a.attn_out);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }
 
-Status launch_dflash2_selector_merge_score_walk(
-    const LocalTopKPacket *pkt_rank0, const LocalTopKPacket *pkt_rank1,
-    const __nv_bfloat16 *h_sel, const int32_t *d_anchor_tokens,
-    const __nv_bfloat16 *predecessor_codebook,
-    const __nv_bfloat16 *successor_codebook, const float *d_rand_u,
-    int32_t batch_size, int32_t gamma, int32_t selector_rank, int32_t top_k,
-    float output_multiplier, float temperature, DFlash2Workspace &ws,
-    int32_t *draft_tokens_out, float *draft_probs_out, cudaStream_t stream,
-    const float *d_temperatures) {
-  if (batch_size <= 0 || gamma <= 0)
+Status launch_dflash2_selector_merge_score_walk(const DFlash2SelectorArgs &a,
+                                                cudaStream_t stream) {
+  if (a.batch_size <= 0 || a.gamma <= 0)
     return Status::ok();
-  if (top_k <= 0 || top_k > kDFlash2MaxTopK || selector_rank <= 0 ||
-      selector_rank > 256) {
-    return Status::error(-1, "Invalid dflash2_selector configuration");
+  if (a.ws == nullptr || a.top_k <= 0 || a.top_k > kDFlash2MaxTopK ||
+      a.selector_rank <= 0 || a.selector_rank > 256) {
+    return Status::invalid_arg("Invalid dflash2_selector configuration");
   }
 
-  dflash2_selector_merge_topk_kernel<<<batch_size * gamma, 32, 0, stream>>>(
-      pkt_rank0, pkt_rank1, top_k, output_multiplier, ws.cand_ids,
-      ws.unary_logits);
+  dflash2_selector_merge_topk_kernel<<<a.batch_size * a.gamma, 32, 0, stream>>>(
+      a.pkt_rank0, a.pkt_rank1, a.top_k, a.output_multiplier, a.ws->cand_ids,
+      a.ws->unary_logits);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
-  dim3 grid_score(static_cast<unsigned>(gamma),
-                  static_cast<unsigned>(batch_size));
+  dim3 grid_score(static_cast<unsigned>(a.gamma),
+                  static_cast<unsigned>(a.batch_size));
   dflash2_selector_score_edges_kernel<<<grid_score, 256, 0, stream>>>(
-      ws.cand_ids, ws.unary_logits, h_sel, d_anchor_tokens,
-      predecessor_codebook, successor_codebook, gamma, selector_rank, top_k,
-      ws.edge_scores);
+      a.ws->cand_ids, a.ws->unary_logits, a.h_sel, a.d_anchor_tokens,
+      a.predecessor_codebook, a.successor_codebook, a.gamma, a.selector_rank,
+      a.top_k, a.ws->edge_scores);
   EDGENG_CUDA_CHECK(cudaGetLastError());
 
-  dflash2_selector_walk_kernel<<<batch_size, 32, 0, stream>>>(
-      ws.edge_scores, ws.cand_ids, d_rand_u, d_temperatures, gamma, top_k,
-      temperature, draft_tokens_out, draft_probs_out, ws.q_rows);
+  dflash2_selector_walk_kernel<<<a.batch_size, 32, 0, stream>>>(
+      a.ws->edge_scores, a.ws->cand_ids, a.d_rand_u, a.d_temperatures, a.gamma,
+      a.top_k, a.temperature, a.draft_tokens_out, a.draft_probs_out,
+      a.ws->q_rows);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }

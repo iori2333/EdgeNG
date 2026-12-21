@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -135,11 +136,17 @@ public:
   // Evicts all cached prefix entries (useful for cold vs warm benchmarking).
   void clear_prefix_cache();
 
-  // Prefills a text prompt `token_ids[0..num_tokens-1]` on slot 0.
+  // Prefills a text prompt `token_ids` on slot 0.
   Status prefill(const int32_t *token_ids, int32_t num_tokens,
                  float temperature, int32_t &first_token_out,
                  Qwen4StepStats *stats_out = nullptr, float top_p = 1.0f,
                  int32_t top_k = 0);
+  Status prefill(std::span<const int32_t> token_ids, float temperature,
+                 int32_t &first_token_out, Qwen4StepStats *stats_out = nullptr,
+                 float top_p = 1.0f, int32_t top_k = 0) {
+    return prefill(token_ids.data(), static_cast<int32_t>(token_ids.size()),
+                   temperature, first_token_out, stats_out, top_p, top_k);
+  }
 
   // Multimodal prefill on `slot_id`: resolves prefix cache hit first, encodes
   // only suffix images through 27L Qwen4 ViT, splices visual embeddings into
@@ -173,7 +180,7 @@ public:
 
   // Forces explicit tokens (e.g., `</think>` for thinking_budget) into the
   // running sequence on `slot_id` and samples the next token after them.
-  Status force_tokens(const std::vector<int32_t> &tokens, float temperature,
+  Status force_tokens(std::span<const int32_t> tokens, float temperature,
                       int32_t &next_token_out, int32_t slot_id = 0,
                       float top_p = 1.0f, int32_t top_k = 0);
 

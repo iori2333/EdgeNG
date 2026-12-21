@@ -205,9 +205,24 @@ bool test_gated_residual(std::mt19937 &rng) {
   auto *d_out_sc = gpu_alloc<float>(T);
   auto *d_next_a = gpu_alloc<float>(T * 4);
 
-  auto st = launch_qwen4_gated_residual(
-      d_xhc, d_sub, nullptr, d_shr, d_sg, d_pa, d_nw, d_iw, w_down, w_up,
-      d_out_bf, d_out_i8, d_out_sc, d_next_a, T, eps, ws, &lws, nullptr);
+  auto st = launch_qwen4_gated_residual({.x_hc = d_xhc,
+                                         .prev_sub_out = d_sub,
+                                         .prev_shared_out = d_shr,
+                                         .prev_shared_gate_logit = d_sg,
+                                         .prev_alpha_inj = d_pa,
+                                         .hc_norm_w = d_nw,
+                                         .block_inject_w = d_iw,
+                                         .down_w = &w_down,
+                                         .up_w = &w_up,
+                                         .out_bf16 = d_out_bf,
+                                         .out_int8 = d_out_i8,
+                                         .out_scales = d_out_sc,
+                                         .next_alpha_inj = d_next_a,
+                                         .num_tokens = T,
+                                         .eps = eps,
+                                         .ws = &ws,
+                                         .lin_ws = &lws},
+                                        nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok()) {
     std::printf("GatedResidual launch failed: %s\n", st.message.c_str());
@@ -302,9 +317,21 @@ bool test_ple_layer(std::mt19937 &rng) {
   auto *d_xhc_full = gpu_alloc_copy(h_xhc0);
   auto *d_emb_full = gpu_alloc_copy(h_emb);
   auto *d_st_full = gpu_alloc_copy(h_state0);
-  auto st =
-      launch_qwen4_ple_layer(d_xhc_full, d_emb_full, w_k, w_v, d_nk, d_nq, d_nc,
-                             d_cw, d_st_full, T, eps, true, ws, &lws, nullptr);
+  auto st = launch_qwen4_ple_layer({.x_hc = d_xhc_full,
+                                    .ple_emb_bf16 = d_emb_full,
+                                    .key_proj = &w_k,
+                                    .value_proj = &w_v,
+                                    .norm_key_w = d_nk,
+                                    .norm_query_w = d_nq,
+                                    .norm_conv_w = d_nc,
+                                    .conv1d_w = d_cw,
+                                    .ple_conv_state = d_st_full,
+                                    .num_tokens = T,
+                                    .eps = eps,
+                                    .update_conv_state = true,
+                                    .ws = &ws,
+                                    .lin_ws = &lws},
+                                   nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok())
     return false;
@@ -313,21 +340,58 @@ bool test_ple_layer(std::mt19937 &rng) {
   // 4 tokens, then last 3 tokens -> MUST match full 12-token output & state!
   auto *d_xhc_split = gpu_alloc_copy(h_xhc0);
   auto *d_st_split = gpu_alloc_copy(h_state0);
-  launch_qwen4_ple_layer(d_xhc_split, d_emb_full, w_k, w_v, d_nk, d_nq, d_nc,
-                         d_cw, d_st_split, 5, eps, true, ws, &lws, nullptr);
+  launch_qwen4_ple_layer({.x_hc = d_xhc_split,
+                          .ple_emb_bf16 = d_emb_full,
+                          .key_proj = &w_k,
+                          .value_proj = &w_v,
+                          .norm_key_w = d_nk,
+                          .norm_query_w = d_nq,
+                          .norm_conv_w = d_nc,
+                          .conv1d_w = d_cw,
+                          .ple_conv_state = d_st_split,
+                          .num_tokens = 5,
+                          .eps = eps,
+                          .update_conv_state = true,
+                          .ws = &ws,
+                          .lin_ws = &lws},
+                         nullptr);
   // Read-only verify tokens [5..11] (7 tokens), then commit only 4 tokens!
-  launch_qwen4_ple_layer(d_xhc_split + 5 * H4, d_emb_full + 5 * H, w_k, w_v,
-                         d_nk, d_nq, d_nc, d_cw, d_st_split, 7, eps, false, ws,
-                         &lws, nullptr);
+  launch_qwen4_ple_layer({.x_hc = d_xhc_split + 5 * H4,
+                          .ple_emb_bf16 = d_emb_full + 5 * H,
+                          .key_proj = &w_k,
+                          .value_proj = &w_v,
+                          .norm_key_w = d_nk,
+                          .norm_query_w = d_nq,
+                          .norm_conv_w = d_nc,
+                          .conv1d_w = d_cw,
+                          .ple_conv_state = d_st_split,
+                          .num_tokens = 7,
+                          .eps = eps,
+                          .update_conv_state = false,
+                          .ws = &ws,
+                          .lin_ws = &lws},
+                         nullptr);
   int32_t *d_acc = gpu_alloc_copy(std::vector<int32_t>{4});
   launch_qwen4_ple_commit_conv_state(ws.gv_normed, d_st_split, d_acc, 7,
                                      nullptr);
   // Reset tokens [9..11] in d_xhc_split and re-run them from committed state!
   cudaMemcpy(d_xhc_split + 9 * H4, h_xhc0.data() + 9 * H4, 3 * H4 * 2,
              cudaMemcpyHostToDevice);
-  launch_qwen4_ple_layer(d_xhc_split + 9 * H4, d_emb_full + 9 * H, w_k, w_v,
-                         d_nk, d_nq, d_nc, d_cw, d_st_split, 3, eps, true, ws,
-                         &lws, nullptr);
+  launch_qwen4_ple_layer({.x_hc = d_xhc_split + 9 * H4,
+                          .ple_emb_bf16 = d_emb_full + 9 * H,
+                          .key_proj = &w_k,
+                          .value_proj = &w_v,
+                          .norm_key_w = d_nk,
+                          .norm_query_w = d_nq,
+                          .norm_conv_w = d_nc,
+                          .conv1d_w = d_cw,
+                          .ple_conv_state = d_st_split,
+                          .num_tokens = 3,
+                          .eps = eps,
+                          .update_conv_state = true,
+                          .ws = &ws,
+                          .lin_ws = &lws},
+                         nullptr);
   cudaDeviceSynchronize();
 
   std::vector<__nv_bfloat16> o_full(T * H4), o_split(T * H4);
@@ -525,9 +589,21 @@ bool test_mtp_ops(std::mt19937 &rng) {
                            gpu_alloc<float>(T * 8), gpu_alloc<int32_t>(T * 8),
                            gpu_alloc<float>(T * H)};
 
-  st = launch_qwen4_mtp_w8a8_experts(d_x_i8, d_x_sc, d_gu_i8, d_gu_sc, d_dn_i8,
-                                     d_dn_sc, d_off, d_toks, d_wts, d_tot,
-                                     d_moe_out, mws, T, E, nullptr);
+  st = launch_qwen4_mtp_w8a8_experts({.x_int8 = d_x_i8,
+                                      .x_scales = d_x_sc,
+                                      .gate_up_i8 = d_gu_i8,
+                                      .gate_up_scales = d_gu_sc,
+                                      .down_i8 = d_dn_i8,
+                                      .down_scales = d_dn_sc,
+                                      .expert_offsets = d_off,
+                                      .permuted_tok_ids = d_toks,
+                                      .permuted_weights = d_wts,
+                                      .d_total_local_assignments = d_tot,
+                                      .out_bf16 = d_moe_out,
+                                      .ws = &mws,
+                                      .num_tokens = T,
+                                      .num_local_experts = E},
+                                     nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok())
     return false;
@@ -1479,8 +1555,21 @@ bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
   us.batch_size = B;
   us.page_tables[0] = d_pt0;
   us.page_tables[1] = d_pt1;
-  st = launch_qwen4_uva_draft_prep(d_uva, V, H, d_samp, d_dtok, d_demb, d_vemb,
-                                   d_kvl, d_pos, d_sm, us, 0, K_d, W_d, true,
+  st = launch_qwen4_uva_draft_prep({.d_embed_uva = d_uva,
+                                    .vocab_size = V,
+                                    .hidden_size = H,
+                                    .d_sampled_tokens = d_samp,
+                                    .d_draft_tokens = d_dtok,
+                                    .draft_embed_dev = d_demb,
+                                    .verify_embed_dev = d_vemb,
+                                    .d_kv_lens = d_kvl,
+                                    .d_pos_ids = d_pos,
+                                    .d_slot_mapping = d_sm,
+                                    .slots = us,
+                                    .draft_step = 0,
+                                    .K = K_d,
+                                    .W = W_d,
+                                    .advance_state = true},
                                    nullptr);
   cudaDeviceSynchronize();
   std::vector<uint16_t> got_de(B * H);

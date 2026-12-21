@@ -88,6 +88,15 @@ public:
     return Status::ok();
   }
 
+  Status create_with_priority(int device_id, int priority,
+                              unsigned int flags = cudaStreamNonBlocking) {
+    reset();
+    CudaDeviceGuard guard(device_id);
+    EDGENG_CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, flags, priority));
+    device_id_ = device_id;
+    return Status::ok();
+  }
+
   void reset() {
     if (stream_ != nullptr) {
       CudaDeviceGuard guard(device_id_);

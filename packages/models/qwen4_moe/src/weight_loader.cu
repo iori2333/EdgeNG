@@ -10,63 +10,32 @@
 #include <vector>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/common/host_utils.h"
 
 namespace edgeng::models::qwen4_moe {
 
 namespace {
-
-inline float bf16_bits_to_f32(uint16_t b) {
-  uint32_t u = static_cast<uint32_t>(b) << 16;
-  float f = 0.0f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 class StagingLoader {
 public:
   StagingLoader(int device_id, StaticArena &arena, cudaStream_t stream)
       : device_id_(device_id), arena_(arena), stream_(stream) {}
 
-  ~StagingLoader() { release(); }
-
   Status init(size_t max_bf16_elems, size_t max_nvfp4_w_bytes,
               size_t max_nvfp4_s_bytes) {
-    CudaDeviceGuard guard(device_id_);
-    EDGENG_CUDA_CHECK(
-        cudaMalloc(&d_bf16_stage_, max_bf16_elems * sizeof(__nv_bfloat16)));
-    EDGENG_CUDA_CHECK(cudaMalloc(&d_raw_gate_u8_, max_nvfp4_w_bytes));
-    EDGENG_CUDA_CHECK(cudaMalloc(&d_raw_up_u8_, max_nvfp4_w_bytes));
-    EDGENG_CUDA_CHECK(cudaMalloc(&d_raw_gate_s_, max_nvfp4_s_bytes));
-    EDGENG_CUDA_CHECK(cudaMalloc(&d_raw_up_s_, max_nvfp4_s_bytes));
-    d_bf16_cap_ = max_bf16_elems;
+    EDGENG_TRY(d_bf16_stage_.allocate(device_id_, max_bf16_elems));
+    EDGENG_TRY(d_raw_gate_u8_.allocate(device_id_, max_nvfp4_w_bytes));
+    EDGENG_TRY(d_raw_up_u8_.allocate(device_id_, max_nvfp4_w_bytes));
+    EDGENG_TRY(d_raw_gate_s_.allocate(device_id_, max_nvfp4_s_bytes));
+    EDGENG_TRY(d_raw_up_s_.allocate(device_id_, max_nvfp4_s_bytes));
     return Status::ok();
-  }
-
-  void release() {
-    CudaDeviceGuard guard(device_id_);
-    if (d_bf16_stage_)
-      cudaFree(d_bf16_stage_);
-    if (d_raw_gate_u8_)
-      cudaFree(d_raw_gate_u8_);
-    if (d_raw_up_u8_)
-      cudaFree(d_raw_up_u8_);
-    if (d_raw_gate_s_)
-      cudaFree(d_raw_gate_s_);
-    if (d_raw_up_s_)
-      cudaFree(d_raw_up_s_);
-    d_bf16_stage_ = nullptr;
-    d_raw_gate_u8_ = nullptr;
-    d_raw_up_u8_ = nullptr;
-    d_raw_gate_s_ = nullptr;
-    d_raw_up_s_ = nullptr;
   }
 
   Status copy_bf16_to_arena(const void *host_src, size_t num_elems,
                             __nv_bfloat16 *&out_ptr) {
-    out_ptr = static_cast<__nv_bfloat16 *>(
-        arena_.allocate(num_elems * sizeof(__nv_bfloat16)));
+    out_ptr = arena_.alloc<__nv_bfloat16>(num_elems);
     if (!out_ptr)
-      return Status::error(-1, "Weight arena OOM (BF16 tensor)");
+      return Status::oom("Weight arena OOM (BF16 tensor)");
     EDGENG_CUDA_CHECK(cudaMemcpyAsync(out_ptr, host_src,
                                       num_elems * sizeof(__nv_bfloat16),
                                       cudaMemcpyHostToDevice, stream_));
@@ -75,9 +44,9 @@ public:
 
   Status copy_f32_to_arena(const float *host_src, size_t num_elems,
                            float *&out_ptr) {
-    out_ptr = static_cast<float *>(arena_.allocate(num_elems * sizeof(float)));
+    out_ptr = arena_.alloc<float>(num_elems);
     if (!out_ptr)
-      return Status::error(-1, "Weight arena OOM (F32 tensor)");
+      return Status::oom("Weight arena OOM (F32 tensor)");
     EDGENG_CUDA_CHECK(cudaMemcpyAsync(out_ptr, host_src,
                                       num_elems * sizeof(float),
                                       cudaMemcpyHostToDevice, stream_));
@@ -94,22 +63,20 @@ public:
     out.out_features = N;
     out.in_features = K;
     out.bias = nullptr;
-    out.weight = static_cast<int8_t *>(arena_.allocate(total));
-    out.w_scales =
-        static_cast<float *>(arena_.allocate(static_cast<size_t>(N) * 4));
+    out.weight = arena_.alloc<int8_t>(total);
+    out.w_scales = arena_.alloc<float>(static_cast<size_t>(N));
     if (!out.weight || !out.w_scales) {
-      return Status::error(-1, "Weight arena OOM (INT8 linear)");
+      return Status::oom("Weight arena OOM (INT8 linear)");
     }
 
     if (opt_i4_out != nullptr && K == 2048) {
       opt_i4_out->out_features = N;
       opt_i4_out->in_features = K;
-      opt_i4_out->w_q4 = static_cast<uint4 *>(
-          arena_.allocate(static_cast<size_t>(N) * 64 * sizeof(uint4)));
-      opt_i4_out->w_scales = static_cast<__nv_bfloat16 *>(
-          arena_.allocate(static_cast<size_t>(N) * 32 * sizeof(__nv_bfloat16)));
+      opt_i4_out->w_q4 = arena_.alloc<uint4>(static_cast<size_t>(N) * 64);
+      opt_i4_out->w_scales =
+          arena_.alloc<__nv_bfloat16>(static_cast<size_t>(N) * 32);
       if (!opt_i4_out->w_q4 || !opt_i4_out->w_scales) {
-        return Status::error(-1, "Weight arena OOM (INT4-G64 draft lm_head)");
+        return Status::oom("Weight arena OOM (INT4-G64 draft lm_head)");
       }
     }
 
@@ -117,7 +84,7 @@ public:
     // Align chunk size down to a multiple of 16 when quantizing INT4-G64 TC
     // tiles (`[N/16, 32, 32]` uint4).
     int32_t max_rows =
-        std::max<int32_t>(1, static_cast<int32_t>(d_bf16_cap_ / K));
+        std::max<int32_t>(1, static_cast<int32_t>(d_bf16_stage_.size() / K));
     if (opt_i4_out != nullptr && K == 2048 && max_rows >= 16) {
       max_rows &= ~15;
     }
@@ -125,20 +92,17 @@ public:
       const int32_t chunk_n = std::min(max_rows, N - r0);
       const size_t elems = static_cast<size_t>(chunk_n) * K;
       EDGENG_CUDA_CHECK(cudaMemcpyAsync(
-          d_bf16_stage_, host_bf16 + static_cast<size_t>(r0) * K,
+          d_bf16_stage_.data(), host_bf16 + static_cast<size_t>(r0) * K,
           elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream_));
-      auto st = kernels::sm86::quantize_bf16_weights_per_channel_int8(
-          d_bf16_stage_, out.weight + static_cast<size_t>(r0) * K,
-          out.w_scales + r0, chunk_n, K, stream_);
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(kernels::sm86::quantize_bf16_weights_per_channel_int8(
+          d_bf16_stage_.data(), out.weight + static_cast<size_t>(r0) * K,
+          out.w_scales + r0, chunk_n, K, stream_));
       if (opt_i4_out != nullptr && K == 2048) {
-        st = quantize_bf16_weights_int4_g64(
-            d_bf16_stage_, opt_i4_out->w_q4 + static_cast<size_t>(r0) * 64,
+        EDGENG_TRY(quantize_bf16_weights_int4_g64(
+            d_bf16_stage_.data(),
+            opt_i4_out->w_q4 + static_cast<size_t>(r0) * 64,
             opt_i4_out->w_scales + static_cast<size_t>(r0) * 32, chunk_n, K,
-            stream_);
-        if (!st.is_ok())
-          return st;
+            stream_));
       }
     }
     return Status::ok();
@@ -174,9 +138,8 @@ public:
                   src + static_cast<size_t>(r) * K_full + col_start,
                   static_cast<size_t>(K_local) * sizeof(uint16_t));
     }
-    auto st = load_int8_linear_from_host(host_scratch_.data(), N, K_local, out);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(
+        load_int8_linear_from_host(host_scratch_.data(), N, K_local, out));
     // Synchronize stream before reusing host_scratch_ for next tensor!
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream_));
     return Status::ok();
@@ -197,23 +160,17 @@ public:
                              const std::string &pfx, bool has_inject,
                              int32_t hc_dim, int32_t lowrank,
                              Qwen4GatedResidualWeights &out) {
-    auto st = load_bf16_tensor(arch, pfx + "hc_norm.weight",
-                               static_cast<size_t>(hc_dim), out.hc_norm_w);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(load_bf16_tensor(arch, pfx + "hc_norm.weight",
+                                static_cast<size_t>(hc_dim), out.hc_norm_w));
     if (has_inject) {
-      st =
-          load_bf16_tensor(arch, pfx + "block_inject_weight.weight",
-                           static_cast<size_t>(4 * hc_dim), out.block_inject_w);
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(load_bf16_tensor(arch, pfx + "block_inject_weight.weight",
+                                  static_cast<size_t>(4 * hc_dim),
+                                  out.block_inject_w));
     } else {
       out.block_inject_w = nullptr;
     }
-    st = load_int8_linear(arch, pfx + "input_mix_weight_down.weight", lowrank,
-                          hc_dim, out.down);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(load_int8_linear(arch, pfx + "input_mix_weight_down.weight",
+                                lowrank, hc_dim, out.down));
     return load_int8_linear(arch, pfx + "input_mix_weight_up.weight", hc_dim,
                             lowrank, out.up);
   }
@@ -222,15 +179,11 @@ public:
                                 const std::string &mlp_pfx, int32_t H,
                                 int32_t num_experts, int32_t shared_inter,
                                 Qwen4SharedAndRouterWeights &out) {
-    auto st =
-        load_bf16_tensor(arch, mlp_pfx + "gate.weight",
-                         static_cast<size_t>(num_experts) * H, out.router_w);
-    if (!st.is_ok())
-      return st;
-    st = load_bf16_tensor(arch, mlp_pfx + "shared_expert_gate.weight",
-                          static_cast<size_t>(H), out.shared_gate_w);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(load_bf16_tensor(arch, mlp_pfx + "gate.weight",
+                                static_cast<size_t>(num_experts) * H,
+                                out.router_w));
+    EDGENG_TRY(load_bf16_tensor(arch, mlp_pfx + "shared_expert_gate.weight",
+                                static_cast<size_t>(H), out.shared_gate_w));
 
     // Fuse shared_expert.gate_proj [512, 2048] + up_proj [512, 2048] -> [1024,
     // 2048]
@@ -246,10 +199,8 @@ public:
     host_scratch_.resize(2 * half_elems);
     std::memcpy(host_scratch_.data(), gp->data, half_elems * 2);
     std::memcpy(host_scratch_.data() + half_elems, up->data, half_elems * 2);
-    st = load_int8_linear_from_host(host_scratch_.data(), 2 * shared_inter, H,
-                                    out.shared_gate_up);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(load_int8_linear_from_host(
+        host_scratch_.data(), 2 * shared_inter, H, out.shared_gate_up));
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
     return load_int8_linear(arch, mlp_pfx + "shared_expert.down_proj.weight", H,
@@ -298,35 +249,24 @@ public:
     std::memcpy(v_dst, v_src + static_cast<size_t>(hkv_start) * head_elems,
                 static_cast<size_t>(hkv_l) * head_elems * 2);
 
-    auto st = load_int8_linear_from_host(host_scratch_.data(), fused_n, H,
-                                         out.qgkv_proj);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(load_int8_linear_from_host(host_scratch_.data(), fused_n, H,
+                                          out.qgkv_proj));
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-    st = load_int8_linear_col_shard(arch, attn_pfx + "o_proj.weight", H,
-                                    cfg.num_attention_heads * D, hq_start * D,
-                                    hq_l * D, out.o_proj);
-    if (!st.is_ok())
-      return st;
-
-    st = load_bf16_tensor(arch, attn_pfx + "q_norm.weight", D, out.q_norm_w);
-    if (!st.is_ok())
-      return st;
-    st = load_bf16_tensor(arch, attn_pfx + "k_norm.weight", D, out.k_norm_w);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(load_int8_linear_col_shard(arch, attn_pfx + "o_proj.weight", H,
+                                          cfg.num_attention_heads * D,
+                                          hq_start * D, hq_l * D, out.o_proj));
+    EDGENG_TRY(
+        load_bf16_tensor(arch, attn_pfx + "q_norm.weight", D, out.q_norm_w));
+    EDGENG_TRY(
+        load_bf16_tensor(arch, attn_pfx + "k_norm.weight", D, out.k_norm_w));
 
     const int32_t idx_n =
         (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
-    st = load_int8_linear(arch, attn_pfx + "indexer.index_qk_proj.weight",
-                          idx_n, H, out.index_qk_proj);
-    if (!st.is_ok())
-      return st;
-    st = load_bf16_tensor(arch, attn_pfx + "indexer.q_layernorm.weight",
-                          cfg.indexer_head_dim, out.idx_q_ln_w);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(load_int8_linear(arch, attn_pfx + "indexer.index_qk_proj.weight",
+                                idx_n, H, out.index_qk_proj));
+    EDGENG_TRY(load_bf16_tensor(arch, attn_pfx + "indexer.q_layernorm.weight",
+                                cfg.indexer_head_dim, out.idx_q_ln_w));
     return load_bf16_tensor(arch, attn_pfx + "indexer.k_layernorm.weight",
                             cfg.indexer_head_dim, out.idx_k_ln_w);
   }
@@ -349,17 +289,15 @@ public:
     const size_t total_dn_w = static_cast<size_t>(e_local) * dn_w_bytes_e;
     const size_t total_dn_s = static_cast<size_t>(e_local) * dn_s_bytes_e;
 
-    out.w_gate_up = static_cast<uint32_t *>(arena_.allocate(total_gu_w));
-    out.s_gate_up = static_cast<uint8_t *>(arena_.allocate(total_gu_s));
-    out.gscale_gate_up = static_cast<float *>(
-        arena_.allocate(static_cast<size_t>(e_local) * 2 * sizeof(float)));
-    out.w_down = static_cast<uint32_t *>(arena_.allocate(total_dn_w));
-    out.s_down = static_cast<uint8_t *>(arena_.allocate(total_dn_s));
-    out.gscale_down =
-        static_cast<float *>(arena_.allocate(static_cast<size_t>(e_local) * 4));
+    out.w_gate_up = arena_.alloc<uint32_t>(total_gu_w / sizeof(uint32_t));
+    out.s_gate_up = arena_.alloc<uint8_t>(total_gu_s);
+    out.gscale_gate_up = arena_.alloc<float>(static_cast<size_t>(e_local) * 2);
+    out.w_down = arena_.alloc<uint32_t>(total_dn_w / sizeof(uint32_t));
+    out.s_down = arena_.alloc<uint8_t>(total_dn_s);
+    out.gscale_down = arena_.alloc<float>(static_cast<size_t>(e_local));
     if (!out.w_gate_up || !out.s_gate_up || !out.gscale_gate_up ||
         !out.w_down || !out.s_down || !out.gscale_down) {
-      return Status::error(-1, "Weight arena OOM (NVFP4 routed experts)");
+      return Status::oom("Weight arena OOM (NVFP4 routed experts)");
     }
 
     std::vector<uint8_t> h_gw(static_cast<size_t>(e_local) * gu_w_bytes_e);
@@ -405,37 +343,40 @@ public:
     }
 
     // Upload raw gate/up + repack directly into Int8TensorCore layout on GPU!
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_u8_, h_gw.data(), h_gw.size(),
-                                      cudaMemcpyHostToDevice, stream_));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_up_u8_, h_uw.data(), h_uw.size(),
-                                      cudaMemcpyHostToDevice, stream_));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_s_, h_gs.data(), h_gs.size(),
-                                      cudaMemcpyHostToDevice, stream_));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_up_s_, h_us.data(), h_us.size(),
-                                      cudaMemcpyHostToDevice, stream_));
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_u8_.data(), h_gw.data(),
+                                      h_gw.size(), cudaMemcpyHostToDevice,
+                                      stream_));
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_up_u8_.data(), h_uw.data(),
+                                      h_uw.size(), cudaMemcpyHostToDevice,
+                                      stream_));
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_s_.data(), h_gs.data(),
+                                      h_gs.size(), cudaMemcpyHostToDevice,
+                                      stream_));
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_up_s_.data(), h_us.data(),
+                                      h_us.size(), cudaMemcpyHostToDevice,
+                                      stream_));
     EDGENG_CUDA_CHECK(cudaMemcpyAsync(out.gscale_gate_up, h_gu_s2.data(),
                                       h_gu_s2.size() * 4,
                                       cudaMemcpyHostToDevice, stream_));
-    auto st = kernels::sm86::repack_nvfp4_gate_up_sm86(
-        d_raw_gate_u8_, d_raw_gate_s_, d_raw_up_u8_, d_raw_up_s_, out.w_gate_up,
-        out.s_gate_up, e_local, inter, H,
-        kernels::sm86::Nvfp4ComputeMode::Int8TensorCore, stream_);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(kernels::sm86::repack_nvfp4_gate_up_sm86(
+        d_raw_gate_u8_.data(), d_raw_gate_s_.data(), d_raw_up_u8_.data(),
+        d_raw_up_s_.data(), out.w_gate_up, out.s_gate_up, e_local, inter, H,
+        kernels::sm86::Nvfp4ComputeMode::Int8TensorCore, stream_));
 
     // Upload raw down + repack on GPU!
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_u8_, h_dw.data(), h_dw.size(),
-                                      cudaMemcpyHostToDevice, stream_));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_s_, h_ds.data(), h_ds.size(),
-                                      cudaMemcpyHostToDevice, stream_));
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_u8_.data(), h_dw.data(),
+                                      h_dw.size(), cudaMemcpyHostToDevice,
+                                      stream_));
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(d_raw_gate_s_.data(), h_ds.data(),
+                                      h_ds.size(), cudaMemcpyHostToDevice,
+                                      stream_));
     EDGENG_CUDA_CHECK(cudaMemcpyAsync(out.gscale_down, h_dn_s2.data(),
                                       h_dn_s2.size() * 4,
                                       cudaMemcpyHostToDevice, stream_));
-    st = kernels::sm86::repack_nvfp4_down_sm86(
-        d_raw_gate_u8_, d_raw_gate_s_, out.w_down, out.s_down, e_local, H,
-        inter, kernels::sm86::Nvfp4ComputeMode::Int8TensorCore, stream_);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(kernels::sm86::repack_nvfp4_down_sm86(
+        d_raw_gate_u8_.data(), d_raw_gate_s_.data(), out.w_down, out.s_down,
+        e_local, H, inter, kernels::sm86::Nvfp4ComputeMode::Int8TensorCore,
+        stream_));
 
     // Wait for stream before freeing temporary host vectors!
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -448,12 +389,11 @@ private:
   int device_id_ = 0;
   StaticArena &arena_;
   cudaStream_t stream_ = nullptr;
-  __nv_bfloat16 *d_bf16_stage_ = nullptr;
-  size_t d_bf16_cap_ = 0;
-  uint8_t *d_raw_gate_u8_ = nullptr;
-  uint8_t *d_raw_up_u8_ = nullptr;
-  uint8_t *d_raw_gate_s_ = nullptr;
-  uint8_t *d_raw_up_s_ = nullptr;
+  DeviceBuffer<__nv_bfloat16> d_bf16_stage_;
+  DeviceBuffer<uint8_t> d_raw_gate_u8_;
+  DeviceBuffer<uint8_t> d_raw_up_u8_;
+  DeviceBuffer<uint8_t> d_raw_gate_s_;
+  DeviceBuffer<uint8_t> d_raw_up_s_;
   std::vector<uint16_t> host_scratch_;
 };
 
@@ -507,9 +447,7 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
       static_cast<size_t>(e_local) * cfg.moe_intermediate_size * (H / 16);
   // 32M BF16 elements = 64 MB staging buffer (handles lm_head in 8 fast
   // chunks).
-  auto st = loader.init(32ULL * 1024 * 1024, max_nvfp4_w, max_nvfp4_s);
-  if (!st.is_ok())
-    return st;
+  EDGENG_TRY(loader.init(32ULL * 1024 * 1024, max_nvfp4_w, max_nvfp4_s));
 
   out.layers.resize(static_cast<size_t>(cfg.num_hidden_layers));
   int32_t gdn_counter = 0;
@@ -525,39 +463,26 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
     if (cfg.is_ple_layer(l)) {
       lw.ple.present = true;
       const std::string ppfx = lpfx + "ple.";
-      st = loader.load_int8_linear(archive, ppfx + "key_proj.weight", hc_dim, H,
-                                   lw.ple.key_proj);
-      if (!st.is_ok())
-        return st;
-      st = loader.load_int8_linear(archive, ppfx + "value_proj.weight", H, H,
-                                   lw.ple.value_proj);
-      if (!st.is_ok())
-        return st;
-      st = loader.load_bf16_tensor(archive, ppfx + "norm_key.weight", hc_dim,
-                                   lw.ple.norm_key_w);
-      if (!st.is_ok())
-        return st;
-      st = loader.load_bf16_tensor(archive, ppfx + "norm_query.weight", hc_dim,
-                                   lw.ple.norm_query_w);
-      if (!st.is_ok())
-        return st;
-      st = loader.load_bf16_tensor(archive, ppfx + "norm_conv.weight", hc_dim,
-                                   lw.ple.norm_conv_w);
-      if (!st.is_ok())
-        return st;
-      st = loader.load_bf16_tensor(archive, ppfx + "conv1d.weight",
-                                   static_cast<size_t>(hc_dim) *
-                                       cfg.ple_conv_kernel_size,
-                                   lw.ple.conv1d_w);
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(loader.load_int8_linear(archive, ppfx + "key_proj.weight",
+                                         hc_dim, H, lw.ple.key_proj));
+      EDGENG_TRY(loader.load_int8_linear(archive, ppfx + "value_proj.weight", H,
+                                         H, lw.ple.value_proj));
+      EDGENG_TRY(loader.load_bf16_tensor(archive, ppfx + "norm_key.weight",
+                                         hc_dim, lw.ple.norm_key_w));
+      EDGENG_TRY(loader.load_bf16_tensor(archive, ppfx + "norm_query.weight",
+                                         hc_dim, lw.ple.norm_query_w));
+      EDGENG_TRY(loader.load_bf16_tensor(archive, ppfx + "norm_conv.weight",
+                                         hc_dim, lw.ple.norm_conv_w));
+      EDGENG_TRY(loader.load_bf16_tensor(archive, ppfx + "conv1d.weight",
+                                         static_cast<size_t>(hc_dim) *
+                                             cfg.ple_conv_kernel_size,
+                                         lw.ple.conv1d_w));
     }
 
     // 2. Attention sublayer GatedResidual.
-    st = loader.load_gated_residual(archive, lpfx + "attn_hyper_connection.",
-                                    true, hc_dim, cfg.hc_lowrank, lw.attn_hc);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(loader.load_gated_residual(archive,
+                                          lpfx + "attn_hyper_connection.", true,
+                                          hc_dim, cfg.hc_lowrank, lw.attn_hc));
 
     // 3. Attention or GDN sublayer (sliced per RankShardDesc).
     if (lw.type == LayerType::LinearAttention) {
@@ -605,10 +530,8 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
       append_rows(a_s, hv_start, hv_l);
       append_rows(b_s, hv_start, hv_l);
 
-      st = loader.load_int8_linear_from_host(hs.data(), fused_n, H,
-                                             lw.gdn.qkvzab_proj);
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(loader.load_int8_linear_from_host(hs.data(), fused_n, H,
+                                                   lw.gdn.qkvzab_proj));
       EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
 
       // Shard conv1d.weight [8192, 1, 4] matching [Q_l, K_l, V_l].
@@ -626,10 +549,8 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
       std::memcpy(hs.data() + static_cast<size_t>(2 * dk_l) * 4,
                   cw_s + static_cast<size_t>(2 * dk_full + dv_start) * 4,
                   static_cast<size_t>(dv_l) * 8);
-      st = loader.copy_bf16_to_arena(hs.data(), static_cast<size_t>(dqkv_l) * 4,
-                                     lw.gdn.conv1d_w);
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(loader.copy_bf16_to_arena(
+          hs.data(), static_cast<size_t>(dqkv_l) * 4, lw.gdn.conv1d_w));
       EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
 
       // Shard A_log (convert BF16/F32 -> FP32) and dt_bias (BF16).
@@ -649,112 +570,79 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
               bf16_bits_to_f32(al_bf[hv_start + i]);
         }
       }
-      st = loader.copy_f32_to_arena(a_log_f32.data(), hv_l, lw.gdn.A_log);
-      if (!st.is_ok())
-        return st;
-      st = loader.copy_bf16_to_arena(
+      EDGENG_TRY(
+          loader.copy_f32_to_arena(a_log_f32.data(), hv_l, lw.gdn.A_log));
+      EDGENG_TRY(loader.copy_bf16_to_arena(
           reinterpret_cast<const uint16_t *>(dt_t->data) + hv_start, hv_l,
-          lw.gdn.dt_bias);
-      if (!st.is_ok())
-        return st;
+          lw.gdn.dt_bias));
       EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
 
-      st = loader.load_bf16_tensor(archive, gpfx + "norm.weight",
-                                   cfg.linear_value_head_dim, lw.gdn.norm_w);
-      if (!st.is_ok())
-        return st;
-
-      st = loader.load_int8_linear_col_shard(archive, gpfx + "out_proj.weight",
-                                             H, dv_full, dv_start, dv_l,
-                                             lw.gdn.out_proj);
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(loader.load_bf16_tensor(archive, gpfx + "norm.weight",
+                                         cfg.linear_value_head_dim,
+                                         lw.gdn.norm_w));
+      EDGENG_TRY(loader.load_int8_linear_col_shard(
+          archive, gpfx + "out_proj.weight", H, dv_full, dv_start, dv_l,
+          lw.gdn.out_proj));
     } else {
       lw.attn_idx = attn_counter++;
-      st = loader.load_full_attn(archive, lpfx + "self_attn.", cfg,
-                                 desc.attn_q_head_begin, desc.attn_q_head_count,
-                                 desc.attn_kv_head_begin,
-                                 desc.attn_kv_head_count, lw.attn);
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(loader.load_full_attn(
+          archive, lpfx + "self_attn.", cfg, desc.attn_q_head_begin,
+          desc.attn_q_head_count, desc.attn_kv_head_begin,
+          desc.attn_kv_head_count, lw.attn));
     }
 
     // 4. MLP sublayer GatedResidual + Shared/Router + EP2 NVFP4 Experts.
-    st = loader.load_gated_residual(archive, lpfx + "mlp_hyper_connection.",
-                                    true, hc_dim, cfg.hc_lowrank, lw.mlp_hc);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_shared_and_router(
+    EDGENG_TRY(loader.load_gated_residual(archive,
+                                          lpfx + "mlp_hyper_connection.", true,
+                                          hc_dim, cfg.hc_lowrank, lw.mlp_hc));
+    EDGENG_TRY(loader.load_shared_and_router(
         archive, lpfx + "mlp.", H, cfg.num_experts,
-        cfg.shared_expert_intermediate_size, lw.moe_common);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_nvfp4_experts(archive, lpfx + "mlp.experts.", e_start,
-                                   e_local, cfg.moe_intermediate_size, H,
-                                   lw.nvfp4_experts);
-    if (!st.is_ok())
-      return st;
+        cfg.shared_expert_intermediate_size, lw.moe_common));
+    EDGENG_TRY(loader.load_nvfp4_experts(
+        archive, lpfx + "mlp.experts.", e_start, e_local,
+        cfg.moe_intermediate_size, H, lw.nvfp4_experts));
   }
 
   // 5. Final hyper_connection_mixer & TP2 lm_head.
-  st = loader.load_gated_residual(
+  EDGENG_TRY(loader.load_gated_residual(
       archive, "model.language_model.hyper_connection_mixer.", false, hc_dim,
-      cfg.hc_lowrank, out.final_mixer);
-  if (!st.is_ok())
-    return st;
+      cfg.hc_lowrank, out.final_mixer));
 
   const SafetensorInfo *lmh = archive.find("lm_head.weight");
   if (!lmh || lmh->dtype != DType::BF16) {
     return Status::error(-1, "Missing lm_head.weight");
   }
-  st = loader.load_int8_linear_from_host(
+  EDGENG_TRY(loader.load_int8_linear_from_host(
       reinterpret_cast<const uint16_t *>(lmh->data) +
           static_cast<size_t>(out.vocab_start) * H,
-      out.vocab_local, H, out.lm_head, &out.lm_head_draft_i4);
-  if (!st.is_ok())
-    return st;
+      out.vocab_local, H, out.lm_head, &out.lm_head_draft_i4));
 
   // 6. Optional 1-layer MTP weights (mtp.*). Skipped when external DFlash2
   // drafter is enabled, freeing ~0.42 GB/GPU.
   if (load_builtin_mtp && archive.has("mtp.fc_embedding.weight")) {
     out.mtp.present = true;
-    st = loader.load_bf16_tensor(archive, "mtp.pre_fc_norm_embedding.weight", H,
-                                 out.mtp.pre_fc_norm_emb_w);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_bf16_tensor(archive, "mtp.pre_fc_norm_hidden.weight",
-                                 hc_dim, out.mtp.pre_fc_norm_hid_w);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_int8_linear(archive, "mtp.fc_embedding.weight", H, H,
-                                 out.mtp.fc_embedding);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_int8_linear(archive, "mtp.fc_hidden.weight", H, H,
-                                 out.mtp.fc_hidden);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_gated_residual(archive,
-                                    "mtp.layers.0.attn_hyper_connection.", true,
-                                    hc_dim, cfg.hc_lowrank, out.mtp.attn_hc);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_full_attn(archive, "mtp.layers.0.self_attn.", cfg,
-                               desc.attn_q_head_begin, desc.attn_q_head_count,
-                               desc.attn_kv_head_begin, desc.attn_kv_head_count,
-                               out.mtp.attn);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_gated_residual(archive,
-                                    "mtp.layers.0.mlp_hyper_connection.", true,
-                                    hc_dim, cfg.hc_lowrank, out.mtp.mlp_hc);
-    if (!st.is_ok())
-      return st;
-    st = loader.load_shared_and_router(
+    EDGENG_TRY(loader.load_bf16_tensor(archive,
+                                       "mtp.pre_fc_norm_embedding.weight", H,
+                                       out.mtp.pre_fc_norm_emb_w));
+    EDGENG_TRY(loader.load_bf16_tensor(archive, "mtp.pre_fc_norm_hidden.weight",
+                                       hc_dim, out.mtp.pre_fc_norm_hid_w));
+    EDGENG_TRY(loader.load_int8_linear(archive, "mtp.fc_embedding.weight", H, H,
+                                       out.mtp.fc_embedding));
+    EDGENG_TRY(loader.load_int8_linear(archive, "mtp.fc_hidden.weight", H, H,
+                                       out.mtp.fc_hidden));
+    EDGENG_TRY(loader.load_gated_residual(
+        archive, "mtp.layers.0.attn_hyper_connection.", true, hc_dim,
+        cfg.hc_lowrank, out.mtp.attn_hc));
+    EDGENG_TRY(loader.load_full_attn(
+        archive, "mtp.layers.0.self_attn.", cfg, desc.attn_q_head_begin,
+        desc.attn_q_head_count, desc.attn_kv_head_begin,
+        desc.attn_kv_head_count, out.mtp.attn));
+    EDGENG_TRY(loader.load_gated_residual(
+        archive, "mtp.layers.0.mlp_hyper_connection.", true, hc_dim,
+        cfg.hc_lowrank, out.mtp.mlp_hc));
+    EDGENG_TRY(loader.load_shared_and_router(
         archive, "mtp.layers.0.mlp.", H, cfg.num_experts,
-        cfg.shared_expert_intermediate_size, out.mtp.moe_common);
-    if (!st.is_ok())
-      return st;
+        cfg.shared_expert_intermediate_size, out.mtp.moe_common));
 
     // Quantize local EP2 slice of MTP BF16 experts -> W8A8 INT8 (0.40 GB/GPU)!
     const SafetensorInfo *m_gu =
@@ -766,29 +654,23 @@ Status load_qwen4_rank_weights(const SafetensorsArchive &archive,
     }
     const int32_t gu_n = 2 * cfg.moe_intermediate_size; // 1024
     kernels::sm86::Sm86Int8LinearWeights tmp_gu{}, tmp_dn{};
-    st = loader.load_int8_linear_from_host(
+    EDGENG_TRY(loader.load_int8_linear_from_host(
         reinterpret_cast<const uint16_t *>(m_gu->data) +
             static_cast<size_t>(e_start) * gu_n * H,
-        e_local * gu_n, H, tmp_gu);
-    if (!st.is_ok())
-      return st;
+        e_local * gu_n, H, tmp_gu));
     out.mtp.experts_gate_up_i8 = tmp_gu.weight;
     out.mtp.experts_gate_up_scales = tmp_gu.w_scales;
 
-    st = loader.load_int8_linear_from_host(
+    EDGENG_TRY(loader.load_int8_linear_from_host(
         reinterpret_cast<const uint16_t *>(m_dn->data) +
             static_cast<size_t>(e_start) * H * cfg.moe_intermediate_size,
-        e_local * H, cfg.moe_intermediate_size, tmp_dn);
-    if (!st.is_ok())
-      return st;
+        e_local * H, cfg.moe_intermediate_size, tmp_dn));
     out.mtp.experts_down_i8 = tmp_dn.weight;
     out.mtp.experts_down_scales = tmp_dn.w_scales;
 
-    st = loader.load_gated_residual(archive, "mtp.hyper_connection_mixer.",
-                                    false, hc_dim, cfg.hc_lowrank,
-                                    out.mtp.final_mixer);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(loader.load_gated_residual(
+        archive, "mtp.hyper_connection_mixer.", false, hc_dim, cfg.hc_lowrank,
+        out.mtp.final_mixer));
   }
 
   EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));

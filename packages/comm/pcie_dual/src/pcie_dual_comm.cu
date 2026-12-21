@@ -584,7 +584,7 @@ int choose_small_threads(size_t bytes) {
 
 class PcieDualCommunicator final : public ICommunicator {
 public:
-  ~PcieDualCommunicator() override { cleanup(); }
+  ~PcieDualCommunicator() override = default;
 
   Status init(const CommConfig &cfg) {
     if (cfg.device_ids.size() != kNumRanks) {
@@ -621,81 +621,63 @@ public:
     // Per-rank device counters (graph-safe monotonic step counters & block
     // barriers) and dedicated Copy-Engine TX streams for prefill overlap.
     for (int r = 0; r < kNumRanks; ++r) {
-      CudaDeviceGuard guard(dev_ids_[r]);
-      EDGENG_CUDA_CHECK(cudaMalloc(&d_step_counter_[r], sizeof(uint32_t)));
-      EDGENG_CUDA_CHECK(cudaMalloc(&d_push_blocks_[r], sizeof(uint32_t)));
-      EDGENG_CUDA_CHECK(cudaMalloc(&d_wait_blocks_[r], sizeof(uint32_t)));
-      EDGENG_CUDA_CHECK(cudaMemset(d_step_counter_[r], 0, sizeof(uint32_t)));
-      EDGENG_CUDA_CHECK(cudaMemset(d_push_blocks_[r], 0, sizeof(uint32_t)));
-      EDGENG_CUDA_CHECK(cudaMemset(d_wait_blocks_[r], 0, sizeof(uint32_t)));
+      const int dev = dev_ids_[r];
+      CudaDeviceGuard guard(dev);
+      EDGENG_TRY(d_step_counter_[r].allocate_zeroed(dev, 1));
+      EDGENG_TRY(d_push_blocks_[r].allocate_zeroed(dev, 1));
+      EDGENG_TRY(d_wait_blocks_[r].allocate_zeroed(dev, 1));
       int least_prio = 0, greatest_prio = 0;
       EDGENG_CUDA_CHECK(
           cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
-      EDGENG_CUDA_CHECK(cudaStreamCreateWithPriority(
-          &tx_stream_[r], cudaStreamNonBlocking, greatest_prio));
-      EDGENG_CUDA_CHECK(
-          cudaEventCreateWithFlags(&ev_push_start_[r], cudaEventDisableTiming));
-      EDGENG_CUDA_CHECK(
-          cudaEventCreateWithFlags(&ev_push_done_[r], cudaEventDisableTiming));
+      EDGENG_TRY(tx_stream_[r].create_with_priority(dev, greatest_prio));
+      EDGENG_TRY(ev_push_start_[r].create(dev, cudaEventDisableTiming));
+      EDGENG_TRY(ev_push_done_[r].create(dev, cudaEventDisableTiming));
     }
 
     if (use_p2p) {
       for (int r = 0; r < kNumRanks; ++r) {
-        CudaDeviceGuard guard(dev_ids_[r]);
-        EDGENG_CUDA_CHECK(
-            cudaMalloc(&p2p_recv_buf_[r], buffer_bytes_ * kNumSlots));
-        EDGENG_CUDA_CHECK(
-            cudaMalloc(&p2p_recv_flags_[r],
-                       sizeof(SignalSlot) * kFullDuplexChunks * kNumSlots));
-        EDGENG_CUDA_CHECK(
-            cudaMemset(p2p_recv_flags_[r], 0,
-                       sizeof(SignalSlot) * kFullDuplexChunks * kNumSlots));
+        const int dev = dev_ids_[r];
+        EDGENG_TRY(p2p_recv_buf_[r].allocate(dev, buffer_bytes_ * kNumSlots));
+        EDGENG_TRY(p2p_recv_flags_[r].allocate_zeroed(
+            dev, static_cast<size_t>(kFullDuplexChunks) * kNumSlots));
       }
       for (int r = 0; r < kNumRanks; ++r) {
         const int peer = 1 - r;
         for (int s = 0; s < kNumSlots; ++s) {
-          peer_write_buf_[r][s] = p2p_recv_buf_[peer] + s * buffer_bytes_;
-          local_read_buf_[r][s] = p2p_recv_buf_[r] + s * buffer_bytes_;
-          peer_flags_[r][s] = p2p_recv_flags_[peer] + s * kFullDuplexChunks;
-          local_flags_[r][s] = p2p_recv_flags_[r] + s * kFullDuplexChunks;
+          peer_write_buf_[r][s] =
+              p2p_recv_buf_[peer].data() + s * buffer_bytes_;
+          local_read_buf_[r][s] = p2p_recv_buf_[r].data() + s * buffer_bytes_;
+          peer_flags_[r][s] =
+              p2p_recv_flags_[peer].data() + s * kFullDuplexChunks;
+          local_flags_[r][s] =
+              p2p_recv_flags_[r].data() + s * kFullDuplexChunks;
         }
       }
     } else {
       const size_t total_shm_data = buffer_bytes_ * kNumSlots * kNumRanks;
       const size_t total_shm_flags =
-          sizeof(SignalSlot) * kFullDuplexChunks * kNumSlots * kNumRanks;
+          static_cast<size_t>(kFullDuplexChunks) * kNumSlots * kNumRanks;
       const size_t total_ce_flags =
-          sizeof(SignalSlot) * kCeChunks * kNumSlots * kNumRanks;
-      EDGENG_CUDA_CHECK(
-          cudaHostAlloc(&h_shm_data_, total_shm_data,
-                        cudaHostAllocMapped | cudaHostAllocPortable));
-      EDGENG_CUDA_CHECK(
-          cudaHostAlloc(&h_shm_flags_, total_shm_flags,
-                        cudaHostAllocMapped | cudaHostAllocPortable));
-      EDGENG_CUDA_CHECK(
-          cudaHostAlloc(&h_ce_data_, total_shm_data,
-                        cudaHostAllocMapped | cudaHostAllocPortable));
-      EDGENG_CUDA_CHECK(
-          cudaHostAlloc(&h_ce_flags_, total_ce_flags,
-                        cudaHostAllocMapped | cudaHostAllocPortable));
-      std::memset(h_shm_flags_, 0, total_shm_flags);
-      std::memset(h_ce_flags_, 0, total_ce_flags);
+          static_cast<size_t>(kCeChunks) * kNumSlots * kNumRanks;
+      constexpr unsigned int kMappedFlags =
+          cudaHostAllocMapped | cudaHostAllocPortable;
+      EDGENG_TRY(h_shm_data_.allocate(total_shm_data, kMappedFlags));
+      EDGENG_TRY(h_shm_flags_.allocate(total_shm_flags, kMappedFlags));
+      EDGENG_TRY(h_ce_data_.allocate(total_shm_data, kMappedFlags));
+      EDGENG_TRY(h_ce_flags_.allocate(total_ce_flags, kMappedFlags));
+      std::memset(h_shm_flags_.data(), 0, h_shm_flags_.bytes());
+      std::memset(h_ce_flags_.data(), 0, h_ce_flags_.bytes());
 
       for (int r = 0; r < kNumRanks; ++r) {
-        CudaDeviceGuard guard(dev_ids_[r]);
         uint8_t *dev_data_base = nullptr;
         SignalSlot *dev_flag_base = nullptr;
         uint8_t *dev_ce_data_base = nullptr;
         SignalSlot *dev_ce_flag_base = nullptr;
-        EDGENG_CUDA_CHECK(
-            cudaHostGetDevicePointer(&dev_data_base, h_shm_data_, 0));
-        EDGENG_CUDA_CHECK(
-            cudaHostGetDevicePointer(&dev_flag_base, h_shm_flags_, 0));
-        EDGENG_CUDA_CHECK(
-            cudaHostGetDevicePointer(&dev_ce_data_base, h_ce_data_, 0));
-        EDGENG_CUDA_CHECK(
-            cudaHostGetDevicePointer(&dev_ce_flag_base, h_ce_flags_, 0));
-        auto *host_ce_base = static_cast<uint8_t *>(h_ce_data_);
+        EDGENG_TRY(h_shm_data_.device_ptr(dev_ids_[r], dev_data_base));
+        EDGENG_TRY(h_shm_flags_.device_ptr(dev_ids_[r], dev_flag_base));
+        EDGENG_TRY(h_ce_data_.device_ptr(dev_ids_[r], dev_ce_data_base));
+        EDGENG_TRY(h_ce_flags_.device_ptr(dev_ids_[r], dev_ce_flag_base));
+        uint8_t *host_ce_base = h_ce_data_.data();
         const int peer = 1 - r;
         for (int s = 0; s < kNumSlots; ++s) {
           // Rank r writes into its own outgoing lane [r][s] and reads peer's
@@ -730,9 +712,7 @@ public:
 
   Status all_reduce_sum(const void *send_buf, void *recv_buf, size_t num_elems,
                         DType dtype, int rank, cudaStream_t stream) override {
-    Status st = validate_args(rank, num_elems, dtype);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(validate_args(rank, num_elems, dtype));
 
     const size_t elem_bytes = dtype_element_bytes(dtype);
     const size_t bytes = num_elems * elem_bytes;
@@ -747,9 +727,7 @@ public:
 
   Status all_reduce_push(const void *send_buf, size_t num_elems, DType dtype,
                          int rank, cudaStream_t stream) override {
-    Status st = validate_args(rank, num_elems, dtype);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(validate_args(rank, num_elems, dtype));
     const size_t bytes = num_elems * dtype_element_bytes(dtype);
 
     CudaDeviceGuard guard(dev_ids_[rank]);
@@ -765,9 +743,10 @@ public:
         const uint32_t slot = seq & 1u;
         ce_pending_[rank] = true;
 
-        EDGENG_CUDA_CHECK(cudaEventRecord(ev_push_start_[rank], stream));
+        cudaStream_t tx_s = tx_stream_[rank].get();
+        EDGENG_CUDA_CHECK(cudaEventRecord(ev_push_start_[rank].get(), stream));
         EDGENG_CUDA_CHECK(
-            cudaStreamWaitEvent(tx_stream_[rank], ev_push_start_[rank], 0));
+            cudaStreamWaitEvent(tx_s, ev_push_start_[rank].get(), 0));
 
         const size_t n_vec = bytes >> 4;
         const size_t chunk_vec = (n_vec + kCeChunks - 1) / kCeChunks;
@@ -780,16 +759,15 @@ public:
                   : std::min(bytes, (static_cast<size_t>(c + 1) * chunk_vec)
                                         << 4);
           if (end > off) {
-            EDGENG_CUDA_CHECK(cudaMemcpyAsync(
-                h_ce_tx_[rank][slot] + off, src_b + off, end - off,
-                cudaMemcpyDeviceToHost, tx_stream_[rank]));
+            EDGENG_CUDA_CHECK(cudaMemcpyAsync(h_ce_tx_[rank][slot] + off,
+                                              src_b + off, end - off,
+                                              cudaMemcpyDeviceToHost, tx_s));
           }
-          ce_signal_chunk_kernel<<<1, 1, 0, tx_stream_[rank]>>>(
+          ce_signal_chunk_kernel<<<1, 1, 0, tx_s>>>(
               &ce_tx_flags_[rank][slot][c].value, seq);
           EDGENG_CUDA_CHECK(cudaGetLastError());
         }
-        EDGENG_CUDA_CHECK(
-            cudaEventRecord(ev_push_done_[rank], tx_stream_[rank]));
+        EDGENG_CUDA_CHECK(cudaEventRecord(ev_push_done_[rank].get(), tx_s));
         return Status::ok();
       }
     }
@@ -801,7 +779,7 @@ public:
     split_push_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t *>(send_buf), bytes, peer_write_buf_[rank][0],
         peer_write_buf_[rank][1], peer_flags_[rank][0], peer_flags_[rank][1],
-        d_step_counter_[rank], d_push_blocks_[rank]);
+        d_step_counter_[rank].data(), d_push_blocks_[rank].data());
     EDGENG_CUDA_CHECK(cudaGetLastError());
     return Status::ok();
   }
@@ -810,9 +788,7 @@ public:
                                 const void *extra_add_buf, void *recv_buf,
                                 size_t num_elems, DType dtype, int rank,
                                 cudaStream_t stream) override {
-    Status st = validate_args(rank, num_elems, dtype);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(validate_args(rank, num_elems, dtype));
     const size_t bytes = num_elems * dtype_element_bytes(dtype);
 
     CudaDeviceGuard guard(dev_ids_[rank]);
@@ -855,7 +831,8 @@ public:
       EDGENG_CUDA_CHECK(cudaGetLastError());
       // Ensure our own Copy-Engine TX finished before next layer overwrites
       // send_buf.
-      EDGENG_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_push_done_[rank], 0));
+      EDGENG_CUDA_CHECK(
+          cudaStreamWaitEvent(stream, ev_push_done_[rank].get(), 0));
       return Status::ok();
     }
 
@@ -868,8 +845,8 @@ public:
           static_cast<const __nv_bfloat16 *>(extra_add_buf),
           static_cast<__nv_bfloat16 *>(recv_buf), num_elems,
           local_read_buf_[rank][0], local_read_buf_[rank][1],
-          local_flags_[rank][0], local_flags_[rank][1], d_step_counter_[rank],
-          d_wait_blocks_[rank]);
+          local_flags_[rank][0], local_flags_[rank][1],
+          d_step_counter_[rank].data(), d_wait_blocks_[rank].data());
       break;
     case DType::FP16:
       split_wait_reduce_kernel<__half><<<blocks, threads, 0, stream>>>(
@@ -877,7 +854,8 @@ public:
           static_cast<const __half *>(extra_add_buf),
           static_cast<__half *>(recv_buf), num_elems, local_read_buf_[rank][0],
           local_read_buf_[rank][1], local_flags_[rank][0],
-          local_flags_[rank][1], d_step_counter_[rank], d_wait_blocks_[rank]);
+          local_flags_[rank][1], d_step_counter_[rank].data(),
+          d_wait_blocks_[rank].data());
       break;
     case DType::FP32:
       split_wait_reduce_kernel<float><<<blocks, threads, 0, stream>>>(
@@ -885,7 +863,8 @@ public:
           static_cast<const float *>(extra_add_buf),
           static_cast<float *>(recv_buf), num_elems, local_read_buf_[rank][0],
           local_read_buf_[rank][1], local_flags_[rank][0],
-          local_flags_[rank][1], d_step_counter_[rank], d_wait_blocks_[rank]);
+          local_flags_[rank][1], d_step_counter_[rank].data(),
+          d_wait_blocks_[rank].data());
       break;
     default:
       return Status::error(-1, "Unsupported dtype for all_reduce_wait_reduce");
@@ -950,7 +929,7 @@ private:
           peer_write_buf_[rank][0], peer_write_buf_[rank][1],
           local_read_buf_[rank][0], local_read_buf_[rank][1],
           peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
-          local_flags_[rank][1], d_step_counter_[rank]);
+          local_flags_[rank][1], d_step_counter_[rank].data());
       break;
     case DType::FP16:
       fused_allreduce_small_kernel<__half><<<1, threads, 0, stream>>>(
@@ -958,7 +937,8 @@ private:
           static_cast<__half *>(recv_buf), num_elems, peer_write_buf_[rank][0],
           peer_write_buf_[rank][1], local_read_buf_[rank][0],
           local_read_buf_[rank][1], peer_flags_[rank][0], peer_flags_[rank][1],
-          local_flags_[rank][0], local_flags_[rank][1], d_step_counter_[rank]);
+          local_flags_[rank][0], local_flags_[rank][1],
+          d_step_counter_[rank].data());
       break;
     case DType::FP32:
       fused_allreduce_small_kernel<float><<<1, threads, 0, stream>>>(
@@ -966,7 +946,7 @@ private:
           num_elems, peer_write_buf_[rank][0], peer_write_buf_[rank][1],
           local_read_buf_[rank][0], local_read_buf_[rank][1],
           peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
-          local_flags_[rank][1], d_step_counter_[rank]);
+          local_flags_[rank][1], d_step_counter_[rank].data());
       break;
     default:
       return Status::error(-1, "Unsupported dtype for all_reduce_sum");
@@ -992,8 +972,8 @@ private:
               peer_write_buf_[rank][0], peer_write_buf_[rank][1],
               local_read_buf_[rank][0], local_read_buf_[rank][1],
               peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
-              local_flags_[rank][1], d_step_counter_[rank],
-              d_wait_blocks_[rank]);
+              local_flags_[rank][1], d_step_counter_[rank].data(),
+              d_wait_blocks_[rank].data());
       break;
     case DType::FP16:
       fused_allreduce_fullduplex_kernel<__half>
@@ -1003,8 +983,8 @@ private:
               peer_write_buf_[rank][0], peer_write_buf_[rank][1],
               local_read_buf_[rank][0], local_read_buf_[rank][1],
               peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
-              local_flags_[rank][1], d_step_counter_[rank],
-              d_wait_blocks_[rank]);
+              local_flags_[rank][1], d_step_counter_[rank].data(),
+              d_wait_blocks_[rank].data());
       break;
     case DType::FP32:
       fused_allreduce_fullduplex_kernel<float>
@@ -1014,8 +994,8 @@ private:
               peer_write_buf_[rank][0], peer_write_buf_[rank][1],
               local_read_buf_[rank][0], local_read_buf_[rank][1],
               peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
-              local_flags_[rank][1], d_step_counter_[rank],
-              d_wait_blocks_[rank]);
+              local_flags_[rank][1], d_step_counter_[rank].data(),
+              d_wait_blocks_[rank].data());
       break;
     default:
       return Status::error(-1, "Unsupported dtype for all_reduce_sum");
@@ -1024,76 +1004,31 @@ private:
     return Status::ok();
   }
 
-  void cleanup() {
-    for (int r = 0; r < kNumRanks; ++r) {
-      if (dev_ids_[r] < 0)
-        continue;
-      CudaDeviceGuard guard(dev_ids_[r]);
-      if (tx_stream_[r] != nullptr)
-        cudaStreamDestroy(tx_stream_[r]);
-      if (ev_push_start_[r] != nullptr)
-        cudaEventDestroy(ev_push_start_[r]);
-      if (ev_push_done_[r] != nullptr)
-        cudaEventDestroy(ev_push_done_[r]);
-      if (d_step_counter_[r] != nullptr)
-        cudaFree(d_step_counter_[r]);
-      if (d_push_blocks_[r] != nullptr)
-        cudaFree(d_push_blocks_[r]);
-      if (d_wait_blocks_[r] != nullptr)
-        cudaFree(d_wait_blocks_[r]);
-      if (p2p_recv_buf_[r] != nullptr)
-        cudaFree(p2p_recv_buf_[r]);
-      if (p2p_recv_flags_[r] != nullptr)
-        cudaFree(p2p_recv_flags_[r]);
-      tx_stream_[r] = nullptr;
-      ev_push_start_[r] = nullptr;
-      ev_push_done_[r] = nullptr;
-      d_step_counter_[r] = nullptr;
-      d_push_blocks_[r] = nullptr;
-      d_wait_blocks_[r] = nullptr;
-      p2p_recv_buf_[r] = nullptr;
-      p2p_recv_flags_[r] = nullptr;
-    }
-    if (h_shm_data_ != nullptr) {
-      cudaFreeHost(h_shm_data_);
-      h_shm_data_ = nullptr;
-    }
-    if (h_shm_flags_ != nullptr) {
-      cudaFreeHost(h_shm_flags_);
-      h_shm_flags_ = nullptr;
-    }
-    if (h_ce_data_ != nullptr) {
-      cudaFreeHost(h_ce_data_);
-      h_ce_data_ = nullptr;
-    }
-    if (h_ce_flags_ != nullptr) {
-      cudaFreeHost(h_ce_flags_);
-      h_ce_flags_ = nullptr;
-    }
-  }
-
   std::array<int, kNumRanks> dev_ids_ = {-1, -1};
   size_t buffer_bytes_ = 0;
   CommBackendKind kind_ = CommBackendKind::Unknown;
   bool p2p_enabled_ = false;
 
-  std::array<cudaStream_t, kNumRanks> tx_stream_ = {nullptr, nullptr};
-  std::array<cudaEvent_t, kNumRanks> ev_push_start_ = {nullptr, nullptr};
-  std::array<cudaEvent_t, kNumRanks> ev_push_done_ = {nullptr, nullptr};
   std::array<uint32_t, kNumRanks> ce_seq_ = {0u, 0u};
   std::array<bool, kNumRanks> ce_pending_ = {false, false};
 
-  std::array<uint32_t *, kNumRanks> d_step_counter_ = {nullptr, nullptr};
-  std::array<uint32_t *, kNumRanks> d_push_blocks_ = {nullptr, nullptr};
-  std::array<uint32_t *, kNumRanks> d_wait_blocks_ = {nullptr, nullptr};
+  // RAII buffers declared before streams/events so streams/events destroy
+  // first in reverse declaration order.
+  std::array<DeviceBuffer<uint32_t>, kNumRanks> d_step_counter_;
+  std::array<DeviceBuffer<uint32_t>, kNumRanks> d_push_blocks_;
+  std::array<DeviceBuffer<uint32_t>, kNumRanks> d_wait_blocks_;
 
-  std::array<uint8_t *, kNumRanks> p2p_recv_buf_ = {nullptr, nullptr};
-  std::array<SignalSlot *, kNumRanks> p2p_recv_flags_ = {nullptr, nullptr};
+  std::array<DeviceBuffer<uint8_t>, kNumRanks> p2p_recv_buf_;
+  std::array<DeviceBuffer<SignalSlot>, kNumRanks> p2p_recv_flags_;
 
-  void *h_shm_data_ = nullptr;
-  void *h_shm_flags_ = nullptr;
-  void *h_ce_data_ = nullptr;
-  void *h_ce_flags_ = nullptr;
+  PinnedHostBuffer<uint8_t> h_shm_data_;
+  PinnedHostBuffer<SignalSlot> h_shm_flags_;
+  PinnedHostBuffer<uint8_t> h_ce_data_;
+  PinnedHostBuffer<SignalSlot> h_ce_flags_;
+
+  std::array<CudaStream, kNumRanks> tx_stream_;
+  std::array<CudaEvent, kNumRanks> ev_push_start_;
+  std::array<CudaEvent, kNumRanks> ev_push_done_;
 
   std::array<std::array<uint8_t *, kNumSlots>, kNumRanks> peer_write_buf_{};
   std::array<std::array<uint8_t *, kNumSlots>, kNumRanks> local_read_buf_{};

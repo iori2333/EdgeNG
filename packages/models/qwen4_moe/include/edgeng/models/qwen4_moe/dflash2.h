@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "edgeng/common/cublas_utils.h"
+#include "edgeng/common/cuda_utils.h"
 #include "edgeng/io/safetensors.h"
 #include "edgeng/kernels/sm86/dflash2.h"
 #include "edgeng/kernels/sm86/int8_linear.h"
@@ -80,8 +82,8 @@ public:
   bool is_loaded() const { return d_pred_uva_ != nullptr; }
 
 private:
-  __nv_bfloat16 *h_pred_ = nullptr;
-  __nv_bfloat16 *h_succ_ = nullptr;
+  PinnedHostBuffer<__nv_bfloat16> h_pred_;
+  PinnedHostBuffer<__nv_bfloat16> h_succ_;
   __nv_bfloat16 *d_pred_uva_ = nullptr;
   __nv_bfloat16 *d_succ_uva_ = nullptr;
 };
@@ -144,17 +146,20 @@ Status load_dflash2_rank_weights(const SafetensorsArchive &archive,
 // (e.g., 5 layers * 2 (K+V) * 2048 * 1 * 128 * 2 B = 5,242,880 B = 5.0 MiB).
 size_t dflash2_slot_kv_bytes(const DFlash2Config &cfg, int32_t world_size);
 
-// Callback type for TP2 LocalTopKPacket exchange across GPUs (matches runner's
-// Tp2PacketExchange::exchange).
+// Typed interface for TP2 LocalTopKPacket exchange across GPUs.
+class IDFlash2PacketExchanger {
+public:
+  virtual ~IDFlash2PacketExchanger() = default;
+  virtual Status exchange(const kernels::sm86::LocalTopKPacket *local_pkts,
+                          kernels::sm86::LocalTopKPacket *out_rank0,
+                          kernels::sm86::LocalTopKPacket *out_rank1,
+                          int32_t num_tokens, int32_t rank,
+                          cudaStream_t stream) const = 0;
+};
+
 struct DFlash2PacketExchanger {
-  void *ctx = nullptr;
+  const IDFlash2PacketExchanger *exchanger = nullptr;
   int32_t lm_rank = -1; // >=0 overrides draft backbone rank for LMHead exchange
-  Status (*exchange_fn)(void *ctx,
-                        const kernels::sm86::LocalTopKPacket *local_pkts,
-                        kernels::sm86::LocalTopKPacket *out_rank0,
-                        kernels::sm86::LocalTopKPacket *out_rank1,
-                        int32_t num_tokens, int32_t rank,
-                        cudaStream_t stream) = nullptr;
 };
 
 // Complete per-GPU runtime state & execution engine for DFlash2.
@@ -174,7 +179,7 @@ struct DFlash2RankRuntime {
 
   DFlash2Config cfg;
   DFlash2RankWeights weights;
-  cublasHandle_t cublas = nullptr;
+  CublasHandle cublas;
 
   // Per-slot contiguous BF16 ring KV buffer:
   // layout: [layer (0..L-1)][0=K, 1=V][ring_cap][h_kv_l][head_dim]
@@ -186,8 +191,8 @@ struct DFlash2RankRuntime {
   // [num_layers][kMaxSlots]
   __nv_bfloat16 **d_k_ring_ptrs = nullptr;
   __nv_bfloat16 **d_v_ring_ptrs = nullptr;
-  __nv_bfloat16 **h_k_ring_ptrs_pin = nullptr;
-  __nv_bfloat16 **h_v_ring_ptrs_pin = nullptr;
+  PinnedHostBuffer<__nv_bfloat16 *> h_k_ring_ptrs_pin;
+  PinnedHostBuffer<__nv_bfloat16 *> h_v_ring_ptrs_pin;
   int32_t bound_batch_size = 0;
   int32_t bound_slot_ids[kMaxSlots] = {-1, -1, -1, -1};
   int32_t *d_anchor_tokens = nullptr; // [kMaxSlots]

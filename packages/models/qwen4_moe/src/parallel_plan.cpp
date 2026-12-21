@@ -5,15 +5,16 @@
 #include <sstream>
 #include <unordered_set>
 
+#include "edgeng/common/host_utils.h"
+
 namespace edgeng::models::qwen4_moe {
 
 namespace {
 
-inline size_t align256(size_t bytes) { return (bytes + 255ULL) & ~255ULL; }
+inline size_t align256(size_t bytes) { return align_up(bytes, 256ULL); }
 
 inline size_t align64m(size_t bytes) {
-  constexpr size_t k64M = 64ULL * 1024 * 1024;
-  return (bytes + k64M - 1ULL) & ~(k64M - 1ULL);
+  return align_up(bytes, 64ULL * 1024 * 1024);
 }
 
 inline size_t i8_linear_bytes(int64_t n, int64_t k) {
@@ -197,9 +198,7 @@ Status Qwen4ParallelPlanner::resolve(
       if (vcs != nullptr && !vcs->ranks.empty()) {
         owner = vcs->ranks[0];
       }
-      auto st = validate_rank_idx(owner, W, "vision");
-      if (!st.is_ok())
-        return st;
+      EDGENG_TRY(validate_rank_idx(owner, W, "vision"));
       out.vision.mode = ParallelMode::Single;
       out.vision.stages.push_back({owner, mesh.device_id(owner), 0, depth});
     } else if (vmode == ParallelMode::PP) {
@@ -210,9 +209,7 @@ Status Qwen4ParallelPlanner::resolve(
             return Status::error(
                 -1, "vision PP currently requires exactly 1 rank per stage");
           }
-          auto st = validate_rank_idx(sr[0], W, "vision.stages");
-          if (!st.is_ok())
-            return st;
+          EDGENG_TRY(validate_rank_idx(sr[0], W, "vision.stages"));
           stage_ranks.push_back(sr[0]);
         }
       } else {
@@ -333,11 +330,9 @@ Status Qwen4ParallelPlanner::resolve(
   // 3. Linear Attention (GDN, 30L).
   ParallelMode gdn_mode = ParallelMode::TP;
   int32_t gdn_tp = 1;
-  auto st = resolve_tp_component(
+  EDGENG_TRY(resolve_tp_component(
       "linear_attn", cfg.linear_num_key_heads, cfg.linear_num_value_heads,
-      "linear_num_key_heads/linear_num_value_heads", gdn_mode, gdn_tp);
-  if (!st.is_ok())
-    return st;
+      "linear_num_key_heads/linear_num_value_heads", gdn_mode, gdn_tp));
   for (int32_t r = 0; r < W; ++r) {
     auto &d = out.ranks[static_cast<size_t>(r)];
     d.gdn_mode = gdn_mode;
@@ -354,11 +349,9 @@ Status Qwen4ParallelPlanner::resolve(
   // 4. Full Attention (10L + builtin MTP).
   ParallelMode attn_mode = ParallelMode::TP;
   int32_t attn_tp = 1;
-  st = resolve_tp_component(
+  EDGENG_TRY(resolve_tp_component(
       "full_attn", cfg.num_attention_heads, cfg.num_key_value_heads,
-      "num_attention_heads/num_key_value_heads", attn_mode, attn_tp);
-  if (!st.is_ok())
-    return st;
+      "num_attention_heads/num_key_value_heads", attn_mode, attn_tp));
   for (int32_t r = 0; r < W; ++r) {
     auto &d = out.ranks[static_cast<size_t>(r)];
     d.attn_mode = attn_mode;
@@ -498,10 +491,8 @@ Status Qwen4ParallelPlanner::resolve(
   // 7. LMHead (vocab TP or Replicated).
   ParallelMode lm_mode = ParallelMode::TP;
   int32_t lm_tp = 1;
-  st = resolve_tp_component("lm_head", cfg.vocab_size, cfg.vocab_size,
-                            "vocab_size", lm_mode, lm_tp);
-  if (!st.is_ok())
-    return st;
+  EDGENG_TRY(resolve_tp_component("lm_head", cfg.vocab_size, cfg.vocab_size,
+                                  "vocab_size", lm_mode, lm_tp));
   for (int32_t r = 0; r < W; ++r) {
     auto &d = out.ranks[static_cast<size_t>(r)];
     d.lm_mode = lm_mode;
@@ -517,12 +508,10 @@ Status Qwen4ParallelPlanner::resolve(
   if (enable_dflash2 && dflash_cfg != nullptr) {
     ParallelMode df_mode = ParallelMode::TP;
     int32_t df_tp = 1;
-    st = resolve_tp_component("dflash2", dflash_cfg->num_key_value_heads,
-                              dflash_cfg->intermediate_size,
-                              "dflash2 num_key_value_heads/intermediate_size",
-                              df_mode, df_tp);
-    if (!st.is_ok())
-      return st;
+    EDGENG_TRY(resolve_tp_component(
+        "dflash2", dflash_cfg->num_key_value_heads,
+        dflash_cfg->intermediate_size,
+        "dflash2 num_key_value_heads/intermediate_size", df_mode, df_tp));
     if ((dflash_cfg->num_attention_heads % df_tp) != 0) {
       return Status::error(-1,
                            "dflash2 num_attention_heads not divisible by tp");

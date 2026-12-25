@@ -2,7 +2,7 @@
 
 本文档说明 `packages/models/qwen4_moe/` 中架构无关的模型实现，涵盖权重维度与放置策略、双卡 Plan-B 并行拓扑、Host RAM PLE 异步查表、GDN 混合状态 MTP 回滚、双层 GPU+Host prefix cache、双阶段 KV Pool 内存计算以及模型专属 CLI 选项。
 
-> `sm_86`（RTX 3080 20GB）相关的 CUDA/PTX 算子实现、通信协议及 `ncu`/`nsys`/端到端实测数据见 [sm86.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/sm86.md)；Tokenizer、模板编码、流式解析与图像预处理见 [codec.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/codec.md)。
+> `sm_86`（RTX 3080 20GB）相关的 CUDA/PTX 算子实现、通信协议及 `ncu`/`nsys`/端到端实测数据见 [sm86.md](sm86.md)；Tokenizer、模板编码、流式解析与图像预处理见 [codec.md](codec.md)。
 
 ---
 
@@ -97,7 +97,7 @@
 
 ## 7. 算子归属边界与 `src/arch/<sm>` 分层
 
-遵循 [docs/architecture.md](file:///home/iori/workspace/edgeng/docs/architecture.md) §2.1 的内聚单包与格式无关抽象原则，`qwen4_moe` 涉及的算子按以下四层边界清晰划分，避免将 `sm_86` 专属的 INT8 路径或 NVFP4 软件解包耦合到模型主干与通用接口中：
+遵循 [docs/architecture.md](../architecture.md) §2.1 的内聚单包与格式无关抽象原则，`qwen4_moe` 涉及的算子按以下四层边界清晰划分，避免将 `sm_86` 专属的 INT8 路径或 NVFP4 软件解包耦合到模型主干与通用接口中：
 
 | 归属层 | 包含的 Qwen4 相关算子 / 组件 | 架构与格式边界 |
 | :--- | :--- | :--- |

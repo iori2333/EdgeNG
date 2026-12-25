@@ -23,16 +23,51 @@ if [[ -z "${EDGENG_BIN:-}" || ! -x "${EDGENG_BIN}" ]]; then
   fi
 fi
 
-HF_HUB_CACHE="${HF_HUB_CACHE:-/data/models/huggingface/hub}"
-export HF_HUB_CACHE
-if [[ -z "${MODEL_DIR:-}" ]]; then
-  SNAP_ROOT="${HF_HUB_CACHE}/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots"
-  if [[ -d "${SNAP_ROOT}" ]]; then
-    MODEL_DIR="$(find "${SNAP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+resolve_hf_hub_cache() {
+  if [[ -n "${HF_HUB_CACHE:-}" ]]; then
+    printf '%s\n' "${HF_HUB_CACHE}"
+  elif [[ -n "${HUGGINGFACE_HUB_CACHE:-}" ]]; then
+    printf '%s\n' "${HUGGINGFACE_HUB_CACHE}"
+  elif [[ -n "${HF_HOME:-}" ]]; then
+    printf '%s/hub\n' "${HF_HOME%/}"
+  elif [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    printf '%s/huggingface/hub\n' "${XDG_CACHE_HOME%/}"
   else
-    MODEL_DIR="nvidia/Qwen4-35B-A3B-NVFP4"
+    printf '%s/.cache/huggingface/hub\n' "${HOME}"
   fi
-fi
+}
+
+# Match `serve.sh`: only auto-enable DFlash2 when cached weights are present.
+resolve_cached_weights_snapshot() {
+  local repo_dir="$1"
+  local ref_file="${repo_dir}/refs/main"
+  local snap_root="${repo_dir}/snapshots"
+  local cand=""
+  if [[ -f "${ref_file}" ]]; then
+    local sha
+    sha="$(tr -d '[:space:]' < "${ref_file}")"
+    if [[ -n "${sha}" && -f "${snap_root}/${sha}/config.json" ]] &&
+       compgen -G "${snap_root}/${sha}/*.safetensors" >/dev/null; then
+      printf '%s\n' "${snap_root}/${sha}"
+      return 0
+    fi
+  fi
+  if [[ -d "${snap_root}" ]]; then
+    while IFS= read -r dir; do
+      if [[ -f "${dir}/config.json" ]] &&
+         compgen -G "${dir}/*.safetensors" >/dev/null; then
+        cand="${dir}"
+      fi
+    done < <(find "${snap_root}" -mindepth 1 -maxdepth 1 -type d | sort)
+    if [[ -n "${cand}" ]]; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+MODEL_DIR="${MODEL_DIR:-RadixArk/Qwen4-35B-A3B-NVFP4}"
 
 DEVICES="${DEVICES:-0,1}"
 PARALLEL_PLAN="${PARALLEL_PLAN:-${SCRIPT_DIR}/plan.json}"
@@ -51,10 +86,8 @@ case "${DRAFT_MODEL_DIR}" in
     DRAFT_MODEL_DIR=""
     ;;
   auto)
-    DFLASH_SNAP_ROOT="${HF_HUB_CACHE}/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots"
-    if [[ -d "${DFLASH_SNAP_ROOT}" ]]; then
-      DRAFT_MODEL_DIR="$(find "${DFLASH_SNAP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
-    else
+    HUB_CACHE="$(resolve_hf_hub_cache)"
+    if ! DRAFT_MODEL_DIR="$(resolve_cached_weights_snapshot "${HUB_CACHE}/models--RadixArk--Qwen4-35B-A3B-Dflash2")"; then
       DRAFT_MODEL_DIR=""
     fi
     ;;

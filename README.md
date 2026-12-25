@@ -114,8 +114,8 @@ MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 \
 Or invoke `edgeng` directly with either a local directory or a Hugging Face repo ID (automatically cached under `HF_HUB_CACHE` / `~/.cache/huggingface/hub`):
 
 ```bash
-edgeng inspect --model nvidia/Qwen4-35B-A3B-NVFP4 --max-vram 18G
-edgeng serve --model nvidia/Qwen4-35B-A3B-NVFP4 --max-vram 18G --max-batch-size 4 --mtp-k 3
+edgeng inspect --model RadixArk/Qwen4-35B-A3B-NVFP4 --max-vram 18G
+edgeng serve --model RadixArk/Qwen4-35B-A3B-NVFP4 --max-vram 18G --max-batch-size 4 --mtp-k 3
 edgeng serve --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --max-vram 18G --max-batch-size 4 --mtp-k 3
 ```
 

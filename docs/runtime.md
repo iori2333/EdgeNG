@@ -14,8 +14,8 @@
   - 当 `enable_warmup == true`（默认）时，`AsyncServingEngine::start()` 在 `init()` 成功后、暴露 `/health` 前调用 `backend_->warmup()`，且预热完成后须清空槽位与临时页、不向 prefix cache 或 `ServingMetrics` 写入记录。
   - 支持编译期注册和运行期 `dlopen("libedgeng_model_<type>.so")` 动态加载。
 - **`IModelRunner` & `ModelFactoryRegistry`**（`spi/model_runner.h`）：定义显存估算、权重绑定与单步前向接口。
-- **`ICommunicator` & `CommFactoryRegistry`**（`spi/comm.h`）：抽象多卡通信后端（如 `pcie_dual`），要求集合通信使用固定地址的设备端序列号以兼容 CUDA Graph replay，并提供 `all_gather_small()` 小包交换原语以统一承载 TP 词表 Top-K 候选包交换。面向多组件异构并行（`DeviceMesh` / `CommGroup` / `ParallelPlan`）的 SPI 演进设计见 [docs/parallelism.md](file:///home/iori/workspace/edgeng/docs/parallelism.md)。
-- **L3/L4 算子编译期分发边界（独立于 `packages/core/`）**：为保持 `packages/core/` 仅承载稳定运行时契约且不因算子演进而触发 `core` / `serve` 重编，跨模型算子以“轻量 `KernelTraits` `concept` + 模块化能力基类（`LinearOpsBase` / `Nvfp4MoeOpsBase` / `GdnOpsBase`）+ `override`/`final` 后端类”统一内聚于 `packages/kernels/`（`include/` + `src/{common,arch/<sm>}/`），模型专属 SM `final` 后端位于 `packages/models/<model>/src/arch/<sm>/`（见 [docs/architecture.md](file:///home/iori/workspace/edgeng/docs/architecture.md) §2.1）。
+- **`ICommunicator` & `CommFactoryRegistry`**（`spi/comm.h`）：抽象多卡通信后端（如 `pcie_dual`），要求集合通信使用固定地址的设备端序列号以兼容 CUDA Graph replay，并提供 `all_gather_small()` 小包交换原语以统一承载 TP 词表 Top-K 候选包交换。面向多组件异构并行（`DeviceMesh` / `CommGroup` / `ParallelPlan`）的 SPI 演进设计见 [parallelism.md](parallelism.md)。
+- **L3/L4 算子编译期分发边界（独立于 `packages/core/`）**：为保持 `packages/core/` 仅承载稳定运行时契约且不因算子演进而触发 `core` / `serve` 重编，跨模型算子以“轻量 `KernelTraits` `concept` + 模块化能力基类（`LinearOpsBase` / `Nvfp4MoeOpsBase` / `GdnOpsBase`）+ `override`/`final` 后端类”统一内聚于 `packages/kernels/`（`include/` + `src/{common,arch/<sm>}/`），模型专属 SM `final` 后端位于 `packages/models/<model>/src/arch/<sm>/`（见 [architecture.md](architecture.md) §2.1）。
 
 ---
 

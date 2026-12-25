@@ -95,16 +95,16 @@ fn test_cli_serve_warmup_flag() {
 fn test_hf_model_source_parsing() {
     // Valid HF repo IDs (bare, with revision, and hf:// prefix).
     assert_eq!(
-        parse_model_source("nvidia/Qwen4-35B-A3B-NVFP4"),
+        parse_model_source("RadixArk/Qwen4-35B-A3B-NVFP4"),
         ModelSource::HuggingFace(HfModelSpec {
-            repo_id: "nvidia/Qwen4-35B-A3B-NVFP4".to_string(),
+            repo_id: "RadixArk/Qwen4-35B-A3B-NVFP4".to_string(),
             revision: None,
         })
     );
     assert_eq!(
-        parse_model_source("nvidia/Qwen4-35B-A3B-NVFP4@main"),
+        parse_model_source("RadixArk/Qwen4-35B-A3B-NVFP4@main"),
         ModelSource::HuggingFace(HfModelSpec {
-            repo_id: "nvidia/Qwen4-35B-A3B-NVFP4".to_string(),
+            repo_id: "RadixArk/Qwen4-35B-A3B-NVFP4".to_string(),
             revision: Some("main".to_string()),
         })
     );
@@ -138,8 +138,8 @@ fn test_hf_model_source_parsing() {
     // Default model name uses repo basename for HF IDs rather than commit SHA.
     assert_eq!(
         default_model_name_from_input(
-            "nvidia/Qwen4-35B-A3B-NVFP4",
-            &PathBuf::from("/cache/snapshots/3f0746aa3aadf3faeb526d415e8c502c485ea3b7")
+            "RadixArk/Qwen4-35B-A3B-NVFP4",
+            &PathBuf::from("/cache/snapshots/0123456789abcdef0123456789abcdef01234567")
         ),
         "Qwen4-35B-A3B-NVFP4"
     );

@@ -2,7 +2,7 @@
 
 本文档说明 `packages/serve/` 的 Rust (`axum` + `tokio`) 服务前端、`cxx` + Linux `eventfd` 异步桥接、三大 HTTP/SSE API 适配层、`ModelCodecPlugin` / `ModelCodec` 插件 SPI、Hugging Face Hub 模型解析与自动下载、分组子命令 CLI（`edgeng serve | inspect | bench`）以及面向 coding agent harness（如 Claude Code）的协议细节。
 
-> 模型专有的特殊 token、chat template、tool call 解析与图像预处理见对应模型文档（例如 [docs/qwen4_moe/codec.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/codec.md)）。
+> 模型专有的特殊 token、chat template、tool call 解析与图像预处理见对应模型文档（例如 [qwen4_moe/codec.md](qwen4_moe/codec.md)）。
 
 ---
 
@@ -115,13 +115,13 @@ C++ AsyncServingEngine Thread               Rust Tokio Runtime (Axum / Hyper)
 edgeng serve --help
 
 # 查看包含目标模型插件选项的完整帮助（支持本地路径或 HF Repo ID）
-edgeng serve --model nvidia/Qwen4-35B-A3B-NVFP4 --help
+edgeng serve --model RadixArk/Qwen4-35B-A3B-NVFP4 --help
 
 # 不加载权重，快速检查显存预算与自动推导的 max_seq_len
-edgeng inspect --model nvidia/Qwen4-35B-A3B-NVFP4 --max-vram 18G --host-kv-cache-size 8G
+edgeng inspect --model RadixArk/Qwen4-35B-A3B-NVFP4 --max-vram 18G --host-kv-cache-size 8G
 
 # 启动服务：支持自动下载/复用 HF 缓存或直接加载本地目录
-edgeng serve --model nvidia/Qwen4-35B-A3B-NVFP4 --max-vram 18G --host-kv-cache-size 8G --max-batch-size 4
+edgeng serve --model RadixArk/Qwen4-35B-A3B-NVFP4 --max-vram 18G --host-kv-cache-size 8G --max-batch-size 4
 ```
 
 ---

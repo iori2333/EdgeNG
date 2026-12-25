@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -32,6 +32,7 @@ use edgeng_serve::edgeng_core_ffi::validate_parallel_plan;
 use edgeng_serve::engine::{
     AsyncEngine, EngineEvent, EngineEventStream, EngineFinishReason, EngineSamplingConfig,
 };
+use edgeng_serve::hf::{find_cached_snapshot, HfModelSpec, HfResolveOptions};
 use edgeng_serve::ir::{
     CanonicalContentPart, CanonicalDelta, CanonicalImage, CanonicalMessage, CanonicalRequest,
     CanonicalTool, CanonicalToolCall, EncodedPrompt, ImageSource, ReasoningEffort, Role,
@@ -44,7 +45,24 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
-const MODEL_DIR: &str = "/data/models/huggingface/hub/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/3f0746aa3aadf3faeb526d415e8c502c485ea3b7";
+const DEFAULT_QWEN4_REPO_ID: &str = "RadixArk/Qwen4-35B-A3B-NVFP4";
+
+fn resolve_qwen4_model_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("EDGENG_QWEN4_MODEL_DIR") {
+        let p = p.trim();
+        if !p.is_empty() {
+            let pb = PathBuf::from(p);
+            if pb.join("config.json").is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    let spec = HfModelSpec {
+        repo_id: DEFAULT_QWEN4_REPO_ID.to_string(),
+        revision: None,
+    };
+    find_cached_snapshot(&spec, &HfResolveOptions::default())
+}
 
 fn ensure_registered() {
     static INIT: Once = Once::new();
@@ -55,13 +73,15 @@ fn ensure_registered() {
 
 fn load_qwen4_codec_or_skip() -> Option<Arc<Qwen4ModelCodec>> {
     ensure_registered();
-    if !Path::new(MODEL_DIR).is_dir() {
-        eprintln!("Skipping test: Qwen4 checkpoint not present at {MODEL_DIR}");
+    let Some(model_dir) = resolve_qwen4_model_dir() else {
+        eprintln!(
+            "Skipping test: cached snapshot for {DEFAULT_QWEN4_REPO_ID} not found (set EDGENG_QWEN4_MODEL_DIR or HF_HUB_CACHE)"
+        );
         return None;
-    }
-    let mtype = detect_model_type(Path::new(MODEL_DIR)).unwrap();
+    };
+    let mtype = detect_model_type(&model_dir).unwrap();
     assert_eq!(mtype, "qwen4_moe");
-    Some(Arc::new(Qwen4ModelCodec::load(Path::new(MODEL_DIR)).unwrap()))
+    Some(Arc::new(Qwen4ModelCodec::load(&model_dir).unwrap()))
 }
 
 fn make_png_b64(width: u32, height: u32, color: [u8; 3]) -> String {
@@ -639,14 +659,15 @@ fn test_claude_code_wire_effort_and_null_fields() {
 #[test]
 fn test_cli_plugin_options_and_dflash_default_mtp_k() {
     ensure_registered();
-    if !Path::new(MODEL_DIR).is_dir() {
+    let Some(model_dir_buf) = resolve_qwen4_model_dir() else {
         return;
-    }
+    };
+    let model_dir = model_dir_buf.to_str().unwrap();
     let to_vec = |arr: &[&str]| -> Vec<String> { arr.iter().map(|s| s.to_string()).collect() };
 
     let args = parse_serve_args(&to_vec(&[
         "--model-dir",
-        MODEL_DIR,
+        model_dir,
         "--max-vram",
         "18G,18G",
         "--host-kv-cache-size",
@@ -671,9 +692,9 @@ fn test_cli_plugin_options_and_dflash_default_mtp_k() {
 
     let args_df = parse_serve_args(&to_vec(&[
         "--model-dir",
-        MODEL_DIR,
+        model_dir,
         "--draft-model-dir",
-        MODEL_DIR,
+        model_dir,
         "--qwen4-dflash-bf16",
         "--qwen4-dflash-w8a8-head",
     ]))
@@ -682,16 +703,16 @@ fn test_cli_plugin_options_and_dflash_default_mtp_k() {
     assert_eq!(args_df.mtp_k, 7);
     assert_eq!(
         args_df.model_options.get("draft_model_dir").map(String::as_str),
-        Some(std::fs::canonicalize(MODEL_DIR).unwrap().to_str().unwrap())
+        Some(std::fs::canonicalize(&model_dir_buf).unwrap().to_str().unwrap())
     );
     assert_eq!(args_df.model_options.get("dflash_bf16").map(String::as_str), Some("true"));
     assert_eq!(args_df.model_options.get("dflash_w8a8_head").map(String::as_str), Some("true"));
 
     let args_df_k5 = parse_serve_args(&to_vec(&[
         "--model-dir",
-        MODEL_DIR,
+        model_dir,
         "--draft-model-dir",
-        MODEL_DIR,
+        model_dir,
         "--mtp-k",
         "5",
     ]))
@@ -702,9 +723,89 @@ fn test_cli_plugin_options_and_dflash_default_mtp_k() {
 #[test]
 fn test_cli_inspect_memory_plan_and_fail_fast() {
     ensure_registered();
-    if !Path::new(MODEL_DIR).is_dir() {
+    let Some(model_dir_buf) = resolve_qwen4_model_dir() else {
         return;
-    }
+    };
+    let model_dir = model_dir_buf.to_str().unwrap();
+
+    // Part A: Hardware-independent deterministic estimator checks on synthetic 2x20GiB + 64GiB.
+    let plugin = Qwen4ModelPlugin;
+    let gib = 1024_u64.pow(3);
+    let make_req = |max_vram_gib: u64,
+                    host_kv_gib: i64,
+                    max_seq_len: i32,
+                    max_batch_size: i32,
+                    enable_prefix_cache: bool,
+                    with_draft: bool|
+     -> MemoryPlanRequest {
+        let mut model_options = HashMap::new();
+        if with_draft {
+            model_options.insert("draft_model_dir".to_string(), model_dir.to_string());
+        }
+        MemoryPlanRequest {
+            model_dir: model_dir_buf.clone(),
+            gpu_total_bytes: vec![20 * gib, 20 * gib],
+            max_vram_bytes: max_vram_gib * gib,
+            max_vram_bytes_per_gpu: vec![],
+            gpu_memory_utilization: 0.90,
+            host_avail_bytes: 64 * gib,
+            host_kv_cache_bytes: host_kv_gib * (gib as i64),
+            max_seq_len,
+            max_batch_size,
+            enable_mtp: true,
+            enable_vision: true,
+            enable_prefix_cache,
+            use_cuda_graph: true,
+            model_options,
+            parallel_plan: None,
+            parallel_overrides: vec![],
+        }
+    };
+
+    let plan4 = plugin
+        .estimate_memory_plan(&make_req(18, 8, 0, 4, true, false))
+        .unwrap();
+    assert_eq!(plan4["ok"], true);
+    assert_eq!(plan4["max_seq_len_auto"], true);
+    let seq4 = plan4["effective_max_seq_len"].as_u64().unwrap();
+    assert!(seq4 >= 700_000);
+    assert!(plan4["gpu_total_kv_pages"].as_u64().unwrap() >= 45_000);
+    assert!(plan4["host_prefix_kv_pages"].as_u64().unwrap() > 0);
+    let host_gib = plan4["host_kv_pool_bytes_total"].as_f64().unwrap() / (gib as f64);
+    assert!((host_gib - 8.0).abs() < 0.2);
+
+    let plan1 = plugin
+        .estimate_memory_plan(&make_req(18, 8, 0, 1, true, false))
+        .unwrap();
+    let seq1 = plan1["effective_max_seq_len"].as_u64().unwrap();
+    assert!(seq1 >= seq4);
+    assert!(seq4 >= (seq1 as f64 * 0.94) as u64);
+
+    let plan_np = plugin
+        .estimate_memory_plan(&make_req(18, 0, 0, 4, false, false))
+        .unwrap();
+    let seq_np = plan_np["effective_max_seq_len"].as_u64().unwrap();
+    assert!(seq4 >= (seq_np as f64 * 0.90) as u64);
+
+    let plan_df = plugin
+        .estimate_memory_plan(&make_req(18, 8, 0, 4, true, true))
+        .unwrap();
+    assert_eq!(plan_df["ok"], true);
+    assert!(
+        plan_df["gpu_total_kv_pages"].as_u64().unwrap()
+            > plan4["gpu_total_kv_pages"].as_u64().unwrap()
+    );
+
+    let plan_fail = plugin
+        .estimate_memory_plan(&make_req(14, 0, 1_048_576, 4, true, false))
+        .unwrap();
+    assert_eq!(plan_fail["ok"], false);
+    assert!(plan_fail["error"]
+        .as_str()
+        .unwrap()
+        .contains("Max supported:"));
+
+    // Part B: End-to-end `edgeng inspect --json` CLI plumbing against real host probe.
     let run_json = |args: &[&str]| -> (i32, Value) {
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let mut buf = Vec::new();
@@ -713,64 +814,37 @@ fn test_cli_inspect_memory_plan_and_fail_fast() {
         (rc, val)
     };
 
-    let (rc4, rep4) = run_json(&[
-        "--model-dir", MODEL_DIR, "--max-vram", "18G", "--host-kv-cache-size", "8G",
+    let (rc_cli, rep_cli) = run_json(&[
+        "--model-dir", model_dir, "--max-vram", "18G", "--host-kv-cache-size", "8G",
         "--max-batch-size", "4", "--json",
     ]);
-    assert_eq!(rc4, 0);
-    assert_eq!(rep4["model_type"], "qwen4_moe");
-    let plan4 = &rep4["plan"];
-    if plan4.is_null() {
+    assert_eq!(rep_cli["model_type"], "qwen4_moe");
+    let cli_plan = &rep_cli["plan"];
+    if cli_plan.is_null() {
         // No GPUs available on this host.
         return;
     }
-    assert_eq!(plan4["ok"], true);
-    assert_eq!(plan4["max_seq_len_auto"], true);
-    assert!(plan4["effective_max_seq_len"].as_u64().unwrap() >= 700_000);
-    assert!(plan4["gpu_total_kv_pages"].as_u64().unwrap() >= 45_000);
-    assert!(plan4["host_prefix_kv_pages"].as_u64().unwrap() > 0);
-    let host_gib = plan4["host_kv_pool_bytes_total"].as_f64().unwrap() / (1024_f64.powi(3));
-    assert!((host_gib - 8.0).abs() < 0.2);
 
-    let (rc1, rep1) = run_json(&[
-        "--model-dir", MODEL_DIR, "--max-vram", "18G", "--host-kv-cache-size", "8G",
-        "--max-batch-size", "1", "--json",
-    ]);
-    assert_eq!(rc1, 0);
-    let plan1 = &rep1["plan"];
-    let seq1 = plan1["effective_max_seq_len"].as_u64().unwrap();
-    let seq4 = plan4["effective_max_seq_len"].as_u64().unwrap();
-    assert!(seq1 >= seq4);
-    assert!(seq4 >= (seq1 as f64 * 0.94) as u64);
-
-    let (rc_np, rep_np) = run_json(&[
-        "--model-dir", MODEL_DIR, "--max-vram", "18G", "--max-batch-size", "4",
-        "--no-prefix-cache", "--json",
-    ]);
-    assert_eq!(rc_np, 0);
-    let seq_np = rep_np["plan"]["effective_max_seq_len"].as_u64().unwrap();
-    assert!(seq4 >= (seq_np as f64 * 0.90) as u64);
-
-    let (rc_df, rep_df) = run_json(&[
-        "--model-dir", MODEL_DIR, "--draft-model-dir", MODEL_DIR, "--max-vram", "18G",
-        "--host-kv-cache-size", "8G", "--max-batch-size", "4", "--json",
-    ]);
-    assert_eq!(rc_df, 0);
-    assert!(
-        rep_df["plan"]["gpu_total_kv_pages"].as_u64().unwrap()
-            > plan4["gpu_total_kv_pages"].as_u64().unwrap()
-    );
+    let probed_gpus = rep_cli["gpus"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let min_gpu_total = probed_gpus
+        .iter()
+        .filter_map(|g| g["total_bytes"].as_u64())
+        .min()
+        .unwrap_or(0);
+    let host_avail = rep_cli["host_mem_avail_bytes"].as_u64().unwrap_or(0);
+    if probed_gpus.len() == 2 && min_gpu_total >= 18 * gib && host_avail >= 8 * gib {
+        assert_eq!(rc_cli, 0);
+        assert_eq!(cli_plan["ok"], true);
+        assert_eq!(cli_plan["max_seq_len_auto"], true);
+        assert!(cli_plan["effective_max_seq_len"].as_u64().unwrap() >= 700_000);
+    }
 
     let (rc_fail, rep_fail) = run_json(&[
-        "--model-dir", MODEL_DIR, "--max-vram", "14G", "--max-seq-len", "1048576",
+        "--model-dir", model_dir, "--max-vram", "14G", "--max-seq-len", "1048576",
         "--max-batch-size", "4", "--json",
     ]);
     assert_eq!(rc_fail, 2);
     assert_eq!(rep_fail["plan"]["ok"], false);
-    assert!(rep_fail["plan"]["error"]
-        .as_str()
-        .unwrap()
-        .contains("Max supported:"));
 }
 
 struct SlowTrackingEngine {
@@ -1014,10 +1088,10 @@ async fn test_client_disconnect_cancellation_and_sigint_exit() {
 #[tokio::test]
 async fn test_sampling_defaults_from_generation_config() {
     ensure_registered();
-    if !Path::new(MODEL_DIR).is_dir() {
+    let Some(model_dir) = resolve_qwen4_model_dir() else {
         return;
-    }
-    let codec = load_codec("qwen4_moe", Path::new(MODEL_DIR)).unwrap();
+    };
+    let codec = load_codec("qwen4_moe", &model_dir).unwrap();
     let (dp, dk) = codec.default_sampling_params();
     assert!((dp - 0.95).abs() < 1e-6);
     assert_eq!(dk, 20);
@@ -1080,7 +1154,7 @@ async fn test_sampling_defaults_from_generation_config() {
     assert!((p - 1.0).abs() < 1e-6 && k == 0);
 
     // 5. End-to-end /v1/messages forwards resolved (0.95, 20) to engine.
-    let qcodec = Qwen4ModelCodec::load(Path::new(MODEL_DIR)).unwrap();
+    let qcodec = Qwen4ModelCodec::load(&model_dir).unwrap();
     let mock_eng = Arc::new(MockAsyncEngine::new(
         qcodec.tokenizer().tokenize_segment("ok", false),
         1,
@@ -1113,9 +1187,10 @@ async fn test_sampling_defaults_from_generation_config() {
 #[test]
 fn test_cli_parallel_plan_inspect_and_bindings() {
     ensure_registered();
-    if !Path::new(MODEL_DIR).is_dir() {
+    let Some(model_dir_buf) = resolve_qwen4_model_dir() else {
         return;
-    }
+    };
+    let model_dir = model_dir_buf.to_str().unwrap();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(4)
@@ -1125,7 +1200,7 @@ fn test_cli_parallel_plan_inspect_and_bindings() {
 
     let argv: Vec<String> = [
         "--model-dir",
-        MODEL_DIR,
+        model_dir,
         "--parallel-plan",
         plan_path.to_str().unwrap(),
         "--parallel",
@@ -1158,7 +1233,7 @@ fn test_cli_parallel_plan_inspect_and_bindings() {
     let plugin = Qwen4ModelPlugin;
     let est = plugin
         .estimate_memory_plan(&MemoryPlanRequest {
-            model_dir: Path::new(MODEL_DIR).to_path_buf(),
+            model_dir: model_dir_buf.clone(),
             gpu_total_bytes: vec![24 * (1024_u64.pow(3)), 16 * (1024_u64.pow(3))],
             max_vram_bytes: 0,
             max_vram_bytes_per_gpu: vec![22 * (1024_u64.pow(3)), 15 * (1024_u64.pow(3))],
@@ -1187,7 +1262,7 @@ fn test_cli_parallel_plan_inspect_and_bindings() {
     // Fail-fast on invalid expert sum.
     let bad_est = plugin
         .estimate_memory_plan(&MemoryPlanRequest {
-            model_dir: Path::new(MODEL_DIR).to_path_buf(),
+            model_dir: model_dir_buf,
             gpu_total_bytes: vec![20 * (1024_u64.pow(3)), 20 * (1024_u64.pow(3))],
             max_vram_bytes: 18 * (1024_u64.pow(3)),
             max_vram_bytes_per_gpu: vec![],

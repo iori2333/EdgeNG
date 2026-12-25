@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-NVFP4 on Dual RTX 3080 20GB (`sm_86`)
 
-Launch recipe for serving `nvidia/Qwen4-35B-A3B-NVFP4` (40L hybrid `30 GDN : 10 FullAttn` + 27L ViT) with `RadixArk/Qwen4-35B-A3B-Dflash2` (5L block-diffusion speculative drafter, enabled by default when present) on two consumer RTX 3080 20GB GPUs without PCIe P2P.
+Launch recipe for serving `RadixArk/Qwen4-35B-A3B-NVFP4` (40L hybrid `30 GDN : 10 FullAttn` + 27L ViT) with `RadixArk/Qwen4-35B-A3B-Dflash2` (5L block-diffusion speculative drafter, enabled by default when present) on two consumer RTX 3080 20GB GPUs without PCIe P2P.
 
 ## Target Hardware & Runtime Profile
 
@@ -38,7 +38,7 @@ MAX_VRAM=18G HOST_KV_CACHE_SIZE=8G ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/inspe
 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/serve.sh
 ```
 
-If the checkpoint is not under `/data/models/huggingface/hub/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/`, set `MODEL_DIR` explicitly:
+If the checkpoint is not in the standard Hugging Face cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`), set `MODEL_DIR` explicitly:
 
 ```bash
 MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 ./recipes/qwen4_moe/2x_rtx3080_20g_sm86/serve.sh
@@ -65,7 +65,7 @@ Environment variables supported by `serve.sh` (and `inspect.sh` where applicable
 
 | Variable | Default | Notes |
 | :--- | :--- | :--- |
-| `MODEL_DIR` | Auto-detected HF snapshot or `nvidia/Qwen4-35B-A3B-NVFP4` | Local checkpoint directory or Hugging Face repo ID (`org/repo[@rev]`) |
+| `MODEL_DIR` | `RadixArk/Qwen4-35B-A3B-NVFP4` | Local checkpoint directory or Hugging Face repo ID (`org/repo[@rev]`, auto-resolved from local HF cache or downloaded on demand) |
 | `MODEL_NAME` | `qwen4-35b-a3b-nvfp4` | Public model ID returned by `/v1/models` |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | HTTP bind address and listen port |
 | `DEVICES` | `0,1` | CUDA device IDs |

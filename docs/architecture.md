@@ -162,12 +162,12 @@ edgeng/
 ## 4. 文档索引
 
 ### 通用文档（`docs/`）
-1. [runtime.md](file:///home/iori/workspace/edgeng/docs/runtime.md) — C++20 Runtime Core、`IServingBackend` / `ICommunicator` SPI、连续批处理与自适应 MTP 调度、双阶段 GPU/Host KV Pool 预分配与自动 `max_seq_len` 推导、分层 offloading 与 `CudaGraphPool`。
-2. [serving.md](file:///home/iori/workspace/edgeng/docs/serving.md) — Rust `cxx` + Tokio `AsyncFd(eventfd)` 异步桥接、Anthropic Messages / OpenAI Chat / OpenAI Responses 协议适配、`ModelCodecPlugin` 插件 SPI、Hugging Face Hub 自动下载、分组子命令 CLI（`edgeng serve | inspect | bench`）及 agent harness 协议行为。
-3. [parallelism.md](file:///home/iori/workspace/edgeng/docs/parallelism.md) — 组件级并行规划（`ParallelPlan`）、`DeviceMesh` / `CommGroup`、Init 期静态解析为 `RankShardDesc` 以及零热路径开销的边界转换演进设计。
+1. [runtime.md](runtime.md) — C++20 Runtime Core、`IServingBackend` / `ICommunicator` SPI、连续批处理与自适应 MTP 调度、双阶段 GPU/Host KV Pool 预分配与自动 `max_seq_len` 推导、分层 offloading 与 `CudaGraphPool`。
+2. [serving.md](serving.md) — Rust `cxx` + Tokio `AsyncFd(eventfd)` 异步桥接、Anthropic Messages / OpenAI Chat / OpenAI Responses 协议适配、`ModelCodecPlugin` 插件 SPI、Hugging Face Hub 自动下载、分组子命令 CLI（`edgeng serve | inspect | bench`）及 agent harness 协议行为。
+3. [parallelism.md](parallelism.md) — 组件级并行规划（`ParallelPlan`）、`DeviceMesh` / `CommGroup`、Init 期静态解析为 `RankShardDesc` 以及零热路径开销的边界转换演进设计。
 
 ### 模型专项文档（`docs/<model>/`）
 - `docs/qwen4_moe/`
-  1. [qwen4_moe/architecture.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/architecture.md) — Qwen4-35B-A3B-NVFP4 模块维度、Plan-B（TP2+EP2）切分与显存模型、Host RAM PLE 异步查表、30 层 GDN 的 MTP 回滚与双层 GPU+Host prefix cache、双阶段 KV 预算计算及 `--qwen4-*` 插件选项。
-  2. [qwen4_moe/codec.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/codec.md) — Qwen4 特殊 token 表、分段编码器、基于 token ID 的 `<think>` 与 XML `<tool_call>` 流式 JSON 解析器、图像预处理与 3D MRoPE。
-  3. [qwen4_moe/sm86.md](file:///home/iori/workspace/edgeng/docs/qwen4_moe/sm86.md) — `qwen4_moe` 在 `sm_86`（`2 × RTX 3080 20GB`）上的算子与 `pcie_dual` 通信实现，以及单算子 `ncu`/`nsys` Roofline 分析、双卡端到端基准、Claude Code 实测与 KV Pool 预算验证数据。
+  1. [qwen4_moe/architecture.md](qwen4_moe/architecture.md) — Qwen4-35B-A3B-NVFP4 模块维度、Plan-B（TP2+EP2）切分与显存模型、Host RAM PLE 异步查表、30 层 GDN 的 MTP 回滚与双层 GPU+Host prefix cache、双阶段 KV 预算计算及 `--qwen4-*` 插件选项。
+  2. [qwen4_moe/codec.md](qwen4_moe/codec.md) — Qwen4 特殊 token 表、分段编码器、基于 token ID 的 `<think>` 与 XML `<tool_call>` 流式 JSON 解析器、图像预处理与 3D MRoPE。
+  3. [qwen4_moe/sm86.md](qwen4_moe/sm86.md) — `qwen4_moe` 在 `sm_86`（`2 × RTX 3080 20GB`）上的算子与 `pcie_dual` 通信实现，以及单算子 `ncu`/`nsys` Roofline 分析、双卡端到端基准、Claude Code 实测与 KV Pool 预算验证数据。

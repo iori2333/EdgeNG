@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "edgeng/common/host_utils.h"
 #include "edgeng/models/qwen4_moe/arch_dispatch.h"
 #include "edgeng/models/qwen4_moe/runner.h"
 
@@ -96,9 +97,8 @@ void print_usage(const char *prog) {
 
 int main(int argc, char **argv) {
   Qwen4EngineConfig cfg;
-  cfg.model_dir =
-      "/data/models/huggingface/hub/models--nvidia--Qwen4-35B-A3B-NVFP4/"
-      "snapshots/3f0746aa3aadf3faeb526d415e8c502c485ea3b7";
+  cfg.model_dir = resolve_cached_hf_snapshot("RadixArk/Qwen4-35B-A3B-NVFP4",
+                                             "EDGENG_QWEN4_MODEL_DIR");
   cfg.device_ids = {0, 1};
   cfg.max_seq_len = 32768;
   cfg.max_chunk_tokens = 512;
@@ -277,6 +277,14 @@ int main(int argc, char **argv) {
       print_usage(argv[0]);
       return 0;
     }
+  }
+
+  if (cfg.model_dir.empty()) {
+    std::fprintf(stderr,
+                 "Failed to locate cached RadixArk/Qwen4-35B-A3B-NVFP4 "
+                 "snapshot; pass --model-dir or set EDGENG_QWEN4_MODEL_DIR / "
+                 "HF_HUB_CACHE.\n");
+    return 1;
   }
 
   if (prompt_ids.empty()) {

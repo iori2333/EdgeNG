@@ -49,7 +49,7 @@ Qwen4 原生 tool call 采用 XML 格式：
 <tool_call>
 <function=Edit>
 <parameter=file_path>
-/home/iori/workspace/edgeng/src/main.cpp
+/workspace/edgeng/src/main.cpp
 </parameter>
 <parameter=old_string>
 int a = 1;

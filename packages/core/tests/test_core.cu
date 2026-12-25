@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <poll.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdio>
@@ -45,7 +46,9 @@ __global__ void add_one_and_maybe_stop_kernel(int32_t *acc,
 
 void test_safetensors_mmap() {
   namespace fs = std::filesystem;
-  const fs::path tmp_dir = fs::temp_directory_path() / "edgeng_test_st";
+  const fs::path tmp_dir = fs::temp_directory_path() /
+                           ("edgeng_test_st_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_dir);
   fs::create_directories(tmp_dir);
   const fs::path st_path = tmp_dir / "model.safetensors";
 

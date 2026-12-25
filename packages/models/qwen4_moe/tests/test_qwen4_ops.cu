@@ -12,9 +12,11 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <unistd.h>
 #include <vector>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/common/host_utils.h"
 #include "edgeng/io/safetensors.h"
 #include "edgeng/models/qwen4_moe/arch_dispatch.h"
 #include "edgeng/models/qwen4_moe/config.h"
@@ -722,10 +724,9 @@ bool test_mtp_ops(std::mt19937 &rng) {
 // Test 4: Real Config + Host PLE N-gram Table Binding (if snapshot exists)
 // ============================================================================
 bool test_real_config_and_ple() {
-  const std::string snap =
-      "/data/models/huggingface/hub/models--nvidia--Qwen4-35B-A3B-NVFP4/"
-      "snapshots/3f0746aa3aadf3faeb526d415e8c502c485ea3b7";
-  if (!std::filesystem::exists(snap + "/config.json")) {
+  const std::string snap = resolve_cached_hf_snapshot(
+      "RadixArk/Qwen4-35B-A3B-NVFP4", "EDGENG_QWEN4_MODEL_DIR");
+  if (snap.empty() || !std::filesystem::exists(snap + "/config.json")) {
     std::printf(
         "[Test 4] Snapshot not found, skipping real config/PLE test.\n");
     return true;
@@ -890,7 +891,9 @@ bool test_vision_encoder(std::mt19937 &rng) {
 
   // Serialize to a temporary single-file safetensors archive.
   namespace fs = std::filesystem;
-  const fs::path tmp_dir = fs::temp_directory_path() / "edgeng_vit_test";
+  const fs::path tmp_dir = fs::temp_directory_path() /
+                           ("edgeng_vit_test_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_dir);
   fs::create_directories(tmp_dir);
   const fs::path sf_path = tmp_dir / "model.safetensors";
   {

@@ -1,6 +1,8 @@
 # Qwen4-MoE Codec 插件：模板编码、流式解析与多模态预处理
 
-本文档说明 `packages/models/qwen4_moe/rust/`（crate `edgeng-model-qwen4`）的实现（遵循 `edgeng_serve::codec::{ModelCodecPlugin, ModelCodec, StreamParser}`），包括特殊 token 表、分段 chat encoder、基于 token ID 的 `<think>` 与 XML `<tool_call>` 流式 JSON 解析器，以及图像预处理与 3D MRoPE 协同。
+本文档说明 `packages/models/qwen4_moe/rust/`（crate `edgeng-model-qwen4`）的实现（遵循 `edgeng_serve::codec::{ModelCodecPlugin, ModelCodec, StreamParser}`）。
+
+> **与 `qwen3_5` 的单向代码复用约定**（见 [qwen3_5/codec.md](../qwen3_5/codec.md)）：Qwen 家族共享的 BPE Tokenizer（`tokenizer.rs`）、`<think>` + XML `<tool_call>` 流式解析器（`stream_parser.rs`）与图像预处理（`image_processor.rs`）唯一真实实现归属 `packages/models/qwen3_5/rust/`（`edgeng-model-qwen3_5`，默认关闭 `native` feature，不触发 C++ 编译）。`edgeng-model-qwen4` 直接从其 import 上述公共模块，本包仅维护 Qwen4 专属的 `chat_encoder.rs`、`memory_plan.rs` 与 `codec.rs`。
 
 ---
 
@@ -25,7 +27,7 @@
 
 ---
 
-## 2. 输入编码：Segmented Chat Encoder（`chat_encoder.py`）
+## 2. 输入编码：Qwen4 分段模板编码器（`chat_encoder.rs`）
 
 1. **Special Token 注入防护（`EncodeSegment(text, allow_special)`）**：
    - 源码内容、日志或工具返回中可能出现字面量 `<|im_end|>`、`<tool_call>`、`</think>`。
@@ -41,7 +43,7 @@
 
 ---
 
-## 3. 输出解析：基于 Token ID 的 `<think>` 与 XML `<tool_call>` 状态机（`stream_parser.py`）
+## 3. 输出解析：基于 Token ID 的 `<think>` 与 XML `<tool_call>` 状态机（复用 `edgeng-model-qwen3_5::stream_parser`）
 
 Qwen4 原生 tool call 采用 XML 格式：
 
@@ -58,7 +60,7 @@ int a = 1;
 </tool_call>
 ```
 
-`Qwen4StreamParser` 以特殊 token ID 切换状态，避免纯文本正则解析的边界歧义：
+`QwenStreamParser`（由 `edgeng-model-qwen3_5` 维护唯一实现）以特殊 token ID 切换状态，避免纯文本正则解析的边界歧义：
 
 ```text
 [INIT]
@@ -89,14 +91,14 @@ int a = 1;
 
 ---
 
-## 4. 多模态图像预处理与 3D MRoPE（`image_processor.py`）
+## 4. 多模态图像预处理与 3D MRoPE（复用 `edgeng-model-qwen3_5::image_processor`）
 
 1. **像素预处理与尺寸对齐**：
    - 对齐 `preprocessor_config.json`（`patch_size=16, merge_size=2, temporal_patch_size=2`），在 `tokio::task::spawn_blocking` 后台线程池完成 Base64/URL 解码、按 32 像素倍数缩放及归一化，生成紧凑 BF16 `pixel_values` 与 `grid_thw = [1, H_p, W_p]`，经 `cxx` 桥接传入 C++。
 2. **占位展开与 `image_hash` 隔离**：
    - 单图产出 `N_vis = (H_p // 2) * (W_p // 2)` 个视觉 token，在 prompt 中展开为 `<|vision_start|>(248053)` + `N_vis × <|image_pad|>(248056)` + `<|vision_end|>(248054)`。
    - 计算预处理像素的 64-bit `image_hash` 写入 `OwnedImageInput`：
-     - C++ `Qwen4VisionEncoder` 按 `image_hash` 缓存 ViT 输出，相同图像在多轮请求中跳过 ViT 重算；
+     - C++ `QwenVisionEncoder`（`edgeng_qwen_vision`，与 `packages/models/qwen3_5/` 共用）按 `image_hash` 缓存 ViT 输出，相同图像在多轮请求中跳过 ViT 重算；
      - C++ `Qwen4PrefixCache` 将 `(image_hash, token_offset, num_tokens)` 纳入页哈希与匹配校验，避免不同图像在同一 `<|image_pad|>` 位置发生缓存碰撞。
 3. **3D MRoPE 与 Decode/MTP 复用**：
    - Prefill 阶段按 `mrope_section = [11, 11, 10]` 为文本生成 `(p, p, p)`、为图像生成 `(t, h+r, w+c)`，并记录偏移量 `mrope_pos_delta = max_pos + 1 - prompt_len`。

@@ -2,7 +2,7 @@
 
 本文档说明 `packages/serve/` 的 Rust (`axum` + `tokio`) 服务前端、`cxx` + Linux `eventfd` 异步桥接、三大 HTTP/SSE API 适配层、`ModelCodecPlugin` / `ModelCodec` 插件 SPI、Hugging Face Hub 模型解析与自动下载、分组子命令 CLI（`edgeng serve | inspect | bench`）以及面向 coding agent harness（如 Claude Code）的协议细节。
 
-> 模型专有的特殊 token、chat template、tool call 解析与图像预处理见对应模型文档（例如 [qwen4_moe/codec.md](qwen4_moe/codec.md)）。
+> 模型专有的特殊 token、chat template、tool call 解析与图像预处理见对应模型文档（例如 [qwen3_5/codec.md](qwen3_5/codec.md)、[qwen4_moe/codec.md](qwen4_moe/codec.md)）。
 
 ---
 

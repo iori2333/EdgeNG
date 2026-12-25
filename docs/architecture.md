@@ -78,7 +78,7 @@ EdgeNG 采用多包 workspace（CMake + Cargo）与单向 SPI 依赖反转：
 
 包边界约束如下：
 1. **单向依赖与可定制单二进制装配**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `bin/edgeng.rs` 作为统一构建入口，通过 Cargo features 自由组合模型（如 `model-qwen4-moe`）、消费级 GPU SM 架构（`sm86` / `sm89` / `sm120`，支持多架构 fatbin）和通信后端（如 `comm-pcie-dual`），由各层 `build.rs` 驱动 CMake + Ninja 静态编译 `.a` 并链接为单一自包含 `target/release/edgeng` 二进制（运行时零 `libedgeng_*.so` 依赖）。
-2. **模型内聚**：单个模型包同时包含 C++ 推理后端、该模型专属的 SM 特化算子（`src/arch/<sm>/`）与对应的 Rust Codec crate（`packages/models/<model>/rust/`，包含 tokenizer、chat template、tool call 解析、多模态预处理、模型专属 CLI 参数及内存估算器），新增模型无需修改 L1/L2。
+2. **模型内聚与同族单向复用**：单个模型包同时包含 C++ 推理后端、该模型专属的 SM 特化算子（可选 `src/arch/<sm>/`）与对应的 Rust Codec crate（`packages/models/<model>/rust/`，包含 tokenizer、chat template、tool call 解析、多模态预处理、模型专属 CLI 参数及内存估算器），新增模型无需修改 L1/L2。同一模型家族内（如 `qwen4_moe → qwen3_5`）允许建立**单向依赖**复用共享 ViT 与纯 Rust Codec 模块：C++ 公共组件以独立无 `+whole-archive` 静态库 target 提供，Rust 公共模块所在 crate 默认关闭原生 C++ feature（`native`），确保单模型构建零多余编译、双模型同编进单二进制时零重复符号。
 3. **编译隔离**：`packages/kernels/` 与 `packages/models/<model>/` 在各自包内维护公开 `include/` 与 `src/{common,arch/<sm>}/` 分层，不污染 `packages/core/`；修改算子实现不触发 `core` 或 `serve` 重编。
 
 ### 2.1 L3（模型）与 L4（架构算子）解耦规范
@@ -87,14 +87,14 @@ EdgeNG 采用多包 workspace（CMake + Cargo）与单向 SPI 依赖反转：
 
 | 归属位置 | 判定标准 | 典型内容与硬性约束 |
 | :--- | :--- | :--- |
-| **`packages/kernels/include/`** | 跨模型共享的编译期分发契约（轻量 `KernelTraits` `concept` + 按能力拆分的精简基类）与按 SM 隔离的 `final` 后端声明 | `types.h`（`KernelTraits` 仅约束 `kSm`/`kName`/`LinearWeight`/`QuantAct`）、`backend.h`（`LinearOpsBase<TraitsT>`，含 `static constexpr arch_name()/sm_arch()` 及核心量化线性层/RMSNorm 契约）、`moe.h`（独立能力基类 `Nvfp4MoeOpsBase<TraitsT>`）、`gdn.h`（独立能力基类 `GdnOpsBase<TraitsT>`）、`sampling.h`（跨 SM 通用 BF16/FP32 采样自由函数）、`dispatch.h`（`dispatch_arch`）；各 SM 专属强类型权重/激活仅写在各自 `include/edgeng/kernels/arch/<sm>.h` 中，**通用头零 `int8` / 零 `void*` 擦除 / 不堆积窄用途特殊算子** |
+| **`packages/kernels/include/`** | 跨模型共享的编译期分发契约（轻量 `KernelTraits` `concept` + 按能力拆分的精简基类）与按 SM 隔离的 `final` 后端声明 | `types.h`（`KernelTraits` 仅约束 `kSm`/`kName`/`LinearWeight`/`QuantAct`）、`backend.h`（`LinearOpsBase<TraitsT>`，含 `static constexpr arch_name()/sm_arch()` 及核心量化线性层/BF16 与 FP8 权重加载/RMSNorm 契约）、`nvfp4_linear.h`（独立能力基类 `Nvfp4LinearOpsBase<TraitsT>`，稠密 NVFP4 线性与融合 SwiGLU）、`moe.h`（独立能力基类 `Nvfp4MoeOpsBase<TraitsT>`）、`gdn.h`（独立能力基类 `GdnOpsBase<TraitsT>`）、`paged_attn.h`（独立能力基类 `PagedAttnOpsBase<TraitsT>`，通用稠密 GQA Paged Attention）、`sampling.h`（跨 SM 通用 BF16/FP32 采样自由函数）、`dispatch.h`（`dispatch_arch`）；各 SM 专属强类型权重/激活仅写在各自 `include/edgeng/kernels/arch/<sm>.h` 中，**通用头零 `int8` / 零 `void*` 擦除 / 不堆积窄用途特殊算子** |
 | **`packages/kernels/src/common/`** | 真正跨 `sm86 / sm89 / sm120` 复用的基础设施与纯 BF16/FP32 通用核 | `arch_info.cpp`（SM 查询）与 `sampling.cu`（架构无关的 `tp2_local_topk` / `tp2_merge_and_mtp_sample`）；**不放仅限特定代际的软件回退（如 NVFP4 软件解包/LUT 仅 `sm86`/`sm89` 需要，`sm120` 走硬件 FP4 Tensor Core，不进入 `common/`）** |
-| **`packages/kernels/src/arch/<sm>/`** | **跨模型家族可复用**且绑定特定 SM 计算路径与格式的 `final` 后端实现 | - `sm86/`：`Sm86KernelBackend final`（W8A8 INT8 Linear、NVFP4→INT8 软件解包 MoE、GDN、Router）<br>- `sm89/`（规划）：`Sm89KernelBackend final`（W8A8 FP8 Linear 与 NVFP4→FP8 MoE）<br>- `sm120/`（规划）：`Sm120KernelBackend final`（FP8/原生硬件 NVFP4 Linear & MoE + TMA，零软件 LUT） |
+| **`packages/kernels/src/arch/<sm>/`** | **跨模型家族可复用**且绑定特定 SM 计算路径与格式的 `final` 后端实现 | - `sm86/`：`Sm86KernelBackend final`（W8A8 INT8 Linear 含 FP8 权重加载、Dense NVFP4→INT8 Linear/SwiGLU、NVFP4→INT8 MoE、GDN、Dense GQA Paged INT8 KV Attention、Router）<br>- `sm89/`（规划）：`Sm89KernelBackend final`（W8A8 FP8 Linear、NVFP4→FP8 Linear & MoE、FP8 KV Paged Attention）<br>- `sm120/`（规划）：`Sm120KernelBackend final`（FP8/原生硬件 NVFP4 Linear & MoE + TMA，零软件 LUT） |
 | **`packages/models/<model>/src/`** | 模型自身逻辑与**架构及量化格式无关**的通用模板引擎与纯 BF16/FP32 核 | Config、ParallelPlan、模板化权重加载与推理引擎（`EngineImpl<KernelsT, ModelBackendT>`）、Prefix Cache、Host 表管理、纯 BF16/FP32/索引核（如 `qwen4_ops.cu`）；**严禁**引用 `Sm86`、裸写特定 SM MMA/TMA/`cp.async` PTX 或硬编码 `int8_t` 线性权重/激活 |
 | **`packages/models/<model>/src/arch/<sm>/`** | **单模型专属结构/形状/布局**且绑定特定 SM 与量化格式的 `final` 后端实现 | 如模型特有的多流残差量化融合、特化维度的低比特草稿头、强绑定模型布局的稀疏索引注意力、架构相关 DFlash2 算子；通过 `Sm<N><Model>Backend final : public <Model>BackendBase<Sm<N>KernelBackend, Sm<N><Model>Traits>`（`Traits` 受 `<Model>Traits` `concept` 约束）向 `src/` 提供零虚表开销的编译期能力 |
 
 **编译期去虚化分发与多架构共存约定**：
-1. **模块化能力基类 + `override` + `final` + 轻量 `Traits` `concept`（无算子级函数指针与大 concept 重复声明）**：`packages/kernels/` 与 `packages/models/<model>/` 使用轻量 `KernelTraits` / `Qwen4Traits` `concept` 约束关联类型与编译期元数据（`static constexpr arch_name()/sm_arch()` 直接由基类从 `TraitsT` 给出，无需 `override`），各算子族拆分为精简独立的能力基类（`LinearOpsBase` / `Nvfp4MoeOpsBase` / `GdnOpsBase` / `Qwen4BackendBase`），具体 SM 后端类以 `override` 实现并标记 `final`。`dispatch_arch` / `dispatch_*_qwen4_arch` 直接将具体 `final` 类对象传入泛型 lambda，编译器在单态化阶段彻底去虚化为直接函数调用——**零虚表开销、零函数指针表、零 `void*` 擦除**。模型对外非模板句柄（如 `Qwen4DualGpuEngine`）仅在 `init()` 期派发一次构造 `Qwen4EngineImpl<KernelsT, Qwen4T>`。
+1. **模块化能力基类 + `override` + `final` + 轻量 `Traits` `concept`（无算子级函数指针与大 concept 重复声明）**：`packages/kernels/` 与 `packages/models/<model>/` 使用轻量 `KernelTraits` / `<Model>Traits` `concept` 约束关联类型与编译期元数据（`static constexpr arch_name()/sm_arch()` 直接由基类从 `TraitsT` 给出，无需 `override`），各算子族拆分为精简独立的能力基类（`LinearOpsBase` / `Nvfp4LinearOpsBase` / `Nvfp4MoeOpsBase` / `GdnOpsBase` / `PagedAttnOpsBase` / `Qwen4BackendBase`），具体 SM 后端类以 `override` 实现并标记 `final`。`dispatch_arch` / `dispatch_*_arch` 直接将具体 `final` 类对象传入泛型 lambda，编译器在单态化阶段彻底去虚化为直接函数调用——**零虚表开销、零函数指针表、零 `void*` 擦除**。模型对外非模板句柄（如 `Qwen35Engine`、`Qwen4DualGpuEngine`）仅在 `init()` 期派发一次构造具体后端实例。
 2. **多文件并行编译与单库内按 `arch/<sm>` 隔离 `CUDA_ARCHITECTURES`**：模型侧大型 `.cu` 源文件通过底部显式模板实例化宏（`EDGENG_FOR_EACH_QWEN4_ARCH`）按已启用 SM 编译（单 SM 预设如 `p0-sm86` 仅实例化一次，零编译膨胀）；`packages/kernels/CMakeLists.txt` 与 `packages/models/<model>/CMakeLists.txt` 内部将每个 `src/arch/<sm>/` 编译为独立 OBJECT 目标并仅传入兼容的 SM 子集，最终打包为单一 `edgeng::kernels` / `edgeng::model_<model>` 库。
 3. **跨卡小包同步统一归口 `packages/comm/`**：TP 词表 Top-K 候选包交换等跨卡同步原语统一收口至 `ICommunicator::all_gather_small()`，不在模型层私自维护重复的 P2P/Host-SHM `release/acquire` 同步代码。
 
@@ -150,10 +150,15 @@ edgeng/
     │   │   └── arch/<sm>/                   # 各 SM `final` 后端实现（sm86 INT8；规划 sm89 FP8 / sm120 FP4）
     │   ├── tests/ & benchmarks/
     └── models/
-        └── qwen4_moe/                       # [L3] Qwen4-MoE C++ 后端与 Rust Codec crate
+        ├── qwen3_5/                         # [L3] Qwen3.5 Dense 后端、Qwen 家族共享 27L ViT 与 Rust Codec 基础模块
+        │   ├── vision.cmake                 # 独立静态库 target `edgeng_qwen_vision`（供 qwen3_5 与 qwen4_moe 共用）
+        │   ├── include/ & src/              # 架构无关模板引擎、并行规划、Prefix Cache、vision_encoder.cu
+        │   ├── rust/                        # `edgeng-model-qwen3_5`（唯一 tokenizer/stream_parser/image_processor，native feature 隔离 C++）
+        │   └── tests/ & benchmarks/
+        └── qwen4_moe/                       # [L3] Qwen4-MoE C++ 后端与 Rust Codec crate（单向复用 qwen3_5 ViT 与公共 Codec）
             ├── include/ & src/              # 架构与量化格式无关的模板引擎、并行规划、Prefix Cache、qwen4_ops.cu
             ├── src/arch/<sm>/               # 模型专属 SM `final` 后端实现（如 sm86/，继承 Qwen4BackendBase）
-            ├── rust/                        # Rust Codec crate（tokenizer, template, tool parser, inspect）
+            ├── rust/                        # `edgeng-model-qwen4`（import qwen3_5 公共模块，保留 Qwen4 模板与内存估算）
             └── tests/ & benchmarks/
 ```
 
@@ -167,7 +172,11 @@ edgeng/
 3. [parallelism.md](parallelism.md) — 组件级并行规划（`ParallelPlan`）、`DeviceMesh` / `CommGroup`、Init 期静态解析为 `RankShardDesc` 以及零热路径开销的边界转换演进设计。
 
 ### 模型专项文档（`docs/<model>/`）
+- `docs/qwen3_5/`
+  1. [qwen3_5/architecture.md](qwen3_5/architecture.md) — Qwen3.5 Dense（`RadixArk/Qwen3.8-27B-NVFP4`）结构与混合精度布局、TP2 并行方案、统一物理页池 Prefix Cache、内置 1L MTP、L4 算子扩展与 Qwen 家族单向共享约定。
+  2. [qwen3_5/codec.md](qwen3_5/codec.md) — Qwen 家族共享双格式 BPE Tokenizer（`tokenizer.json` / `tiktoken.model`）、Qwen3.5 模板编码、XML `<tool_call>` 流式解析器、图像预处理及 `native` feature 隔离约定。
+  3. [qwen3_5/sm86.md](qwen3_5/sm86.md) — `qwen3_5` 在 `sm_86`（`2 × RTX 3080 20GB`）上的 Dense NVFP4 / FP8→W8A8 / Dense GQA Paged Attention 算子方案与理论 Roofline 目标。
 - `docs/qwen4_moe/`
   1. [qwen4_moe/architecture.md](qwen4_moe/architecture.md) — Qwen4-35B-A3B-NVFP4 模块维度、Plan-B（TP2+EP2）切分与显存模型、Host RAM PLE 异步查表、30 层 GDN 的 MTP 回滚与双层 GPU+Host prefix cache、双阶段 KV 预算计算及 `--qwen4-*` 插件选项。
-  2. [qwen4_moe/codec.md](qwen4_moe/codec.md) — Qwen4 特殊 token 表、分段编码器、基于 token ID 的 `<think>` 与 XML `<tool_call>` 流式 JSON 解析器、图像预处理与 3D MRoPE。
+  2. [qwen4_moe/codec.md](qwen4_moe/codec.md) — Qwen4 模板编码器及从 `edgeng-model-qwen3_5` 单向复用的特殊 token 表、流式解析器与图像预处理协同。
   3. [qwen4_moe/sm86.md](qwen4_moe/sm86.md) — `qwen4_moe` 在 `sm_86`（`2 × RTX 3080 20GB`）上的算子与 `pcie_dual` 通信实现，以及单算子 `ncu`/`nsys` Roofline 分析、双卡端到端基准、Claude Code 实测与 KV Pool 预算验证数据。

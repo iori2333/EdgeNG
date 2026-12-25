@@ -6,8 +6,10 @@ edgeng_filter_cuda_archs(_sm86_archs "86;89;120")
 if(_sm86_archs)
   add_library(edgeng_kernels_sm86_obj OBJECT
     src/arch/sm86/int8_linear.cu
+    src/arch/sm86/nvfp4_linear.cu
     src/arch/sm86/nvfp4_moe.cu
     src/arch/sm86/gdn.cu
+    src/arch/sm86/paged_attn.cu
     src/arch/sm86/router.cu
   )
   target_include_directories(edgeng_kernels_sm86_obj
@@ -58,7 +60,7 @@ target_compile_options(edgeng_kernels PRIVATE
 edgeng_set_target_cuda_archs(edgeng_kernels)
 
 if(EDGENG_BUILD_TESTS)
-  foreach(_t IN ITEMS test_linear test_nvfp4_moe test_gdn test_router_sample)
+  foreach(_t IN ITEMS test_linear test_nvfp4_linear test_nvfp4_moe test_gdn test_paged_attn test_router_sample)
     add_executable(${_t} tests/${_t}.cu)
     target_link_libraries(${_t} PRIVATE edgeng::kernels edgeng::core)
     target_compile_options(${_t} PRIVATE
@@ -73,7 +75,7 @@ if(EDGENG_BUILD_TESTS)
 endif()
 
 if(EDGENG_BUILD_BENCHMARKS)
-  foreach(_b IN ITEMS bench_linear bench_nvfp4_moe bench_gdn bench_router_sample)
+  foreach(_b IN ITEMS bench_linear bench_nvfp4_linear bench_nvfp4_moe bench_gdn bench_paged_attn bench_router_sample)
     add_executable(${_b} benchmarks/${_b}.cu)
     target_link_libraries(${_b} PRIVATE edgeng::kernels edgeng::core)
     target_compile_options(${_b} PRIVATE

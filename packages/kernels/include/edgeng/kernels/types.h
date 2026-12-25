@@ -19,10 +19,13 @@ concept KernelTraits =
     requires(const typename T::LinearWeight &w, const typename T::QuantAct &x) {
       { T::kSm } -> std::convertible_to<int32_t>;
       { T::kName } -> std::convertible_to<const char *>;
+      { T::kActQuantDType } -> std::convertible_to<DType>;
       typename T::LinearWeight;
       typename T::QuantAct;
       { w.out_features } -> std::convertible_to<int32_t>;
       { w.in_features } -> std::convertible_to<int32_t>;
+      { x.data };
+      { x.scales };
       { x.is_valid() } -> std::convertible_to<bool>;
     };
 

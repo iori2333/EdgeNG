@@ -48,6 +48,11 @@ public:
                                       int32_t chunk_n,
                                       cudaStream_t stream) const = 0;
 
+  virtual Status quantize_fp8_weight_rows(const uint8_t *w_fp8_e4m3,
+                                          float weight_scale, LinearWeight &dst,
+                                          int32_t row_offset, int32_t chunk_n,
+                                          cudaStream_t stream) const = 0;
+
   virtual Status slice_weight_rows(const LinearWeight &src, int32_t row_offset,
                                    int32_t num_rows,
                                    LinearWeight &out) const = 0;

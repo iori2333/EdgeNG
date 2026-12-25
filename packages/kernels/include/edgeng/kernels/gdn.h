@@ -60,6 +60,27 @@ struct GdnBatchSlots {
   float *o_f32[kGdnMaxBatch] = {};
 };
 
+// Per-layer device pointers for one batch slot used by fused multi-layer
+// GDN commit (replaces 2*L per-layer commit launches with 2 fused launches).
+struct GdnLayerCommitPointers {
+  __nv_bfloat16 *conv_state = nullptr;
+  const __nv_bfloat16 *qkv_raw_save = nullptr;
+  float *state_s = nullptr;
+  const float *k_f32 = nullptr;
+  const float *v_f32 = nullptr;
+  const float *alpha_f32 = nullptr;
+  const float *beta_f32 = nullptr;
+};
+
+// Lightweight by-value descriptor (40 B) for Graph-safe multi-layer commit
+// across B = 1..4 slots. Each slot_layers[b] is a device array of `num_layers`
+// GdnLayerCommitPointers initialized once at engine startup.
+struct GdnMultiLayerCommitDesc {
+  int32_t batch_size = 0;
+  int32_t num_layers = 0;
+  const GdnLayerCommitPointers *slot_layers[kGdnMaxBatch] = {};
+};
+
 // Optional capability base for Gated DeltaNet (GDN) hybrid linear attention.
 template <KernelTraits TraitsT> class GdnOpsBase {
 public:
@@ -111,6 +132,12 @@ public:
                                       bool write_state, bool write_output,
                                       const GdnConfig &cfg,
                                       cudaStream_t stream) const = 0;
+
+  virtual Status gdn_commit_layers_batch(const GdnMultiLayerCommitDesc &desc,
+                                         int32_t tokens_per_slot,
+                                         const int32_t *d_num_accept_arr,
+                                         const GdnConfig &cfg,
+                                         cudaStream_t stream) const = 0;
 };
 
 } // namespace edgeng::kernels

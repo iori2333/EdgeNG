@@ -56,17 +56,17 @@ Shared packages (`packages/core/`, `packages/serve/`) never depend on model-, ar
 ### 1. Build Single-Binary `edgeng` (Unified Cargo Entrypoint)
 
 ```bash
-# Default build (see Cargo.toml `[features]` for enabled models, SM architectures, and comm backends)
+# Default build (all supported models for the default GPU SM architecture in Cargo.toml)
 cargo build --release
 
-# Customize included models, target CUDA SM architectures (combinable for fatbins), and comm backends:
-cargo build --release --no-default-features --features <model-feature>,<arch-feature>,<comm-feature>
+# Customize target CUDA SM architecture(s) (combinable for multi-SM fatbins):
+cargo build --release --no-default-features --features <arch-feature>
 
 # Inspect compiled models and CUDA SM architectures:
 ./target/release/edgeng --version
 ```
 
-Cargo drives CMake + Ninja under the hood to compile the selected static C++/CUDA libraries (`libedgeng_core.a`, `libedgeng_comm_*.a`, `libedgeng_kernels.a`, `libedgeng_model_*.a`) and links everything into a single self-contained binary at `target/release/edgeng` with zero `libedgeng_*.so` runtime dependencies. (`EDGENG_CUDA_ARCHS` can also override SM targets directly if needed.)
+Cargo drives CMake + Ninja under the hood to compile the selected static C++/CUDA libraries (`libedgeng_core.a`, `libedgeng_comm_*.a`, `libedgeng_kernels.a`, `libedgeng_models.a`) and links everything into a single self-contained binary at `target/release/edgeng` with zero `libedgeng_*.so` runtime dependencies. (`EDGENG_CUDA_ARCHS` can also override SM targets directly if needed.)
 
 For C++/CUDA kernel microbenchmarks, unit tests, and `clang-format` targets, CMake presets are available directly (`cmake --list-presets`):
 

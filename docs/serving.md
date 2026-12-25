@@ -26,7 +26,7 @@ C++ AsyncServingEngine Thread               Rust Tokio Runtime (Axum / Hyper)
 - **Submit 无竞态**：在持有 `senders` 互斥锁期间依次调用 `ffi.submit()` 与 `map.insert(req_id, tx)`，消除首事件先于注册到达的窗口。
 
 ### 1.2 `cxx` 绑定对象与单二进制静态链接（`packages/serve/ffi/`）
-`edgeng-core-ffi`（`build.rs` + `csrc/bridge.{h,cpp}` + `src/lib.rs`）通过 CMake + Ninja 仅静态构建并链接 `libedgeng_core.a`，不依赖具体模型或 CUDA 架构包；启用的模型 crate（如 `edgeng-model-qwen4`、`edgeng-model-qwen3_5`）在各自 `build.rs` 中静态构建对应模型、算子与通信库并通过 `static:+whole-archive` 链接至最终的单一 `edgeng` 二进制（运行时优先复用已静态注册的 C++ backend，零 `libedgeng_*.so` 依赖，同时保留 `--plugin-so` 供外部动态插件扩展）：
+`edgeng-core-ffi`（`build.rs` + `csrc/bridge.{h,cpp}` + `src/lib.rs`）通过 CMake + Ninja 仅静态构建并链接 `libedgeng_core.a`，不依赖具体模型或 CUDA 架构包；各模型 crate（`edgeng-model-qwen4`、`edgeng-model-qwen3_5`）保持纯 Rust（无 `build.rs`），由顶层 `build.rs` 按选定的 SM 架构 feature 一次性调用 CMake 静态构建包含全部已支持模型的 `libedgeng_models.a`（`static:+whole-archive`）、`libedgeng_kernels.a` 与 `libedgeng_comm_*.a` 并链接至单一 `edgeng` 二进制（零重复编译、零 `libedgeng_*.so` 运行时依赖，同时保留 `--plugin-so` 供外部动态插件扩展）：
 - **`FfiEngineConfig`**：完整映射 `ServingEngineConfig`（`model_type`、`model_dir`、`device_ids`、`max_seq_len`、`max_batch_size`、`max_mtp_k`、`max_vram_bytes`、`max_vram_bytes_per_gpu`、`gpu_memory_utilization`、`host_kv_cache_bytes`、`use_cuda_graph`、`enable_mtp`、`enable_vision`、`enable_prefix_cache`、`enable_warmup`、`parallel_plan_json`、`parallel_overrides`、`model_options`）。
 - **`FfiSamplingParams`**：`temperature`、`top_p`、`top_k`、`max_tokens`、`thinking_budget`、`mtp_k`、`seed`、`stop_token_ids`。
 - **`FfiImageInput`**：`image_hash`（64-bit 哈希，用于 prefix cache 隔离）、`grid_thw`、`token_offset`、`num_tokens` 及 BF16 `pixels_bf16`。

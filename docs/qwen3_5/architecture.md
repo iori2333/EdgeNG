@@ -115,14 +115,12 @@
 
 为避免引入多余的 `qwen_common/` 目录，同时保证协议解析器、Tokenizer、图像预处理与 27L ViT 仅维护**唯一一份真实实现**，采用单向模型间依赖 `qwen4_moe → qwen3_5`（无环，且保持 L1/L2 `serve`/`core` 对所有模型的完全零依赖）：
 
-1. **C++ 27L ViT（`packages/models/qwen3_5/vision.cmake` + `src/vision_encoder.cu`）**：
+1. **C++ 27L ViT（`packages/models/CMakeLists.txt` + `qwen3_5/src/vision_encoder.cu`）**：
    - 将原 `Qwen4VisionEncoder` 泛化为 `QwenVisionEncoder`（支持配置化 `out_hidden_size`：`5120` for Qwen3.5 / `2048` for Qwen4），唯一源码置于 `packages/models/qwen3_5/include/edgeng/models/qwen3_5/vision_encoder.h` 与 `src/vision_encoder.cu`。
-   - `packages/models/qwen3_5/vision.cmake` 用 `if(NOT TARGET edgeng_qwen_vision)` 保护，构建独立静态库 target `edgeng_qwen_vision`（仅依赖 `edgeng_core` + `CUDA::cublas`，不编译任何 `qwen3_5` LLM 引擎文件）。
-   - `qwen3_5/CMakeLists.txt` 与 `qwen4_moe/CMakeLists.txt` 均 `include(vision.cmake)` 并链接 `edgeng_qwen_vision`；双方 Rust `build.rs` 均以普通归档方式 `static:-bundle=edgeng_qwen_vision`（**不带 `+whole-archive`**）链接，确保单模型构建不触发多余编译、双模型同编进单二进制时**零重复符号冲突**。
-2. **Rust Codec 公共模块（`packages/models/qwen3_5/rust/`）**：
-   - `edgeng-model-qwen3_5` 维护唯一的 `tokenizer`（同时支持 `tokenizer.json`/`vocab.json+merges.txt` 与 `tiktoken.model`）、`stream_parser`（`<think>` + XML `<tool_call>` 状态机）和 `image_processor`（`Qwen2VLImageProcessorFast`）。
-   - `edgeng-model-qwen3_5/Cargo.toml` 定义可选 feature `native`（**默认关闭**）：仅当根 `Cargo.toml` 开启 `model-qwen3-5` 时才启用 `edgeng-model-qwen3_5/native`，触发 `build.rs` 的 CMake/CUDA 编译与 C++ 后端静态注册。
-   - `edgeng-model-qwen4` 以 `edgeng-model-qwen3_5 = { path = "../../qwen3_5/rust", default-features = false }` 引入上述 3 个纯 Rust 模块，仅保留 Qwen4 专属的 `chat_encoder.rs`、`memory_plan.rs` 和 `codec.rs`。
+   - 统一由 `packages/models/CMakeLists.txt` 自动发现全部模型目录并编译进单一 `edgeng_models` 目标，共享源码天然只编一次、零额外辅助 target、零重复符号。
+2. **纯 Rust Codec 公共模块（`packages/models/qwen3_5/rust/`）**：
+   - `edgeng-model-qwen3_5` 与 `edgeng-model-qwen4` 均为纯 Rust crate（无 `build.rs`，所有 C++/CUDA 模型由顶层 `build.rs` 按选定 SM 架构一次性构建 `edgeng_models`）。
+   - `edgeng-model-qwen3_5` 维护唯一的 `tokenizer`、`stream_parser` 和 `image_processor`；`edgeng-model-qwen4` 直接依赖 `edgeng-model-qwen3_5` 复用上述 3 个纯 Rust 模块，仅保留 Qwen4 专属的 `chat_encoder.rs`、`memory_plan.rs` 和 `codec.rs`。
 
 ---
 
@@ -137,5 +135,5 @@
 3. **M3 — 性能闭环（内置 1L MTP + CUDA Graph + 双层 Prefix Cache + 连续批处理，已完成）**：
    - 完成 1L MTP（`K=1..3`）、Whole-Step CUDA Graph（`B=1..4`）、双层 GPU+Host Prefix Cache、`IServingBackend` 注册以及四轮 `ncu`/`nsys` Roofline 调优（`K=0` `14.77 ms / 67.7 tok/s`、`K=3` `18.67 ms / 147.9 tok/s`、`K=0` vs `K=3` **128/128 token 逐位一致**，详见 [sm86.md](sm86.md) §3）。
 4. **M4 — ViT 共享迁移、Rust Codec 全栈与 Recipe 接入（已完成）**：
-   - `vision_encoder`（`edgeng_qwen_vision`）与 Rust `tokenizer`/`stream_parser`/`image_processor` 已迁至 `packages/models/qwen3_5/` 并由 `qwen4_moe` 单向 import；
-   - 顶层 `Cargo.toml` 默认同时启用 `model-qwen4-moe` 与 `model-qwen3-5`，通过 `ctest`（12/12）与 `cargo test --workspace`（21/21），并补齐 `recipes/qwen3_5/2x_rtx3080_20g_sm86/`（`plan.json`、`inspect.sh`、`serve.sh`、`bench.sh`、`README.md`）。
+   - `vision_encoder.cu` 与纯 Rust `tokenizer`/`stream_parser`/`image_processor` 已迁至 `packages/models/qwen3_5/`，由统一 `packages/models/CMakeLists.txt`（`edgeng_models`）和纯 Rust crate 依赖单向共享给 `qwen4_moe`；
+   - 顶层 `Cargo.toml` 默认自动编入全部已支持模型并仅按 SM 架构分 feature（`sm86` / `sm89` / `sm120`），通过 `ctest`（12/12）与 `cargo test --workspace`（22/22），并补齐 `recipes/qwen3_5/2x_rtx3080_20g_sm86/`（`plan.json`、`inspect.sh`、`serve.sh`、`bench.sh`、`README.md`）。

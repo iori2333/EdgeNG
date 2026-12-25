@@ -2,7 +2,7 @@
 
 本文档说明 `packages/models/qwen4_moe/rust/`（crate `edgeng-model-qwen4`）的实现（遵循 `edgeng_serve::codec::{ModelCodecPlugin, ModelCodec, StreamParser}`）。
 
-> **与 `qwen3_5` 的单向代码复用约定**（见 [qwen3_5/codec.md](../qwen3_5/codec.md)）：Qwen 家族共享的 BPE Tokenizer（`tokenizer.rs`）、`<think>` + XML `<tool_call>` 流式解析器（`stream_parser.rs`）与图像预处理（`image_processor.rs`）唯一真实实现归属 `packages/models/qwen3_5/rust/`（`edgeng-model-qwen3_5`，默认关闭 `native` feature，不触发 C++ 编译）。`edgeng-model-qwen4` 直接从其 import 上述公共模块，本包仅维护 Qwen4 专属的 `chat_encoder.rs`、`memory_plan.rs` 与 `codec.rs`。
+> **与 `qwen3_5` 的单向代码复用约定**（见 [qwen3_5/codec.md](../qwen3_5/codec.md)）：Qwen 家族共享的 BPE Tokenizer（`tokenizer.rs`）、`<think>` + XML `<tool_call>` 流式解析器（`stream_parser.rs`）与图像预处理（`image_processor.rs`）唯一真实实现归属纯 Rust crate `packages/models/qwen3_5/rust/`（`edgeng-model-qwen3_5`）。`edgeng-model-qwen4` 直接从其 import 上述公共模块，本包仅维护 Qwen4 专属的 `chat_encoder.rs`、`memory_plan.rs` 与 `codec.rs`。
 
 ---
 
@@ -98,7 +98,7 @@ int a = 1;
 2. **占位展开与 `image_hash` 隔离**：
    - 单图产出 `N_vis = (H_p // 2) * (W_p // 2)` 个视觉 token，在 prompt 中展开为 `<|vision_start|>(248053)` + `N_vis × <|image_pad|>(248056)` + `<|vision_end|>(248054)`。
    - 计算预处理像素的 64-bit `image_hash` 写入 `OwnedImageInput`：
-     - C++ `QwenVisionEncoder`（`edgeng_qwen_vision`，与 `packages/models/qwen3_5/` 共用）按 `image_hash` 缓存 ViT 输出，相同图像在多轮请求中跳过 ViT 重算；
+     - C++ `QwenVisionEncoder`（`qwen3_5/src/vision_encoder.cu`，由统一 `edgeng_models` 共享编译）按 `image_hash` 缓存 ViT 输出，相同图像在多轮请求中跳过 ViT 重算；
      - C++ `Qwen4PrefixCache` 将 `(image_hash, token_offset, num_tokens)` 纳入页哈希与匹配校验，避免不同图像在同一 `<|image_pad|>` 位置发生缓存碰撞。
 3. **3D MRoPE 与 Decode/MTP 复用**：
    - Prefill 阶段按 `mrope_section = [11, 11, 10]` 为文本生成 `(p, p, p)`、为图像生成 `(t, h+r, w+c)`，并记录偏移量 `mrope_pos_delta = max_pos + 1 - prompt_len`。

@@ -35,7 +35,7 @@ EdgeNG 是面向消费级 GPU 的 C++20 + CUDA + Rust LLM 推理引擎，运行�
                                        | SPI (IServingBackend / IModelRunner / ICommunicator)
 +---------------------------------------------------------------------------------+
 | L3: Model Packages (packages/models/<model>/)                                   |
-|  - C++ model backend (`libedgeng_model_<model>.so`, dlopen or static register)  |
+|  - Unified C++ models target (`edgeng_models`, auto-discovers all models)       |
 |  - Arch- & quant-agnostic templated engine (`Qwen4EngineImpl<KernelsT, Qwen4T>`)|
 |  - Model-specific SM backends (`src/arch/<sm>/` + `Sm<N>Qwen4Backend final`)    |
 |  - Rust codec crate (`rust/`, tokenizer, chat template, tool parser, CLI opts)  |
@@ -77,8 +77,8 @@ EdgeNG 采用多包 workspace（CMake + Cargo）与单向 SPI 依赖反转：
 ```
 
 包边界约束如下：
-1. **单向依赖与可定制单二进制装配**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `bin/edgeng.rs` 作为统一构建入口，通过 Cargo features 自由组合模型（默认同时启用 `model-qwen4-moe` 与 `model-qwen3-5`，均可按需单编）、消费级 GPU SM 架构（`sm86` / `sm89` / `sm120`，支持多架构 fatbin）和通信后端（如 `comm-pcie-dual`），由各层 `build.rs` 驱动 CMake + Ninja 静态编译 `.a` 并链接为单一自包含 `target/release/edgeng` 二进制（运行时零 `libedgeng_*.so` 依赖）。
-2. **模型内聚与同族单向复用**：单个模型包同时包含 C++ 推理后端、该模型专属的 SM 特化算子（可选 `src/arch/<sm>/`）与对应的 Rust Codec crate（`packages/models/<model>/rust/`，包含 tokenizer、chat template、tool call 解析、多模态预处理、模型专属 CLI 参数及内存估算器），新增模型无需修改 L1/L2。同一模型家族内（如 `qwen4_moe → qwen3_5`）允许建立**单向依赖**复用共享 ViT 与纯 Rust Codec 模块：C++ 公共组件以独立无 `+whole-archive` 静态库 target 提供，Rust 公共模块所在 crate 默认关闭原生 C++ feature（`native`），确保单模型构建零多余编译、双模型同编进单二进制时零重复符号。
+1. **单向依赖与按架构装配单二进制**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `build.rs` + `bin/edgeng.rs` 作为统一构建入口，默认自动编入全部已支持模型，仅通过 Cargo features 选择目标消费级 GPU SM 架构（`sm86` / `sm89` / `sm120`，支持多架构 fatbin），由 `edgeng-core-ffi` 与顶层 `build.rs` 驱动 CMake + Ninja 静态编译 `libedgeng_core.a`、`libedgeng_models.a`、`libedgeng_kernels.a` 与 `libedgeng_comm_*.a` 并链接为单一自包含 `target/release/edgeng` 二进制（运行时零 `libedgeng_*.so` 依赖）。
+2. **模型内聚与同族单向复用**：每个模型子目录同时包含 C++ 推理实现、可选 SM 特化算子（`src/arch/<sm>/`）与纯 Rust Codec crate（`packages/models/<model>/rust/`，无 `build.rs`），新增模型无需修改 L1/L2 或 CMake 列表。单一 `packages/models/CMakeLists.txt` 通过 `file(GLOB ... CONFIGURE_DEPENDS)` 自动发现全部模型子目录并编入统一的 `edgeng_models` 目标，同族共享源码（如 `qwen3_5/src/vision_encoder.cu`）天然只编一次、零重复符号；纯 Rust Codec crate 之间（如 `qwen4_moe → qwen3_5`）直接单向 import。
 3. **编译隔离**：`packages/kernels/` 与 `packages/models/<model>/` 在各自包内维护公开 `include/` 与 `src/{common,arch/<sm>}/` 分层，不污染 `packages/core/`；修改算子实现不触发 `core` 或 `serve` 重编。
 
 ### 2.1 L3（模型）与 L4（架构算子）解耦规范
@@ -95,7 +95,7 @@ EdgeNG 采用多包 workspace（CMake + Cargo）与单向 SPI 依赖反转：
 
 **编译期去虚化分发与多架构共存约定**：
 1. **模块化能力基类 + `override` + `final` + 轻量 `Traits` `concept`（无算子级函数指针与大 concept 重复声明）**：`packages/kernels/` 与 `packages/models/<model>/` 使用轻量 `KernelTraits` / `<Model>Traits` `concept` 约束关联类型与编译期元数据（`static constexpr arch_name()/sm_arch()` 直接由基类从 `TraitsT` 给出，无需 `override`），各算子族拆分为精简独立的能力基类（`LinearOpsBase` / `Nvfp4LinearOpsBase` / `Nvfp4MoeOpsBase` / `GdnOpsBase` / `PagedAttnOpsBase` / `Qwen4BackendBase`），具体 SM 后端类以 `override` 实现并标记 `final`。`dispatch_arch` / `dispatch_*_arch` 直接将具体 `final` 类对象传入泛型 lambda，编译器在单态化阶段彻底去虚化为直接函数调用——**零虚表开销、零函数指针表、零 `void*` 擦除**。模型对外非模板句柄（如 `Qwen35Engine`、`Qwen4DualGpuEngine`）仅在 `init()` 期派发一次构造具体后端实例。
-2. **多文件并行编译与单库内按 `arch/<sm>` 隔离 `CUDA_ARCHITECTURES`**：模型侧大型 `.cu` 源文件通过底部显式模板实例化宏（`EDGENG_FOR_EACH_QWEN4_ARCH`）按已启用 SM 编译（单 SM 预设如 `p0-sm86` 仅实例化一次，零编译膨胀）；`packages/kernels/CMakeLists.txt` 与 `packages/models/<model>/CMakeLists.txt` 内部将每个 `src/arch/<sm>/` 编译为独立 OBJECT 目标并仅传入兼容的 SM 子集，最终打包为单一 `edgeng::kernels` / `edgeng::model_<model>` 库。
+2. **多文件并行编译与单库内按 `arch/<sm>` 隔离 `CUDA_ARCHITECTURES`**：模型侧大型 `.cu` 源文件通过底部显式模板实例化宏（`EDGENG_FOR_EACH_QWEN4_ARCH`）按已启用 SM 编译（单 SM 预设如 `p0-sm86` 仅实例化一次，零编译膨胀）；`packages/kernels/CMakeLists.txt` 与 `packages/models/CMakeLists.txt` 内部将每个 `src/arch/<sm>/` 编译为独立 OBJECT 目标并仅传入兼容的 SM 子集，最终分别打包为单一 `edgeng::kernels` 与 `edgeng::models` 库。若某模型存在硬性架构限制，可在模型目录放置 `<model>/arch.cmake` 声明 `EDGENG_MODEL_ARCHS_<model>`：目标架构交集为空时 CMake 自动跳过该模型，多架构 fatbin 下为真子集时自动按子集 `CUDA_ARCHITECTURES` 编译；同时模型派发入口使用 C++20 `if constexpr` 守卫（缺失对应 SM 后端时跳过实例化并在运行期返回清晰错误），`edgeng --version` 与 `edgeng serve` 动态依据 `ServingBackendRegistry::list_backends()` 感知实际已编译后端。
 3. **跨卡小包同步统一归口 `packages/comm/`**：TP 词表 Top-K 候选包交换等跨卡同步原语统一收口至 `ICommunicator::all_gather_small()`，不在模型层私自维护重复的 P2P/Host-SHM `release/acquire` 同步代码。
 
 ---
@@ -149,16 +149,16 @@ edgeng/
     │   │   ├── common/                      # 跨全 SM 基础设施（arch_info.cpp）与通用 BF16 采样（sampling.cu）
     │   │   └── arch/<sm>/                   # 各 SM `final` 后端实现（sm86 INT8；规划 sm89 FP8 / sm120 FP4）
     │   ├── tests/ & benchmarks/
-    └── models/
-        ├── qwen3_5/                         # [L3] Qwen3.5 Dense 后端、Qwen 家族共享 27L ViT 与 Rust Codec 基础模块
-        │   ├── vision.cmake                 # 独立静态库 target `edgeng_qwen_vision`（供 qwen3_5 与 qwen4_moe 共用）
+    └── models/                              # [L3] 单一 CMakeLists.txt 自动发现全部模型并聚合为 `edgeng_models`
+        ├── CMakeLists.txt                   # 自动发现模型目录 + GLOB + 按 SM 过滤 OBJECT 库
+        ├── qwen3_5/                         # Qwen3.5 Dense、Qwen 家族共享 27L ViT 与公共纯 Rust Codec 模块
         │   ├── include/ & src/              # 架构无关模板引擎、并行规划、Prefix Cache、vision_encoder.cu
-        │   ├── rust/                        # `edgeng-model-qwen3_5`（唯一 tokenizer/stream_parser/image_processor，native feature 隔离 C++）
+        │   ├── rust/                        # `edgeng-model-qwen3_5`（纯 Rust，唯一 tokenizer/stream_parser/image_processor）
         │   └── tests/ & benchmarks/
-        └── qwen4_moe/                       # [L3] Qwen4-MoE C++ 后端与 Rust Codec crate（单向复用 qwen3_5 ViT 与公共 Codec）
+        └── qwen4_moe/                       # Qwen4-MoE（单向复用 qwen3_5 ViT 源文件与公共纯 Rust Codec）
             ├── include/ & src/              # 架构与量化格式无关的模板引擎、并行规划、Prefix Cache、qwen4_ops.cu
             ├── src/arch/<sm>/               # 模型专属 SM `final` 后端实现（如 sm86/，继承 Qwen4BackendBase）
-            ├── rust/                        # `edgeng-model-qwen4`（import qwen3_5 公共模块，保留 Qwen4 模板与内存估算）
+            ├── rust/                        # `edgeng-model-qwen4`（纯 Rust，import qwen3_5 公共模块）
             └── tests/ & benchmarks/
 ```
 
@@ -174,7 +174,7 @@ edgeng/
 ### 模型专项文档（`docs/<model>/`）
 - `docs/qwen3_5/`
   1. [qwen3_5/architecture.md](qwen3_5/architecture.md) — Qwen3.5 Dense（`RadixArk/Qwen3.8-27B-NVFP4`）结构与混合精度布局、TP2 并行方案、统一物理页池 Prefix Cache、内置 1L MTP、L4 算子扩展与 Qwen 家族单向共享约定。
-  2. [qwen3_5/codec.md](qwen3_5/codec.md) — Qwen 家族共享双格式 BPE Tokenizer（`tokenizer.json` / `tiktoken.model`）、Qwen3.5 模板编码、XML `<tool_call>` 流式解析器、图像预处理及 `native` feature 隔离约定。
+  2. [qwen3_5/codec.md](qwen3_5/codec.md) — Qwen 家族共享双格式 BPE Tokenizer（`tokenizer.json` / `tiktoken.model`）、Qwen3.5 模板编码、XML `<tool_call>` 流式解析器、图像预处理及纯 Rust crate 单向复用约定。
   3. [qwen3_5/sm86.md](qwen3_5/sm86.md) — `qwen3_5` 在 `sm_86`（`2 × RTX 3080 20GB`）上的 Dense NVFP4 / FP8→W8A8 / Dense GQA Paged Attention 算子方案，以及四轮 `ncu`/`nsys` Roofline 调优与双卡端到端实测数据。
 - `docs/qwen4_moe/`
   1. [qwen4_moe/architecture.md](qwen4_moe/architecture.md) — Qwen4-35B-A3B-NVFP4 模块维度、Plan-B（TP2+EP2）切分与显存模型、Host RAM PLE 异步查表、30 层 GDN 的 MTP 回滚与双层 GPU+Host prefix cache、双阶段 KV 预算计算及 `--qwen4-*` 插件选项。

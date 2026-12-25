@@ -1,6 +1,6 @@
 # Qwen3.5 Codec 插件：Tokenizer、模板编码、流式解析与多模态预处理
 
-本文档说明 `packages/models/qwen3_5/rust/`（crate `edgeng-model-qwen3_5`）的设计与实现（遵循 `edgeng_serve::codec::{ModelCodecPlugin, ModelCodec, StreamParser}`）。同时，该 crate 的纯 Rust 公共模块（`tokenizer`、`stream_parser`、`image_processor`）作为 Qwen 家族唯一维护源，供 `edgeng-model-qwen4` 以 `default-features = false` 单向复用。
+本文档说明 `packages/models/qwen3_5/rust/`（纯 Rust crate `edgeng-model-qwen3_5`）的设计与实现（遵循 `edgeng_serve::codec::{ModelCodecPlugin, ModelCodec, StreamParser}`）。同时，该 crate 的纯 Rust 公共模块（`tokenizer`、`stream_parser`、`image_processor`）作为 Qwen 家族唯一维护源，供 `edgeng-model-qwen4` 直接单向复用。
 
 ---
 
@@ -60,18 +60,7 @@
 
 ---
 
-## 4. Cargo Feature 隔离与 `qwen4_moe` 复用方式
+## 4. 纯 Rust Crate 边界与 `qwen4_moe` 复用方式
 
-```toml
-# packages/models/qwen3_5/rust/Cargo.toml
-[features]
-default = []            # 默认仅作纯 Rust 库被其他 Qwen 家族 crate 引用，不触发 CMake/CUDA 编译
-native = []             # 由根 Cargo.toml 的 `model-qwen3-5` 开启，编译并静态注册 C++ qwen3_5 后端
-sm86 = []
-sm89 = []
-sm120 = []
-comm-pcie-dual = []
-```
-
-- `edgeng-model-qwen4` 依赖 `edgeng-model-qwen3_5 = { path = "../../qwen3_5/rust", default-features = false }`，直接 `pub use` / `use` 其 `tokenizer`、`stream_parser`、`image_processor` 模块；
-- 仅构建 `--features model-qwen4-moe` 时，`qwen3_5/rust/build.rs` 检测到未开启 `CARGO_FEATURE_NATIVE` 即直接返回，零 C++ 重编、零 `qwen3_5` 符号注入。
+- `edgeng-model-qwen3_5` 与 `edgeng-model-qwen4` 均为**纯 Rust Codec crate**（无各自 `build.rs`），所有已支持模型的 C++/CUDA 后端均由顶层 [build.rs](../../build.rs) 按根 `Cargo.toml` 的 SM 架构 feature（`sm86` / `sm89` / `sm120`）一次性通过 `packages/models/CMakeLists.txt` 自动发现并编译为统一 `libedgeng_models.a`；
+- `edgeng-model-qwen4` 直接依赖 `edgeng-model-qwen3_5 = { path = "../../qwen3_5/rust" }` 并 `pub use` / `use` 其 `tokenizer`、`stream_parser`、`image_processor` 模块。

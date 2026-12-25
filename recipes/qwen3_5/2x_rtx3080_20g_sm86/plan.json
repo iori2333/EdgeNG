@@ -1,0 +1,12 @@
+{
+  "devices": [0, 1],
+  "components": {
+    "embed": { "mode": "host_uva" },
+    "vision": { "mode": "pp", "stages": [[0], [1]], "stage_layers": [14, 13] },
+    "linear_attn": { "mode": "tp", "size": 2 },
+    "full_attn": { "mode": "tp", "size": 2 },
+    "mlp": { "mode": "tp", "size": 2 },
+    "lm_head": { "mode": "tp", "size": 2 },
+    "mtp": { "mode": "tp", "size": 2 }
+  }
+}

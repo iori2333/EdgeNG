@@ -151,6 +151,8 @@ Measured on `2 x RTX 3080 20GB` (`MAX_VRAM=18G`, `MAX_BATCH_SIZE=4`, `ENABLE_WAR
 | DFlash2 online multi-turn code (`cached=878`, `C=1`) | `avg_decode_tps=533.4 tok/s` (`draft_acc=61.1%`) |
 | DFlash2 `4.2K` wrapped window (`>2048`) cold / prefix hit | `AL=4.31` (`469.5 tok/s`) / `cached=4,096`, `AL=3.91` (`423.4 tok/s`) |
 | 8K Prefix Tier-2 HostHit #1 / #2 (+256 suffix, DFlash2) | `47.6-50.0 ms` (`restore=0.20-0.36 ms`) |
-| Built-in 1L MTP (`DRAFT_MODEL_DIR=0`) `WarmPrefix C=1 / C=2 / C=4` | E2E `252.0 / 414.1 / 584.3 tok/s` (`pure decode C=4: 752.5 tok/s`) |
+| Built-in 1L MTP (`DRAFT_MODEL_DIR=0`) offline `B=1 K=0 / K=3` & `B=2 K=2 / B=4 K=1` (`4K` ctx) | `5.70 ms` (`175.6 tok/s`) / `8.42 ms` (`302.8 tok/s`); `8.60 ms` (`488.6 tok/s`) / `9.30 ms` (`752.5 tok/s` agg) |
+| Built-in 1L MTP (`DRAFT_MODEL_DIR=0`) `WarmPrefix C=1 / C=2 / C=4` (`~6.3K` in, `128` out) | E2E `252.0 / 414.1 / 584.3 tok/s` (`C=1` TTFT `38.2 ms`, multi-turn `294–335 tok/s`) |
+| Offline 16K cold prefill / Tier-2 HostHit (+256 suffix) | `2,521 ms` (`~6.6K tok/s`) / `54.6–56.4 ms` |
 | Startup warmup (`512`-tok prefill + `B=1` graphs + ViT) | `251.0 ms` (`+34 MiB/GPU`, first `64x64` PNG TTFT `48.8 ms`) |
 | Concurrent 9.7K cold prefill during active decode (`R1`) | `R1` ITL `p50=8.2 ms`, `p95=81.3 ms`, `max_ITL=83.0 ms` |

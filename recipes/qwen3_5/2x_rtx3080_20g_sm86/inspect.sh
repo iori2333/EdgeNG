@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
+
+if [[ -z "${EDGENG_BIN:-}" ]]; then
+  for cand in \
+    "${REPO_ROOT}/target/release/edgeng" \
+    "${REPO_ROOT}/target/debug/edgeng"; do
+    if [[ -x "${cand}" ]]; then
+      EDGENG_BIN="${cand}"
+      break
+    fi
+  done
+fi
+if [[ -z "${EDGENG_BIN:-}" || ! -x "${EDGENG_BIN}" ]]; then
+  if command -v edgeng >/dev/null 2>&1; then
+    EDGENG_BIN="$(command -v edgeng)"
+  else
+    echo "error: edgeng executable not found (checked target/release/edgeng, target/debug/edgeng, and PATH; build with 'cargo build --release')" >&2
+    exit 1
+  fi
+fi
+
+MODEL_DIR="${MODEL_DIR:-RadixArk/Qwen3.8-27B-NVFP4}"
+
+DEVICES="${DEVICES:-0,1}"
+PARALLEL_PLAN="${PARALLEL_PLAN:-${SCRIPT_DIR}/plan.json}"
+case "${PARALLEL_PLAN}" in
+  0|off|none|false|auto)
+    PARALLEL_PLAN=""
+    ;;
+esac
+MAX_VRAM="${MAX_VRAM:-18G}"
+HOST_KV_CACHE_SIZE="${HOST_KV_CACHE_SIZE:-auto}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-auto}"
+MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-4}"
+MTP_K="${MTP_K:-}"
+ENABLE_MTP="${ENABLE_MTP:-1}"
+ENABLE_VISION="${ENABLE_VISION:-1}"
+ENABLE_PREFIX_CACHE="${ENABLE_PREFIX_CACHE:-1}"
+ENABLE_CUDA_GRAPH="${ENABLE_CUDA_GRAPH:-1}"
+
+CMD=(
+  "${EDGENG_BIN}" inspect
+  --model-dir "${MODEL_DIR}"
+  --model-type qwen3_5
+  --devices "${DEVICES}"
+  --max-vram "${MAX_VRAM}"
+  --host-kv-cache-size "${HOST_KV_CACHE_SIZE}"
+  --max-seq-len "${MAX_SEQ_LEN}"
+  --max-batch-size "${MAX_BATCH_SIZE}"
+)
+
+[[ -n "${PARALLEL_PLAN}" && -f "${PARALLEL_PLAN}" ]] && CMD+=(--parallel-plan "${PARALLEL_PLAN}")
+[[ -n "${MTP_K}" ]] && CMD+=(--mtp-k "${MTP_K}")
+[[ "${ENABLE_MTP}" == "0" ]] && CMD+=(--no-mtp)
+[[ "${ENABLE_VISION}" == "0" ]] && CMD+=(--no-vision)
+[[ "${ENABLE_PREFIX_CACHE}" == "0" ]] && CMD+=(--no-prefix-cache)
+[[ "${ENABLE_CUDA_GRAPH}" == "0" ]] && CMD+=(--no-cuda-graph)
+
+exec "${CMD[@]}" "$@"

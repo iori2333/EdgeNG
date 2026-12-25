@@ -38,7 +38,7 @@
 
 1. **Reasoning Effort 与系统指令注入**：
    - 支持 `enable_thinking = true`（默认）与 `enable_thinking = false`（`ReasoningEffort::Off` 或 Anthropic `thinking.type == "disabled"`）；
-   - 开启思考时将 `CanonicalRequest.reasoning_effort` 映射为模板 3 档：`xhigh`（默认，对应 `Max` / `High`）、`medium`（对应 `Medium`）、`low`（对应 `Low`）：
+   - 开启思考时将 `CanonicalRequest.reasoning_effort` 映射为模板 3 档：`xhigh`（默认，对应 `XHigh` / `max` 或未指定）、`medium`（对应 `High` / `Medium`）、`low`（对应 `Low`）：
      - `xhigh`：在 `system` 块首部注入模板定义的 `Reasoning effort is set to xhigh...` 指令；
      - `low`：在 `system` 块首部注入 `Reasoning effort is set to low...` 指令；
      - `medium`：不注入额外 effort 系统指令；

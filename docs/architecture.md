@@ -77,7 +77,7 @@ EdgeNG 采用多包 workspace（CMake + Cargo）与单向 SPI 依赖反转：
 ```
 
 包边界约束如下：
-1. **单向依赖与可定制单二进制装配**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `bin/edgeng.rs` 作为统一构建入口，通过 Cargo features 自由组合模型（如 `model-qwen4-moe`）、消费级 GPU SM 架构（`sm86` / `sm89` / `sm120`，支持多架构 fatbin）和通信后端（如 `comm-pcie-dual`），由各层 `build.rs` 驱动 CMake + Ninja 静态编译 `.a` 并链接为单一自包含 `target/release/edgeng` 二进制（运行时零 `libedgeng_*.so` 依赖）。
+1. **单向依赖与可定制单二进制装配**：`packages/core/` 与 `packages/serve/` 不直接依赖任何模型专有逻辑、硬件架构代码或通信后端；交互限定在 SPI（`IServingBackend`、`IModelRunner`、`ICommunicator`、`ModelCodecPlugin`、`ModelCodec`）与 `model_options` 字符串键值表内。顶层 `Cargo.toml` + `bin/edgeng.rs` 作为统一构建入口，通过 Cargo features 自由组合模型（默认同时启用 `model-qwen4-moe` 与 `model-qwen3-5`，均可按需单编）、消费级 GPU SM 架构（`sm86` / `sm89` / `sm120`，支持多架构 fatbin）和通信后端（如 `comm-pcie-dual`），由各层 `build.rs` 驱动 CMake + Ninja 静态编译 `.a` 并链接为单一自包含 `target/release/edgeng` 二进制（运行时零 `libedgeng_*.so` 依赖）。
 2. **模型内聚与同族单向复用**：单个模型包同时包含 C++ 推理后端、该模型专属的 SM 特化算子（可选 `src/arch/<sm>/`）与对应的 Rust Codec crate（`packages/models/<model>/rust/`，包含 tokenizer、chat template、tool call 解析、多模态预处理、模型专属 CLI 参数及内存估算器），新增模型无需修改 L1/L2。同一模型家族内（如 `qwen4_moe → qwen3_5`）允许建立**单向依赖**复用共享 ViT 与纯 Rust Codec 模块：C++ 公共组件以独立无 `+whole-archive` 静态库 target 提供，Rust 公共模块所在 crate 默认关闭原生 C++ feature（`native`），确保单模型构建零多余编译、双模型同编进单二进制时零重复符号。
 3. **编译隔离**：`packages/kernels/` 与 `packages/models/<model>/` 在各自包内维护公开 `include/` 与 `src/{common,arch/<sm>}/` 分层，不污染 `packages/core/`；修改算子实现不触发 `core` 或 `serve` 重编。
 
@@ -175,7 +175,7 @@ edgeng/
 - `docs/qwen3_5/`
   1. [qwen3_5/architecture.md](qwen3_5/architecture.md) — Qwen3.5 Dense（`RadixArk/Qwen3.8-27B-NVFP4`）结构与混合精度布局、TP2 并行方案、统一物理页池 Prefix Cache、内置 1L MTP、L4 算子扩展与 Qwen 家族单向共享约定。
   2. [qwen3_5/codec.md](qwen3_5/codec.md) — Qwen 家族共享双格式 BPE Tokenizer（`tokenizer.json` / `tiktoken.model`）、Qwen3.5 模板编码、XML `<tool_call>` 流式解析器、图像预处理及 `native` feature 隔离约定。
-  3. [qwen3_5/sm86.md](qwen3_5/sm86.md) — `qwen3_5` 在 `sm_86`（`2 × RTX 3080 20GB`）上的 Dense NVFP4 / FP8→W8A8 / Dense GQA Paged Attention 算子方案与理论 Roofline 目标。
+  3. [qwen3_5/sm86.md](qwen3_5/sm86.md) — `qwen3_5` 在 `sm_86`（`2 × RTX 3080 20GB`）上的 Dense NVFP4 / FP8→W8A8 / Dense GQA Paged Attention 算子方案，以及四轮 `ncu`/`nsys` Roofline 调优与双卡端到端实测数据。
 - `docs/qwen4_moe/`
   1. [qwen4_moe/architecture.md](qwen4_moe/architecture.md) — Qwen4-35B-A3B-NVFP4 模块维度、Plan-B（TP2+EP2）切分与显存模型、Host RAM PLE 异步查表、30 层 GDN 的 MTP 回滚与双层 GPU+Host prefix cache、双阶段 KV 预算计算及 `--qwen4-*` 插件选项。
   2. [qwen4_moe/codec.md](qwen4_moe/codec.md) — Qwen4 模板编码器及从 `edgeng-model-qwen3_5` 单向复用的特殊 token 表、流式解析器与图像预处理协同。

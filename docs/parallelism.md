@@ -83,7 +83,7 @@
 
 关键不变式：
 1. **热路径零动态分发**：`runner` 中对 `desc.attn_comm != nullptr` 或 `desc.moe_out_op` 的判断仅在 CUDA Graph 捕获阶段执行一次；捕获后的 `cudaGraphExec_t` 节点序列与硬编码专化路径完全一致，运行时开销为 `0`。
-2. **单一真相源**：权重加载器、视觉编码器、显存预算规划器以及 Python 侧 `edgeng inspect` 均基于同一套 `RankShardDesc` 切分规则计算每卡参数量与 KV 预算，避免多处公式漂移。
+2. **单一真相源**：权重加载器、视觉编码器、显存预算规划器以及 Rust 侧 `edgeng inspect` 均基于同一套 `RankShardDesc` 切分规则计算每卡参数量与 KV 预算，避免多处公式漂移。
 3. **Fail-Fast 校验**：若用户请求的组合超出当前算子或模型约束（如 `num_kv_heads % attn_tp != 0`，或某算子尚未实现指定组合），在 `init()` 阶段明确报错并给出可行建议。
 
 ---

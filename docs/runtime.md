@@ -14,7 +14,7 @@
   - 当 `enable_warmup == true`（默认）时，`AsyncServingEngine::start()` 在 `init()` 成功后、暴露 `/health` 前调用 `backend_->warmup()`，且预热完成后须清空槽位与临时页、不向 prefix cache 或 `ServingMetrics` 写入记录。
   - 支持编译期注册和运行期 `dlopen("libedgeng_model_<type>.so")` 动态加载。
 - **`IModelRunner` & `ModelFactoryRegistry`**（`spi/model_runner.h`）：定义显存估算、权重绑定与单步前向接口。
-- **`ICommunicator` & `CommFactoryRegistry`**（`spi/comm.h`）：抽象多卡通信后端（如 `pcie_dual`），要求集合通信使用固定地址的设备端序列号以兼容 CUDA Graph replay，并提供 `all_gather_small()` 小包交换原语以统一承载 TP 词表 Top-K 候选包交换。面向多组件异构并行（`DeviceMesh` / `CommGroup` / `ParallelPlan`）的 SPI 演进设计见 [parallelism.md](parallelism.md)。
+- **`ICommunicator` & `CommFactoryRegistry`**（`spi/comm.h`）：抽象多卡通信后端（如 `pcie_dual`），要求集合通信使用固定地址的设备端序列号以兼容 CUDA Graph replay；除 `all_reduce_sum` / `all_reduce_add` 外，还提供架构无关的 `all_reduce_add_rmsnorm_quant()` 四合一融合入口（不支持形状时通过 `fused_executed = false` 无损回退）以及 `all_gather_small()` 小包交换原语（统一承载 TP 词表 Top-K 候选包交换）。面向多组件异构并行（`DeviceMesh` / `CommGroup` / `ParallelPlan`）的 SPI 演进设计见 [parallelism.md](parallelism.md)。
 - **L3/L4 算子编译期分发边界（独立于 `packages/core/`）**：为保持 `packages/core/` 仅承载稳定运行时契约且不因算子演进而触发 `core` / `serve` 重编，跨模型算子以“轻量 `KernelTraits` `concept` + 模块化能力基类（`LinearOpsBase` / `Nvfp4LinearOpsBase` / `Nvfp4MoeOpsBase` / `GdnOpsBase` / `PagedAttnOpsBase`）+ `override`/`final` 后端类”统一内聚于 `packages/kernels/`（`include/` + `src/{common,arch/<sm>}/`），模型专属 SM `final` 后端位于 `packages/models/<model>/src/arch/<sm>/`（见 [architecture.md](architecture.md) §2.1）。
 
 ---
@@ -87,7 +87,7 @@ Tier 2 (Pinned Host RAM KV Pool):
 - **1-Master + N-Worker**：
   - `AsyncServingEngine` 运行独立后台线程，处理请求入队校验、槽位分配（`acquire_slot` / `release_slot`）、prefill、continuous batching decode 以及客户端取消（`cancel`）。
   - `WorkerGroup` 为每张 GPU 维护 1 个常驻线程与非阻塞 `cudaStream_t`，采用 Dekker 原子短时自旋后回退条件变量（hybrid spin-before-sleep）同步，活跃解码期消除 OS futex 唤醒抖动，空闲期 CPU 占用回落至 0%。
-  - 后台线程向事件队列写入 `TokenEvent` 后通过 Linux `eventfd` 通知 Python AsyncIO，C++ 执行路径不获取 Python GIL。
+  - 后台线程向事件队列写入 `TokenEvent` 后通过 Linux `eventfd` 唤醒 Rust Tokio（`AsyncFd<OwnedFd>`）事件循环，前后端零 Python 运行时、零 GIL 与零轮询开销。
 
 ### 4.2 Continuous Batching、分块 Prefill 穿插与自适应 MTP
 - **Continuous Batching（`B = 1 .. max_batch_size`）**：调度器将就绪槽位合并传入 `IServingBackend::step_batch()`，在批维共享稠密线性层、MoE、卡间 all-reduce 与 LM head 的权重读取。

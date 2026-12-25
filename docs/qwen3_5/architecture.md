@@ -2,7 +2,7 @@
 
 本文档说明 `packages/models/qwen3_5/` 中架构无关的模型实现设计，涵盖权重维度与混合精度放置、TP2 并行拓扑、统一物理页池 Prefix Cache、内置 1 层 MTP、双阶段 KV Pool 内存预算、L4 跨模型算子扩展，以及作为 Qwen 家族共用组件（27L ViT 与 Rust Codec 基础模块）唯一实现源的单向共享约定。
 
-> `sm_86`（RTX 3080 20GB）相关的算子实现方案与理论 Roofline 目标见 [sm86.md](sm86.md)；Tokenizer、模板编码、流式解析与图像预处理见 [codec.md](codec.md)。
+> `sm_86`（RTX 3080 20GB）相关的算子实现、`ncu`/`nsys` Roofline 调优与双卡端到端实测数据见 [sm86.md](sm86.md)；Tokenizer、模板编码、流式解析与图像预处理见 [codec.md](codec.md)。
 
 ---
 
@@ -41,9 +41,9 @@
 
 单层前向（每层 2 次小包 AllReduce，64 层共 128 次，单次 `B=1, W=4` 载荷 `4 × 5120 × 2B = 40 KB`）：
 1. **GDN 层（48 层）**：
-   `rmsnorm_quant(offset=1.0)` → 融合 `[qkv, z, a, b]` 线性投影（FP8→架构量化线性权重 + BF16 `a/b` 并入同一投影或单独小投影）→ `gdn_conv_l2norm_gates` → `gdn_recurrence`（Prefill 走 Chunk-32 WY Tensor Core，Verify 走只读状态推进）→ `gdn_rmsnorm_gated_quant(SiLU, offset=0.0)` → `out_proj` → `all_reduce_bf16` + residual add → `post_attention_layernorm_quant(offset=1.0)` → `launch_nvfp4_gate_up_swiglu_quant` → `launch_nvfp4_linear(down_proj)` → `all_reduce_bf16` + residual add。
+   `rmsnorm_quant(offset=1.0)` → 融合 `[qkv, z, a, b]` 线性投影（FP8→架构量化线性权重 + BF16 `a/b` 并入同一 `qkvzab_proj`）→ `gdn_conv_l2norm_gates` → `gdn_recurrence`（Prefill 走 Chunk-32 WY Tensor Core，Verify 走只读状态推进）→ `gdn_rmsnorm_gated_quant(SiLU, offset=0.0)` → `out_proj` → `all_reduce_add_rmsnorm_quant(post_attn_ln_w, offset=1.0)`（`M=1..2` 四合一单核，`M>=3` 回退 `all_reduce_add` + `rmsnorm_quant`）→ `launch_nvfp4_swiglu_mlp`（`M=1..4` 走 `blk16` 块内量化融合双核，零 `quantize_act`；`M>=5` 走 `gate_up_swiglu_quant` + `down_proj`）→ `all_reduce_add_rmsnorm_quant(next_input_ln_w, offset=1.0)`。
 2. **Full Attention 层（16 层）**：
-   `rmsnorm_quant(offset=1.0)` → 融合 `[q, gate, k, v]` 线性投影 → `paged_attn_write_kv_rope`（`q_norm`/`k_norm` `1+w` + 25% 交错 MRoPE + INT8 KV 写回）→ `paged_attn_forward`（Dense GQA + sigmoid output gate + 量化输出）→ `o_proj` → `all_reduce_bf16` + residual add → Dense NVFP4 MLP（同上）。
+   融合 `[q, gate, k, v]` 线性投影 → `paged_attn_write_kv_rope`（`q_norm`/`k_norm` `1+w` + 25% 交错 MRoPE + INT8 KV 写回）→ `paged_attn_forward`（Dense GQA + sigmoid output gate + 量化输出）→ `o_proj` → `all_reduce_add_rmsnorm_quant(post_attn_ln_w, offset=1.0)` → Dense NVFP4 MLP（同上）。
 
 ---
 
@@ -69,17 +69,14 @@
 `Qwen35Engine::init()` 与 Rust `Qwen35ModelPlugin::estimate_memory_plan()`（供 `edgeng inspect` 使用）共享同一两阶段估算公式：
 
 - **Phase 1 固定占用（以 `RadixArk/Qwen3.8-27B-NVFP4` @ TP2 为例）**：
-  - 权重 Arena（含 64L NVFP4 MLP `4.48 GiB` + 64L GDN/Attn W8A8 `3.38 GiB` + NVFP4 `lm_head` `0.33 GiB` + 1L W8A8 MTP `0.20 GiB` + norms）：`~8.40 GiB/GPU`（含对齐余量估算 `~8.60 GiB/GPU`）；
-  - PP2 ViT（`14+13`）：`~0.44 GiB/GPU`；
-  - Fixed Scratch（激活、Verify buffer、AllReduce staging、Split-K 缓冲）：`~0.45 GiB/GPU`；
-  - CUDA Graph / 运行期余量：`512 MiB`（开启 Graph）/ `192 MiB`（关闭）。
-  - **Phase 1 合计**：约 **`~9.85 GiB/GPU`**。
+  - 权重 Arena（含 64L NVFP4 MLP + 64L GDN/Attn W8A8 + NVFP4 `lm_head` + 1L W8A8 MTP，TP2 `mtp.fc` 列切分后实测）：`8.39 GiB/GPU`（开启 PP2 ViT `14+13` 合计 `~8.83 GiB/GPU`）；
+  - Fixed Scratch（激活、Verify buffer、AllReduce staging、Split-K 缓冲）：`~167 MiB/GPU`（`B=1`）至 `~440 MiB/GPU`（`B=4`）；
+  - CUDA Graph / 运行期余量：`384–512 MiB`（开启 Graph）/ `192 MiB`（关闭）。
+  - **Phase 1 合计**：`edgeng inspect` 估算 `GPU0 = 9.96 GiB, GPU1 = 10.00 GiB`。
 - **Phase 2 统一物理 KV 池分配（`--max-vram 18G`、`max_batch_size = 4`）**：
-  - 活跃槽固定 GDN 状态（4 槽 × `~76 MiB`）：`~0.30 GiB/GPU`；
-  - GPU GDN Prefix 快照预留（如默认 4–6 槽）：`~0.30–0.44 GiB/GPU`；
-  - 剩余约 **`~7.4–7.5 GiB/GPU`** 全部预分配为统一物理 KV 页池（约 **`28,000+` 物理页 ≈ `450K tokens`**）；
+  - `edgeng inspect` 预估统一物理 KV 页池 `7.02 GiB/GPU`（`26,643` 页 / `426,288` tokens，含 4 个热 GDN 快照），实机运行池 `5.70 GiB/GPU`（`21,631` 页 / `346,096` tokens）；
   - `--max-seq-len auto` 推导结果封顶至模型原生 `max_position_embeddings = 262,144`（完整 256K 驻留显存，且可同时承载并发槽位与 GPU Prefix Cache）。
-- **Host RAM 占用**：`embed_tokens` 仅 `2.37 GiB`（无 20.5 GiB PLE 表），64 GiB 宿主机可轻松留出 `8–16 GiB` 作为 Tier-2 Host Prefix Cache。
+- **Host RAM 占用**：`embed_tokens` 仅 `2.37 GiB`（无 20.5 GiB PLE 表），Tier-2 Host KV 池默认 `auto = 2.00 GiB`（`4` 快照、`2,707` 页），可通过 `--host-kv-cache-size 8G/16G` 按需扩展。
 
 ### `qwen3_5` 专属 CLI 选项（由 `Qwen35ModelPlugin` 注册）
 | CLI 参数 | 对应 `model_options` 键 | 默认值 | 说明 |
@@ -93,8 +90,8 @@
 ## 5. 内置 1L MTP 与自适应 `K(B)` 策略
 
 `RadixArk/Qwen3.8-27B-NVFP4` 内置 1 层标准 Qwen3.5 MTP（`mtp.*`）：
-1. **输入融合**：对当前步 token embedding $e_t$ 和主模型最后一层 hidden $h_t$ 分别做 `0-centered (1+w)` RMSNorm（`mtp.pre_fc_norm_embedding`、`mtp.pre_fc_norm_hidden`），沿 hidden 维拼接为 `[2H]`（10,240 维）并经 `mtp.fc [5120, 10240]` 投影回 `H = 5120`。
-2. **单层 Transformer**：1 层标准 FullAttn（`24Q:4KV, D=256`，交错 Q+sigmoid gate，25% MRoPE，占用统一 KV 池第 17 层）+ 1 层 Dense SwiGLU MLP + `mtp.norm (1+w)`。
+1. **输入融合（TP2 列切分零拼接）**：TP2 下将 `mtp.fc [5120, 10240]` 按输入列切分（Rank 0 持有前半权重计算 `rmsnorm(e_t)`，Rank 1 持有后半权重计算 `rmsnorm(h_t)`），消除 `[2H]` 拼接/二次量化并将单卡权重读量减半（节省 `26 MiB/GPU`），末尾以四合一 `all_reduce_add_rmsnorm_quant` 直接规约并归一化进入 MTP FullAttn；单卡下保留 `[2H]` 拼接路径。
+2. **单层 Transformer**：1 层标准 FullAttn（`24Q:4KV, D=256`，交错 Q+sigmoid gate，25% MRoPE，占用统一 KV 池第 17 层；KV-only catch-up 使用零拷贝 `kv_proj` 切片跳过 Q/Gate 计算）+ 1 层 Dense SwiGLU MLP + `mtp.norm (1+w)`。
 3. **直接复用主模型 NVFP4 `lm_head`**：因主模型 `lm_head` 本身就是原生 NVFP4（TP2 仅 `0.33 GiB/GPU`），Draft 阶段与 Verify 阶段共用同一 `lm_head` 权重，**无需额外维护 INT4 Draft LMHead 副本**，同时消除草稿头与主头分布偏差、提升接受率。
 4. **自适应 $K(B)$**：27B Dense 在 `B=1` 时每步固定读 `~8.19 GiB/GPU`，verify 窗口 $W = K+1 \le 4$ 仍处于纯带宽受限区，因此默认 `B=1 -> K=3`、`B=2 -> K=2`、`B>=3 -> K=1`。
 
@@ -107,7 +104,7 @@
 | 归属层 | 新增 / 复用算子与接口 | 设计契约与跨架构演进 |
 | :--- | :--- | :--- |
 | **`packages/kernels/`** — 扩展 `LinearOpsBase<TraitsT>`（`backend.h`） | 新增 `quantize_fp8_weight_rows(const uint8_t *w_fp8_e4m3, float weight_scale, LinearWeight &dst, int32_t row_offset, int32_t chunk_n, cudaStream_t stream)` | 加载期直接消化 checkpoint 中的 `F8_E4M3` + `F32 weight_scale` 权重：`sm_86` GPU 侧直接转为 per-row INT8（1:1 显存零膨胀）；规划 `sm_89/120` 原生存储 FP8 零转换 |
-| **`packages/kernels/`** — 新增 **`Nvfp4LinearOpsBase<TraitsT>`**（`nvfp4_linear.h`） | 1. `nvfp4_linear_footprint(N, K)` & `bind_nvfp4_weight(...)`<br>2. `repack_nvfp4_weight(...)` / `repack_nvfp4_gate_up(...)`<br>3. `launch_nvfp4_linear(x_quant, out_bf16, residual_add, M, w, ws, stream)`（用于 `down_proj`、`lm_head`）<br>4. `launch_nvfp4_gate_up_swiglu_quant(x_quant, out_quant, M, w_gu, ws, stream)`（融合 `gate/up` + SwiGLU + 量化，消除 `[M, 8704]` BF16 往返） | `sm_86` 复用 `src/arch/sm86/nvfp4_unpack.cuh`（bit-exact FP4→INT8 解包 + 小 M warp-GEMV / 大 M `mma.m16n8k32`）；规划 `sm_89` 走 FP4→FP8；规划 `sm_120` 走原生硬件 NVFP4 Tensor Core（零 LUT） |
+| **`packages/kernels/`** — 新增 **`Nvfp4LinearOpsBase<TraitsT>`**（`nvfp4_linear.h`） | 1. `nvfp4_linear_footprint(N, K)` & `bind_nvfp4_weight(...)`<br>2. `repack_nvfp4_weight_rows(...)` / `repack_nvfp4_gate_up_rows(...)`<br>3. `launch_nvfp4_linear(x_quant, out_bf16, residual_add, M, w, ws, stream)`（用于 `down_proj`、`lm_head`）<br>4. `launch_nvfp4_gate_up_swiglu_quant(...)`（通用大 M 融合 `gate/up` + SwiGLU + 量化）<br>5. `launch_nvfp4_swiglu_mlp(x_quant, inter_scratch, out_bf16, M, gate_up, down, ws, stream)`（`M=1..4` 走 16-warp `blk16` 块内量化双核，彻底消除 `quantize_act` 与 `inter_bf16` 往返） | `sm_86` 复用 `src/arch/sm86/nvfp4_unpack.cuh`（bit-exact FP4→INT8 解包 + 小 M `blk16`/warp-GEMV / 大 M `mma.m16n8k16`）；规划 `sm_89` 走 FP4→FP8；规划 `sm_120` 走原生硬件 NVFP4 Tensor Core（零 LUT） |
 | **`packages/kernels/`** — 新增 **`PagedAttnOpsBase<TraitsT>`**（`paged_attn.h`） | 通用稠密 GQA Paged Attention（**无 Sparse Indexer**）：<br>1. `paged_attn_write_kv_rope(...)`（支持 `q_norm/k_norm (1+w)`、25% 交错 MRoPE、Paged KV 量化写回）<br>2. `paged_attn_prefill(...)` / `paged_attn_decode(...)`（支持 `attn_output_gate` sigmoid 门控、可选直接输出 `TraitsT::QuantAct` 省去 BF16 中转、Split-KV 并行） | `PagedKvCache` 按 SM 强类型定义（`sm_86` 为 INT8 Paged KV，规划 `sm_89/120` 可支持 FP8 KV）；后续 Llama / Qwen3 / Gemma 等稠密 GQA 模型可直接复用 |
 | **`packages/kernels/`** — 已有能力直接复用 | `GdnOpsBase<TraitsT>`（已验证支持 `H_k=8, H_v=24`, `H_v/H_k=3`, SiLU gate）+ `src/common/sampling.cu`（`tp2_local_topk` / `tp2_merge_and_mtp_sample`） | 零重复代码，编译期完全去虚化 |
 | **`packages/models/qwen3_5/src/`**（模型通用层） | `Qwen35EngineImpl<KernelsT>`（模板仅依赖 `KernelsT`，在 `init()` 期由 `dispatch_device_arch` 派发一次）、`config`、`parallel_plan`、`weight_loader`、`forward_layers`、`prefill`、`decode_step`、`prefix_cache`、`serving_backend` 以及纯 BF16 辅助核 `qwen3_5_ops.cu`（`mtp_concat_norm_quant`、`embed_lookup`、残差加等） | **无需模型专属 `src/arch/<sm>/`**（所有量化与架构特化均已收口在 L4 `packages/kernels/`）；严禁在 `qwen3_5/src/` 中出现 `Sm86` 或 `int8_t` |
@@ -129,17 +126,16 @@
 
 ---
 
-## 8. 分阶段落地路线与验收门禁
+## 8. 分阶段落地状态与验收门禁（M1–M4 已全部完成）
 
-1. **M1 — L4 通用算子扩展（`packages/kernels/`）**：
-   - 实现 `LinearOpsBase::quantize_fp8_weight_rows`、`Nvfp4LinearOpsBase`（含 fused `gate_up_swiglu_quant`）与 `PagedAttnOpsBase`（Dense GQA + sigmoid gate + 25% MRoPE + INT8 KV）的 `sm_86` 后端；
-   - 补齐 FP64/FP32 参考单测（`test_nvfp4_linear`、`test_paged_attn` 及 `test_gdn` 的 `H_k=8, H_v=24` SiLU 用例）、`compute-sanitizer memcheck` 0 errors 及 `ncu` 单算子带宽验证。
-2. **M2 — `qwen3_5` 纯文本主干端到端跑通**：
+1. **M1 — L4 通用算子扩展（`packages/kernels/`，已完成）**：
+   - 完成 `LinearOpsBase::quantize_fp8_weight_rows`、`Nvfp4LinearOpsBase`（含 `blk16` 融合 `launch_nvfp4_swiglu_mlp`）与 `PagedAttnOpsBase`（Dense GQA + sigmoid gate + 25% MRoPE + INT8 KV）的 `sm_86` 后端；
+   - `test_nvfp4_linear`、`test_paged_attn`、`test_gdn`（含 `H_k=8, H_v=24` SiLU 用例）、`compute-sanitizer memcheck`（0 errors）与 `ncu` 单算子带宽验证全部通过。
+2. **M2 — `qwen3_5` 纯文本主干端到端跑通（已完成）**：
    - 完成 `packages/models/qwen3_5/` C++ 配置、权重加载（NVFP4 + FP8 + BF16）、TP2 并行规划、64L Eager 前向与 `bench_qwen3_5_e2e`；
-   - 使用本地 `RadixArk/Qwen3.8-27B-NVFP4` 在 2×RTX 3080 上跑通真实多轮 prompt，校验数值稳定性（无 NaN/乱码）与输出语义质量。
-3. **M3 — 性能闭环（内置 1L MTP + CUDA Graph + 双层 Prefix Cache + 连续批处理）**：
-   - 接入 1L MTP（`K=3`）、Whole-Step CUDA Graph（`B=1..4`）、双层 GPU+Host Prefix Cache 与 `IServingBackend` 注册；
-   - 以 `nsys`/`ncu` 对标 [sm86.md](sm86.md) 理论 Roofline，完成长上下文与并发延迟验证。
-4. **M4 — ViT 共享迁移、Rust Codec 全栈与 Recipe 接入**：
-   - 将 `vision_encoder` 与 Rust `tokenizer`/`stream_parser`/`image_processor` 迁至 `packages/models/qwen3_5/` 并由 `qwen4_moe` 单向 import；
-   - 在顶层 `Cargo.toml` 启用 `model-qwen3-5` feature，验证单模型构建（仅 `qwen3_5` / 仅 `qwen4_moe`）与双模型同编单二进制、`edgeng inspect/serve/bench` 全栈测试，并新增 `recipes/qwen3_5/2x_rtx3080_20g_sm86/`。
+   - 双 RTX 3080 20GB 实测 `RadixArk/Qwen3.8-27B-NVFP4` 数值稳定、语义正常。
+3. **M3 — 性能闭环（内置 1L MTP + CUDA Graph + 双层 Prefix Cache + 连续批处理，已完成）**：
+   - 完成 1L MTP（`K=1..3`）、Whole-Step CUDA Graph（`B=1..4`）、双层 GPU+Host Prefix Cache、`IServingBackend` 注册以及四轮 `ncu`/`nsys` Roofline 调优（`K=0` `14.77 ms / 67.7 tok/s`、`K=3` `18.67 ms / 147.9 tok/s`、`K=0` vs `K=3` **128/128 token 逐位一致**，详见 [sm86.md](sm86.md) §3）。
+4. **M4 — ViT 共享迁移、Rust Codec 全栈与 Recipe 接入（已完成）**：
+   - `vision_encoder`（`edgeng_qwen_vision`）与 Rust `tokenizer`/`stream_parser`/`image_processor` 已迁至 `packages/models/qwen3_5/` 并由 `qwen4_moe` 单向 import；
+   - 顶层 `Cargo.toml` 默认同时启用 `model-qwen4-moe` 与 `model-qwen3-5`，通过 `ctest`（12/12）与 `cargo test --workspace`（21/21），并补齐 `recipes/qwen3_5/2x_rtx3080_20g_sm86/`（`plan.json`、`inspect.sh`、`serve.sh`、`bench.sh`、`README.md`）。

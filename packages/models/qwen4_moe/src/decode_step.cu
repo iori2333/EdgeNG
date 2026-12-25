@@ -68,18 +68,19 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::decode_step(
     host_tables.lookup_ple_ngram(&tok, 1, sl.ple_ctx, r0.h_ple_pin.data());
   }
   const auto t_ple1 = std::chrono::steady_clock::now();
-  r0.h_slot_pin[0] =
+  auto &pin_in = r0.h_step_in[0];
+  pin_in.slot_mapping[0] =
       sl.page_table[static_cast<size_t>(kv_before >> 4)] * kKvPageSize +
       (kv_before & 15);
-  r0.h_pos_pin[0] = sl.next_text_pos;
-  r0.h_pos_pin[1] = sl.next_text_pos;
-  r0.h_pos_pin[2] = sl.next_text_pos;
-  r0.h_rand_u_pin[0] = u_rand;
-  r0.h_rand_u_res_pin[0] = Impl::next_uniform(rng_state_);
-  r0.h_temps_pin[0] = temperature;
-  r0.h_top_p_pin[0] = top_p;
-  r0.h_top_k_pin[0] = top_k;
-  r0.h_kv_lens_pin[0] = kv_before;
+  pin_in.pos_ids[0] = sl.next_text_pos;
+  pin_in.pos_ids[1] = sl.next_text_pos;
+  pin_in.pos_ids[2] = sl.next_text_pos;
+  pin_in.rand_u[0] = u_rand;
+  pin_in.rand_u_res[0] = Impl::next_uniform(rng_state_);
+  pin_in.temperatures[0] = temperature;
+  pin_in.top_p[0] = top_p;
+  pin_in.top_k[0] = top_k;
+  pin_in.kv_lens[0] = kv_before;
 
   const auto dev_bkt = Impl::make_dev_kv_bucket(
       &kv_before, 1, 1, model_cfg_.indexer_budget, r0.attn_ws.max_comp_blocks);
@@ -99,30 +100,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::decode_step(
                           static_cast<size_t>(H) * sizeof(uint16_t),
                           cudaMemcpyHostToDevice, stream));
     }
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin.data(),
-                                      3 * sizeof(int32_t),
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                      sizeof(Qwen4StepInputPack),
                                       cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin.data(),
-                                      sizeof(int32_t), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                                      sizeof(float), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u_res,
-                                      r0.h_rand_u_res_pin.data(), sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_temperatures, r0.h_temps_pin.data(),
-                                      sizeof(float), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                                      sizeof(float), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                                      sizeof(int32_t), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin.data(),
-                                      sizeof(int32_t), cudaMemcpyHostToDevice,
-                                      stream));
 
     Status r_st;
     if (eng_cfg_.use_cuda_graph && dev_bkt.active) {
@@ -198,11 +178,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::decode_step(
       return r_st;
 
     if (rank == 0) {
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_sample_out_pin.data(),
-                                        rt.d_accepted_tokens, sizeof(int32_t),
-                                        cudaMemcpyDeviceToHost, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_sample_out_pin.data() + 1,
-                                        rt.d_stop_flag, sizeof(uint32_t),
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_step_out.data(), rt.d_step_out,
+                                        sizeof(Qwen4StepOutputPack),
                                         cudaMemcpyDeviceToHost, stream));
     }
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -215,9 +192,10 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::decode_step(
   sl.active_tokens.push_back(tok);
   sl.main_kv_len += 1;
   sl.next_text_pos += 1;
-  next_token_out = ranks[0]->h_sample_out_pin[0];
+  const auto &out_pack = ranks[0]->h_step_out[0];
+  next_token_out = out_pack.accepted_tokens[0];
   sl.pending_tok = next_token_out;
-  const bool hit_eos = (ranks[0]->h_sample_out_pin[1] != 0);
+  const bool hit_eos = (out_pack.stop_flag[0] != 0);
 
   EDGENG_TRY(sync_sparse_hotness_and_maybe_promote(&slot_id, 1));
 
@@ -280,9 +258,10 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
     use_whole_draft = static_cast<bool>(embed_uva);
     r0.h_draft_tok_pin[0] = sl.pending_tok;
     r0.h_kv_lens_pin[0] = sl.main_kv_len;
-    r0.h_temps_pin[0] = temperature;
+    auto &pin_df = r0.h_step_in[0];
+    pin_df.temperatures[0] = temperature;
     for (int32_t s = 0; s < K; ++s) {
-      r0.h_rand_u_pin[s] = Impl::next_uniform(rng_state_);
+      pin_df.rand_u[s] = Impl::next_uniform(rng_state_);
     }
 
     auto st = workers.run_all([&](int rank, int dev_id) -> Status {
@@ -301,11 +280,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
       EDGENG_CUDA_CHECK(
           cudaMemcpyAsync(rt.dflash2.d_prefix_lens, r0.h_kv_lens_pin.data(),
                           sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_temperatures,
-                                        r0.h_temps_pin.data(), sizeof(float),
-                                        cudaMemcpyHostToDevice, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                                        static_cast<size_t>(K) * sizeof(float),
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                        sizeof(Qwen4StepInputPack),
                                         cudaMemcpyHostToDevice, stream));
 
       ICommunicator *lm_comm_ptr =
@@ -389,19 +365,20 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
       const int32_t m_pos0 =
           m_kv0 + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
       host_tables.lookup_embed(&verify_tokens[0], 1, r0.h_embed_pin.data());
-      r0.h_slot_pin[0] =
+      auto &pin_d = r0.h_step_in[0];
+      pin_d.slot_mapping[0] =
           sl.page_table[static_cast<size_t>(m_kv0 >> 4)] * kKvPageSize +
           (m_kv0 & 15);
-      r0.h_pos_pin[0] = m_pos0;
-      r0.h_pos_pin[1] = m_pos0;
-      r0.h_pos_pin[2] = m_pos0;
-      r0.h_kv_lens_pin[0] = m_kv0;
-      r0.h_temps_pin[0] = temperature;
-      r0.h_top_p_pin[0] = top_p;
-      r0.h_top_k_pin[0] = top_k;
+      pin_d.pos_ids[0] = m_pos0;
+      pin_d.pos_ids[1] = m_pos0;
+      pin_d.pos_ids[2] = m_pos0;
+      pin_d.kv_lens[0] = m_kv0;
+      pin_d.temperatures[0] = temperature;
+      pin_d.top_p[0] = top_p;
+      pin_d.top_k[0] = top_k;
       for (int32_t s = 0; s < K; ++s) {
-        r0.h_rand_u_pin[s] = Impl::next_uniform(rng_state_);
-        r0.h_rand_u_res_pin[s] = Impl::next_uniform(rng_state_);
+        pin_d.rand_u[s] = Impl::next_uniform(rng_state_);
+        pin_d.rand_u_res[s] = Impl::next_uniform(rng_state_);
       }
 
       auto st = workers.run_all([&](int rank, int dev_id) -> Status {
@@ -414,31 +391,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
             cudaMemcpyAsync(rt.embed_dev, r0.h_embed_pin.data(),
                             static_cast<size_t>(H) * sizeof(uint16_t),
                             cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin.data(),
-                                          3 * sizeof(int32_t),
-                                          cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_slot_mapping,
-                                          r0.h_slot_pin.data(), sizeof(int32_t),
-                                          cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                            static_cast<size_t>(K) * sizeof(float),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_rand_u_res, r0.h_rand_u_res_pin.data(),
-                            static_cast<size_t>(K) * sizeof(float),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_temperatures,
-                                          r0.h_temps_pin.data(), sizeof(float),
-                                          cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                                          sizeof(float), cudaMemcpyHostToDevice,
-                                          stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                                          sizeof(int32_t),
-                                          cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin.data(),
-                                          sizeof(int32_t),
+        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                          sizeof(Qwen4StepInputPack),
                                           cudaMemcpyHostToDevice, stream));
 
         const uint32_t draft_vid =
@@ -510,18 +464,19 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
         const float u_d = Impl::next_uniform(rng_state_);
 
         host_tables.lookup_embed(&cur_tok, 1, r0.h_embed_pin.data());
-        r0.h_slot_pin[0] =
+        auto &pin_ds = r0.h_step_in[0];
+        pin_ds.slot_mapping[0] =
             sl.page_table[static_cast<size_t>(m_kv_before >> 4)] * kKvPageSize +
             (m_kv_before & 15);
-        r0.h_pos_pin[0] = m_pos;
-        r0.h_pos_pin[1] = m_pos;
-        r0.h_pos_pin[2] = m_pos;
-        r0.h_rand_u_pin[0] = u_d;
-        r0.h_rand_u_res_pin[0] = Impl::next_uniform(rng_state_);
-        r0.h_temps_pin[0] = temperature;
-        r0.h_top_p_pin[0] = top_p;
-        r0.h_top_k_pin[0] = top_k;
-        r0.h_kv_lens_pin[0] = m_kv_before;
+        pin_ds.pos_ids[0] = m_pos;
+        pin_ds.pos_ids[1] = m_pos;
+        pin_ds.pos_ids[2] = m_pos;
+        pin_ds.rand_u[0] = u_d;
+        pin_ds.rand_u_res[0] = Impl::next_uniform(rng_state_);
+        pin_ds.temperatures[0] = temperature;
+        pin_ds.top_p[0] = top_p;
+        pin_ds.top_k[0] = top_k;
+        pin_ds.kv_lens[0] = m_kv_before;
         const auto d_bkt = Impl::make_dev_kv_bucket(&m_kv_before, 1, 1,
                                                     model_cfg_.indexer_budget,
                                                     r0.attn_ws.max_comp_blocks);
@@ -536,30 +491,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
               cudaMemcpyAsync(rt.embed_dev, r0.h_embed_pin.data(),
                               static_cast<size_t>(H) * sizeof(uint16_t),
                               cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin.data(),
-                                            3 * sizeof(int32_t),
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                            sizeof(Qwen4StepInputPack),
                                             cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin.data(),
-                              sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                                            sizeof(float),
-                                            cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_rand_u_res, r0.h_rand_u_res_pin.data(),
-                              sizeof(float), cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_temperatures, r0.h_temps_pin.data(),
-                              sizeof(float), cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                                            sizeof(float),
-                                            cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                                            sizeof(int32_t),
-                                            cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin.data(),
-                              sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
           const __nv_bfloat16 *hc_in = (s == 0) ? rt.last_hc : rt.mtp_hc;
           auto r_st = run_mtp_layer(
@@ -596,26 +530,27 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
   const int32_t kv_before = sl.main_kv_len;
   const bool fuse_mtp_catchup =
       has_builtin_mtp_ && (sl.mtp_kv_len + 1 == sl.main_kv_len);
+  auto &pin_v = r0.h_step_in[0];
   for (int32_t i = 0; i < W; ++i) {
     const int32_t lpos = kv_before + i;
-    r0.h_slot_pin[i] =
+    pin_v.slot_mapping[i] =
         sl.page_table[static_cast<size_t>(lpos >> 4)] * kKvPageSize +
         (lpos & 15);
-    r0.h_pos_pin[0 * W + i] = sl.next_text_pos + i;
-    r0.h_pos_pin[1 * W + i] = sl.next_text_pos + i;
-    r0.h_pos_pin[2 * W + i] = sl.next_text_pos + i;
-    r0.h_rand_u_pin[i] = Impl::next_uniform(rng_state_);
-    r0.h_rand_u_res_pin[i] = Impl::next_uniform(rng_state_);
+    pin_v.pos_ids[0 * W + i] = sl.next_text_pos + i;
+    pin_v.pos_ids[1 * W + i] = sl.next_text_pos + i;
+    pin_v.pos_ids[2 * W + i] = sl.next_text_pos + i;
+    pin_v.rand_u[i] = Impl::next_uniform(rng_state_);
+    pin_v.rand_u_res[i] = Impl::next_uniform(rng_state_);
   }
-  r0.h_temps_pin[0] = temperature;
-  r0.h_top_p_pin[0] = top_p;
-  r0.h_top_k_pin[0] = top_k;
+  pin_v.temperatures[0] = temperature;
+  pin_v.top_p[0] = top_p;
+  pin_v.top_k[0] = top_k;
   if (!use_whole_draft) {
     for (int32_t j = 0; j < K; ++j) {
       r0.h_draft_tok_pin[j] = verify_tokens[static_cast<size_t>(j + 1)];
     }
   }
-  r0.h_kv_lens_pin[0] = kv_before;
+  pin_v.kv_lens[0] = kv_before;
   const auto v_bkt = Impl::make_dev_kv_bucket(
       &kv_before, 1, W, model_cfg_.indexer_budget, r0.attn_ws.max_comp_blocks);
 
@@ -641,32 +576,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
                           static_cast<size_t>(W) * H * sizeof(uint16_t),
                           cudaMemcpyHostToDevice, stream));
     }
-    EDGENG_CUDA_CHECK(
-        cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin.data(),
-                        static_cast<size_t>(W) * 3 * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin.data(),
-                                      static_cast<size_t>(W) * sizeof(int32_t),
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                      sizeof(Qwen4StepInputPack),
                                       cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                                      static_cast<size_t>(W) * sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u_res,
-                                      r0.h_rand_u_res_pin.data(),
-                                      static_cast<size_t>(W) * sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_temperatures, r0.h_temps_pin.data(),
-                                      sizeof(float), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                                      sizeof(float), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                                      sizeof(int32_t), cudaMemcpyHostToDevice,
-                                      stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin.data(),
-                                      sizeof(int32_t), cudaMemcpyHostToDevice,
-                                      stream));
 
     auto run_verify_tail = [&](cudaStream_t s) -> Status {
       EDGENG_CUDA_CHECK(
@@ -749,15 +661,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
       return r_st;
 
     if (rank == 0) {
-      EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(rt.h_sample_out_pin.data(), rt.d_accepted_tokens,
-                          static_cast<size_t>(W) * sizeof(int32_t),
-                          cudaMemcpyDeviceToHost, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_sample_out_pin.data() + W,
-                                        rt.d_num_accept, sizeof(int32_t),
-                                        cudaMemcpyDeviceToHost, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_sample_out_pin.data() + W + 1,
-                                        rt.d_stop_flag, sizeof(uint32_t),
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_step_out.data(), rt.d_step_out,
+                                        sizeof(Qwen4StepOutputPack),
                                         cudaMemcpyDeviceToHost, stream));
     }
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -767,11 +672,12 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
     return st;
 
   const auto t_after_verify = std::chrono::steady_clock::now();
-  const int32_t n_accept = std::clamp(r0.h_sample_out_pin[W], 1, W);
-  const bool hit_eos = (r0.h_sample_out_pin[W + 1] != 0);
+  const auto &out_pack = r0.h_step_out[0];
+  const int32_t n_accept = std::clamp(out_pack.num_accept[0], 1, W);
+  const bool hit_eos = (out_pack.stop_flag[0] != 0);
 
   for (int32_t i = 0; i < n_accept; ++i) {
-    accepted_out.push_back(r0.h_sample_out_pin[i]);
+    accepted_out.push_back(out_pack.accepted_tokens[i]);
   }
 
   Qwen4HostTables::advance_ctx(sl.ple_ctx, verify_tokens.data(), n_accept);
@@ -779,7 +685,7 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::mtp_step(
                           verify_tokens.data() + n_accept);
   sl.main_kv_len += n_accept;
   sl.next_text_pos += n_accept;
-  sl.pending_tok = r0.h_sample_out_pin[n_accept - 1];
+  sl.pending_tok = out_pack.accepted_tokens[n_accept - 1];
 
   if (has_builtin_mtp_ && !fuse_mtp_catchup && n_accept > 1) {
     const int32_t catch_n = n_accept - 1;
@@ -937,11 +843,12 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
 
   int32_t slot_mask = 0;
   bool fuse_mtp_catchup = (has_builtin_mtp_ && K > 0);
+  auto &pin_batch = r0.h_step_in[0];
   for (int32_t b = 0; b < B; ++b) {
     slot_mask |= ((slot_ids[b] & 3) << (2 * b));
-    r0.h_temps_pin[b] = temps[static_cast<size_t>(b)];
-    r0.h_top_p_pin[b] = top_ps[static_cast<size_t>(b)];
-    r0.h_top_k_pin[b] = top_ks[static_cast<size_t>(b)];
+    pin_batch.temperatures[b] = temps[static_cast<size_t>(b)];
+    pin_batch.top_p[b] = top_ps[static_cast<size_t>(b)];
+    pin_batch.top_k[b] = top_ks[static_cast<size_t>(b)];
     if (has_builtin_mtp_ &&
         slots_[static_cast<size_t>(slot_ids[b])].mtp_kv_len + 1 !=
             slots_[static_cast<size_t>(slot_ids[b])].main_kv_len) {
@@ -959,7 +866,7 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
       r0.h_draft_tok_pin[b] = verify_tokens[static_cast<size_t>(b)][0];
       r0.h_kv_lens_pin[b] = kv_lens[static_cast<size_t>(b)];
       for (int32_t s = 0; s < K; ++s) {
-        r0.h_rand_u_pin[b * K + s] = Impl::next_uniform(rng_state_);
+        pin_batch.rand_u[b * K + s] = Impl::next_uniform(rng_state_);
       }
     }
 
@@ -981,14 +888,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
           cudaMemcpyAsync(rt.dflash2.d_prefix_lens, r0.h_kv_lens_pin.data(),
                           static_cast<size_t>(B) * sizeof(int32_t),
                           cudaMemcpyHostToDevice, stream));
-      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_temperatures,
-                                        r0.h_temps_pin.data(),
-                                        static_cast<size_t>(B) * sizeof(float),
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                        sizeof(Qwen4StepInputPack),
                                         cudaMemcpyHostToDevice, stream));
-      EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                          static_cast<size_t>(B * K) * sizeof(float),
-                          cudaMemcpyHostToDevice, stream));
 
       ICommunicator *lm_comm_ptr =
           (rt.shard.lm_out_op == TransitionOp::TpTopKPacket &&
@@ -1084,16 +986,16 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
             verify_tokens[static_cast<size_t>(b)][0];
         const int32_t mkv = sl.mtp_kv_len;
         const int32_t mpos = mkv + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
-        r0.h_slot_pin[b] =
+        pin_batch.slot_mapping[b] =
             sl.page_table[static_cast<size_t>(mkv >> 4)] * kKvPageSize +
             (mkv & 15);
-        r0.h_kv_lens_pin[b] = mkv;
-        r0.h_pos_pin[b * 3 + 0] = mpos;
-        r0.h_pos_pin[b * 3 + 1] = mpos;
-        r0.h_pos_pin[b * 3 + 2] = mpos;
+        pin_batch.kv_lens[b] = mkv;
+        pin_batch.pos_ids[b * 3 + 0] = mpos;
+        pin_batch.pos_ids[b * 3 + 1] = mpos;
+        pin_batch.pos_ids[b * 3 + 2] = mpos;
         for (int32_t s = 0; s < K; ++s) {
-          r0.h_rand_u_pin[s * B + b] = Impl::next_uniform(rng_state_);
-          r0.h_rand_u_res_pin[s * B + b] = Impl::next_uniform(rng_state_);
+          pin_batch.rand_u[s * B + b] = Impl::next_uniform(rng_state_);
+          pin_batch.rand_u_res[s * B + b] = Impl::next_uniform(rng_state_);
         }
       }
       host_tables.lookup_embed(cur_toks.data(), B, r0.h_embed_pin.data());
@@ -1109,38 +1011,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
             cudaMemcpyAsync(draft_emb_buf, r0.h_embed_pin.data(),
                             static_cast<size_t>(B) * H * sizeof(uint16_t),
                             cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin.data(),
-                            static_cast<size_t>(B) * 3 * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin.data(),
-                            static_cast<size_t>(B) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                            static_cast<size_t>(B * K) * sizeof(float),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_rand_u_res, r0.h_rand_u_res_pin.data(),
-                            static_cast<size_t>(B * K) * sizeof(float),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_temperatures, r0.h_temps_pin.data(),
-                            static_cast<size_t>(B) * sizeof(float),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                            static_cast<size_t>(B) * sizeof(float),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                            static_cast<size_t>(B) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin.data(),
-                            static_cast<size_t>(B) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream));
+        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                          sizeof(Qwen4StepInputPack),
+                                          cudaMemcpyHostToDevice, stream));
 
         bool any_host_draft = false;
         for (int32_t b = 0; b < B; ++b) {
@@ -1231,16 +1104,16 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
           const int32_t mpos =
               mkv + sl.mrope_pos_delta + eng_cfg_.mtp_pos_offset;
           m_kv_cur[static_cast<size_t>(b)] = mkv;
-          r0.h_slot_pin[b] =
+          pin_batch.slot_mapping[b] =
               sl.page_table[static_cast<size_t>(mkv >> 4)] * kKvPageSize +
               (mkv & 15);
-          r0.h_kv_lens_pin[b] = mkv;
+          pin_batch.kv_lens[b] = mkv;
           // Slot-major [B, 3, 1] layout matches d_pos_ids + tok_off * 3!
-          r0.h_pos_pin[b * 3 + 0] = mpos;
-          r0.h_pos_pin[b * 3 + 1] = mpos;
-          r0.h_pos_pin[b * 3 + 2] = mpos;
-          r0.h_rand_u_pin[b] = Impl::next_uniform(rng_state_);
-          r0.h_rand_u_res_pin[b] = Impl::next_uniform(rng_state_);
+          pin_batch.pos_ids[b * 3 + 0] = mpos;
+          pin_batch.pos_ids[b * 3 + 1] = mpos;
+          pin_batch.pos_ids[b * 3 + 2] = mpos;
+          pin_batch.rand_u[b] = Impl::next_uniform(rng_state_);
+          pin_batch.rand_u_res[b] = Impl::next_uniform(rng_state_);
         }
         host_tables.lookup_embed(cur_toks.data(), B, r0.h_embed_pin.data());
         const auto d_bkt = Impl::make_dev_kv_bucket(m_kv_cur.data(), B, 1,
@@ -1256,38 +1129,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
               cudaMemcpyAsync(rt.embed_dev, r0.h_embed_pin.data(),
                               static_cast<size_t>(B) * H * sizeof(uint16_t),
                               cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin.data(),
-                              static_cast<size_t>(B) * 3 * sizeof(int32_t),
-                              cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin.data(),
-                              static_cast<size_t>(B) * sizeof(int32_t),
-                              cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                              static_cast<size_t>(B) * sizeof(float),
-                              cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_rand_u_res, r0.h_rand_u_res_pin.data(),
-                              static_cast<size_t>(B) * sizeof(float),
-                              cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_temperatures, r0.h_temps_pin.data(),
-                              static_cast<size_t>(B) * sizeof(float),
-                              cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                              static_cast<size_t>(B) * sizeof(float),
-                              cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                              static_cast<size_t>(B) * sizeof(int32_t),
-                              cudaMemcpyHostToDevice, stream));
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin.data(),
-                              static_cast<size_t>(B) * sizeof(int32_t),
-                              cudaMemcpyHostToDevice, stream));
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                            sizeof(Qwen4StepInputPack),
+                                            cudaMemcpyHostToDevice, stream));
 
           auto r_st = run_mtp_layer_batch(
               rt, rt.embed_dev, rt.batch_hc_in, slot_ids.data(),
@@ -1334,16 +1178,16 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
     }
     for (int32_t i = 0; i < W; ++i) {
       const int32_t lpos = sl.main_kv_len + i;
-      r0.h_slot_pin[tok_off + i] =
+      pin_batch.slot_mapping[tok_off + i] =
           sl.page_table[static_cast<size_t>(lpos >> 4)] * kKvPageSize +
           (lpos & 15);
       const int32_t p = sl.next_text_pos + i;
       // Slot-major [B, 3, W] so slot b sits cleanly at d_pos_ids + b*3*W!
-      r0.h_pos_pin[tok_off * 3 + 0 * W + i] = p;
-      r0.h_pos_pin[tok_off * 3 + 1 * W + i] = p;
-      r0.h_pos_pin[tok_off * 3 + 2 * W + i] = p;
-      r0.h_rand_u_pin[tok_off + i] = Impl::next_uniform(rng_state_);
-      r0.h_rand_u_res_pin[tok_off + i] = Impl::next_uniform(rng_state_);
+      pin_batch.pos_ids[tok_off * 3 + 0 * W + i] = p;
+      pin_batch.pos_ids[tok_off * 3 + 1 * W + i] = p;
+      pin_batch.pos_ids[tok_off * 3 + 2 * W + i] = p;
+      pin_batch.rand_u[tok_off + i] = Impl::next_uniform(rng_state_);
+      pin_batch.rand_u_res[tok_off + i] = Impl::next_uniform(rng_state_);
     }
     if (!used_whole_draft) {
       for (int32_t j = 0; j < K; ++j) {
@@ -1351,7 +1195,7 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
             verify_tokens[static_cast<size_t>(b)][static_cast<size_t>(j + 1)];
       }
     }
-    r0.h_kv_lens_pin[b] = sl.main_kv_len;
+    pin_batch.kv_lens[b] = sl.main_kv_len;
   }
 
   const bool update_main_in_place = (K == 0);
@@ -1386,31 +1230,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
                           static_cast<size_t>(T) * H * sizeof(uint16_t),
                           cudaMemcpyHostToDevice, stream));
     }
-    EDGENG_CUDA_CHECK(
-        cudaMemcpyAsync(rt.d_pos_ids, r0.h_pos_pin.data(),
-                        static_cast<size_t>(T) * 3 * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_slot_mapping, r0.h_slot_pin.data(),
-                                      static_cast<size_t>(T) * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                                      static_cast<size_t>(T) * sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u_res,
-                                      r0.h_rand_u_res_pin.data(),
-                                      static_cast<size_t>(T) * sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_temperatures, r0.h_temps_pin.data(),
-                                      static_cast<size_t>(B) * sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                                      static_cast<size_t>(B) * sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                                      static_cast<size_t>(B) * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice, stream));
-    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_kv_lens, r0.h_kv_lens_pin.data(),
-                                      static_cast<size_t>(B) * sizeof(int32_t),
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                      sizeof(Qwen4StepInputPack),
                                       cudaMemcpyHostToDevice, stream));
     if (rt.dflash2.active) {
       auto bst = rt.dflash2.bind_slots(
@@ -1459,12 +1280,20 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
         sopts.d_top_p = rt.d_top_p + b;
         sopts.d_top_k = rt.d_top_k + b;
         sopts.rand_u_resample = rt.d_rand_u_res + b * W;
-        if (K > 0 && rt.dflash2.active) {
-          const size_t q_off =
-              static_cast<size_t>(b * K) * rt.dflash2.cfg.selector_top_k;
-          sopts.draft_cand_ids = rt.dflash2.ws.cand_ids + q_off;
-          sopts.draft_q_rows = rt.dflash2.ws.q_rows + q_off;
-          sopts.draft_top_k = rt.dflash2.cfg.selector_top_k;
+        if (K > 0) {
+          if (rt.dflash2.active) {
+            const size_t q_off =
+                static_cast<size_t>(b * K) * rt.dflash2.cfg.selector_top_k;
+            sopts.draft_cand_ids = rt.dflash2.ws.cand_ids + q_off;
+            sopts.draft_q_rows = rt.dflash2.ws.q_rows + q_off;
+            sopts.draft_top_k = rt.dflash2.cfg.selector_top_k;
+          } else {
+            const size_t q_off =
+                static_cast<size_t>(b * K) * kernels::kTp2MergedTopK;
+            sopts.draft_cand_ids = rt.d_draft_cand_ids + q_off;
+            sopts.draft_q_rows = rt.d_draft_q_rows + q_off;
+            sopts.draft_top_k = kernels::kTp2MergedTopK;
+          }
         }
         vs = kernels::tp2_merge_and_mtp_sample(
             rt.pkt_rank0 + b * W, rt.pkt_rank1 + b * W,
@@ -1576,18 +1405,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
       return r_st;
 
     if (rank == 0) {
-      EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(rt.h_sample_out_pin.data(), rt.d_accepted_tokens,
-                          static_cast<size_t>(T) * sizeof(int32_t),
-                          cudaMemcpyDeviceToHost, stream));
-      EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(rt.h_sample_out_pin.data() + T, rt.d_num_accept,
-                          static_cast<size_t>(B) * sizeof(int32_t),
-                          cudaMemcpyDeviceToHost, stream));
-      EDGENG_CUDA_CHECK(
-          cudaMemcpyAsync(rt.h_sample_out_pin.data() + T + B, rt.d_stop_flag,
-                          static_cast<size_t>(B) * sizeof(uint32_t),
-                          cudaMemcpyDeviceToHost, stream));
+      EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_step_out.data(), rt.d_step_out,
+                                        sizeof(Qwen4StepOutputPack),
+                                        cudaMemcpyDeviceToHost, stream));
     }
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
     return Status::ok();
@@ -1599,18 +1419,18 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
   int32_t total_catch = 0;
   std::array<int32_t, kMaxBatchSlots> catch_counts{};
   std::array<int32_t, kMaxBatchSlots> catch_mtp_before{};
+  const auto &out_pack = r0.h_step_out[0];
 
   for (int32_t b = 0; b < B; ++b) {
     auto &sl = slots_[static_cast<size_t>(slot_ids[b])];
-    const int32_t na =
-        (K > 0) ? std::clamp(r0.h_sample_out_pin[T + b], 1, W) : 1;
-    const bool eos_hit = (r0.h_sample_out_pin[T + B + b] != 0);
+    const int32_t na = (K > 0) ? std::clamp(out_pack.num_accept[b], 1, W) : 1;
+    const bool eos_hit = (out_pack.stop_flag[b] != 0);
     n_accepts[static_cast<size_t>(b)] = na;
 
     outs[static_cast<size_t>(b)].token_ids.reserve(static_cast<size_t>(na));
     for (int32_t i = 0; i < na; ++i) {
       outs[static_cast<size_t>(b)].token_ids.push_back(
-          r0.h_sample_out_pin[b * W + i]);
+          out_pack.accepted_tokens[b * W + i]);
     }
     outs[static_cast<size_t>(b)].draft_proposed = K;
     outs[static_cast<size_t>(b)].draft_accepted = na - 1;
@@ -1623,7 +1443,7 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::step_batch(
                             verify_tokens[static_cast<size_t>(b)].data() + na);
     sl.main_kv_len += na;
     sl.next_text_pos += na;
-    sl.pending_tok = r0.h_sample_out_pin[b * W + na - 1];
+    sl.pending_tok = out_pack.accepted_tokens[b * W + na - 1];
 
     catch_counts[static_cast<size_t>(b)] = (K > 0 && na > 1) ? (na - 1) : 0;
     catch_mtp_before[static_cast<size_t>(b)] = sl.mtp_kv_len + 1;

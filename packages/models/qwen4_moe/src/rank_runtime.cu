@@ -192,9 +192,17 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::init_rank_fixed_scratch(
   rt.q_idx_sc =
       a.alloc<IdxScale>(static_cast<size_t>(max_T) * cfg.indexer_n_heads);
 
-  rt.d_pos_ids = a.alloc<int32_t>(static_cast<size_t>(max_T) * 3);
-  rt.d_slot_mapping = a.alloc<int32_t>(static_cast<size_t>(max_T));
-  rt.d_kv_lens = a.alloc<int32_t>(kMaxBatchSlots);
+  rt.d_step_in = a.alloc<Qwen4StepInputPack>(1);
+  rt.d_step_out = a.alloc<Qwen4StepOutputPack>(1);
+  rt.d_prefill_pos_ids = a.alloc<int32_t>(static_cast<size_t>(max_T) * 3);
+  rt.d_prefill_slot_mapping = a.alloc<int32_t>(static_cast<size_t>(max_T));
+  if (!rt.d_step_in || !rt.d_step_out || !rt.d_prefill_pos_ids ||
+      !rt.d_prefill_slot_mapping) {
+    return Status::error(-1, "Scratch arena OOM allocating step control packs");
+  }
+  rt.d_pos_ids = rt.d_step_in->pos_ids;
+  rt.d_slot_mapping = rt.d_step_in->slot_mapping;
+  rt.d_kv_lens = rt.d_step_in->kv_lens;
 
   // 6. LMHead & Sampling buffers.
   rt.lm_logits = a.alloc<__nv_bfloat16>(static_cast<size_t>(max_W) *
@@ -207,14 +215,18 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::init_rank_fixed_scratch(
   rt.pkt_rank1 = rt.pkt_all + max_W;
   rt.d_draft_tokens = a.alloc<int32_t>(static_cast<size_t>(max_W));
   rt.d_draft_probs = a.alloc<float>(static_cast<size_t>(max_W));
-  rt.d_rand_u = a.alloc<float>(static_cast<size_t>(max_W));
-  rt.d_rand_u_res = a.alloc<float>(static_cast<size_t>(max_W));
-  rt.d_temperatures = a.alloc<float>(kMaxBatchSlots);
-  rt.d_top_p = a.alloc<float>(kMaxBatchSlots);
-  rt.d_top_k = a.alloc<int32_t>(kMaxBatchSlots);
-  rt.d_accepted_tokens = a.alloc<int32_t>(static_cast<size_t>(max_W));
-  rt.d_num_accept = a.alloc<int32_t>(kMaxBatchSlots);
-  rt.d_stop_flag = a.alloc<uint32_t>(kMaxBatchSlots);
+  rt.d_draft_cand_ids =
+      a.alloc<int32_t>(static_cast<size_t>(max_W) * kernels::kTp2MergedTopK);
+  rt.d_draft_q_rows =
+      a.alloc<float>(static_cast<size_t>(max_W) * kernels::kTp2MergedTopK);
+  rt.d_rand_u = rt.d_step_in->rand_u;
+  rt.d_rand_u_res = rt.d_step_in->rand_u_res;
+  rt.d_temperatures = rt.d_step_in->temperatures;
+  rt.d_top_p = rt.d_step_in->top_p;
+  rt.d_top_k = rt.d_step_in->top_k;
+  rt.d_accepted_tokens = rt.d_step_out->accepted_tokens;
+  rt.d_num_accept = rt.d_step_out->num_accept;
+  rt.d_stop_flag = rt.d_step_out->stop_flag;
   rt.d_total_local_assign = a.alloc<int32_t>(1);
 
   // 7. Kernel Workspaces.
@@ -363,6 +375,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::init_rank_fixed_scratch(
   }
 
   // 8. Pinned host buffers for fast async transfers.
+  EDGENG_TRY(rt.h_step_in.allocate(1));
+  EDGENG_TRY(rt.h_step_out.allocate(1));
   EDGENG_TRY(rt.h_embed_pin.allocate(static_cast<size_t>(max_T) * H));
   EDGENG_TRY(rt.h_ple_pin.allocate(static_cast<size_t>(max_T) * H));
   EDGENG_TRY(rt.h_pos_pin.allocate(static_cast<size_t>(max_T) * 3));
@@ -513,11 +527,15 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::init_rank_kv_pool(
   // 2. Allocate per-slot recurrent states, per-slot tiny indexer rings, and
   //    fixed-address per-slot device page tables (Graph-safe!).
   rt.slots.resize(static_cast<size_t>(num_slots));
+  std::vector<std::vector<kernels::GdnLayerCommitPointers>> all_commit_ptrs(
+      static_cast<size_t>(num_slots));
   for (int32_t s = 0; s < num_slots; ++s) {
     auto &sl = rt.slots[static_cast<size_t>(s)];
     sl.gdn_states.resize(static_cast<size_t>(num_gdn));
     sl.gdn_convs.resize(static_cast<size_t>(num_gdn));
     sl.gdn_verify_buf.resize(static_cast<size_t>(num_gdn));
+    auto &h_commit_ptrs = all_commit_ptrs[static_cast<size_t>(s)];
+    h_commit_ptrs.resize(static_cast<size_t>(num_gdn));
     for (int32_t i = 0; i < num_gdn; ++i) {
       sl.gdn_states[i] = a.alloc<float>(static_cast<size_t>(hv_l) * 128 * 128);
       sl.gdn_convs[i] = a.alloc<__nv_bfloat16>(static_cast<size_t>(dqkv_l) * 3);
@@ -528,7 +546,24 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::init_rank_kv_pool(
       vb.v_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hv_l * 128);
       vb.alpha_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hv_l);
       vb.beta_f32 = a.alloc<float>(static_cast<size_t>(max_W) * hv_l);
+      auto &cp = h_commit_ptrs[static_cast<size_t>(i)];
+      cp.conv_state = sl.gdn_convs[i];
+      cp.qkv_raw_save = vb.qkv_raw;
+      cp.state_s = sl.gdn_states[i];
+      cp.k_f32 = vb.k_f32;
+      cp.v_f32 = vb.v_f32;
+      cp.alpha_f32 = vb.alpha_f32;
+      cp.beta_f32 = vb.beta_f32;
     }
+    sl.d_gdn_commit_ptrs =
+        a.alloc<kernels::GdnLayerCommitPointers>(static_cast<size_t>(num_gdn));
+    if (!sl.d_gdn_commit_ptrs) {
+      return Status::oom("KV arena OOM allocating GDN commit pointer table");
+    }
+    EDGENG_CUDA_CHECK(cudaMemcpyAsync(
+        sl.d_gdn_commit_ptrs, h_commit_ptrs.data(),
+        static_cast<size_t>(num_gdn) * sizeof(kernels::GdnLayerCommitPointers),
+        cudaMemcpyHostToDevice, rt.stream.get()));
     sl.ple_conv_state = a.alloc<__nv_bfloat16>(static_cast<size_t>(hc_dim) *
                                                cfg.ple_conv_state_len());
     sl.last_hc = a.alloc<__nv_bfloat16>(static_cast<size_t>(hc_dim));

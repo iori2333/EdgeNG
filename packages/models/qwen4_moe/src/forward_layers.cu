@@ -10,117 +10,6 @@ namespace edgeng::models::qwen4_moe {
 
 namespace {
 
-// Extracts exact draft probability q(draft_tok) from merged TP2 packets for
-// mathematically unbiased stochastic rejection sampling (temperature > 0),
-// matching tp2_merge_and_mtp_sample_kernel's sorted Top-64 + top_k/top_p
-// filtering and reading optional device-side (temp, top_p, top_k) overrides for
-// temperature-agnostic CUDA Graphs.
-__global__ void extract_draft_prob_kernel(
-    const kernels::LocalTopKPacket *__restrict__ pkt0,
-    const kernels::LocalTopKPacket *__restrict__ pkt1,
-    const int32_t *__restrict__ d_sampled_tok, float temperature,
-    const float *__restrict__ d_temperature, const float *__restrict__ d_top_p,
-    const int32_t *__restrict__ d_top_k, float *__restrict__ d_draft_prob_out) {
-  if (threadIdx.x != 0)
-    return;
-  const float temp = (d_temperature != nullptr) ? *d_temperature : temperature;
-  if (temp <= 0.0f) {
-    *d_draft_prob_out = 1.0f;
-    return;
-  }
-  const float top_p = (d_top_p != nullptr) ? *d_top_p : 1.0f;
-  const int32_t top_k = (d_top_k != nullptr) ? *d_top_k : 0;
-  const bool use_top_k = (top_k > 0);
-  const bool use_top_p = (top_p > 0.0f && top_p < 1.0f - 1e-6f);
-
-  const int32_t tok = *d_sampled_tok;
-  const float inv_temp = 1.0f / fmaxf(temp, 1e-5f);
-  const kernels::LocalTopKPacket &p0 = pkt0[0];
-  const kernels::LocalTopKPacket &p1 = pkt1[0];
-
-  int32_t ids[2 * kernels::kTp2TopK];
-  float logits[2 * kernels::kTp2TopK];
-  int32_t i0 = 0, i1 = 0, n_valid = 0;
-  while (n_valid < 2 * kernels::kTp2TopK) {
-    const bool v0 = (i0 < kernels::kTp2TopK && p0.topk_ids[i0] >= 0);
-    const bool v1 = (i1 < kernels::kTp2TopK && p1.topk_ids[i1] >= 0);
-    if (!v0 && !v1)
-      break;
-    bool take0 = false;
-    if (v0 && v1) {
-      const float l0 = p0.topk_logits[i0];
-      const float l1 = p1.topk_logits[i1];
-      take0 = (l0 > l1) || (l0 == l1 && p0.topk_ids[i0] <= p1.topk_ids[i1]);
-    } else {
-      take0 = v0;
-    }
-    if (take0) {
-      ids[n_valid] = p0.topk_ids[i0];
-      logits[n_valid] = p0.topk_logits[i0];
-      ++i0;
-    } else {
-      ids[n_valid] = p1.topk_ids[i1];
-      logits[n_valid] = p1.topk_logits[i1];
-      ++i1;
-    }
-    ++n_valid;
-  }
-  if (n_valid == 0) {
-    *d_draft_prob_out = 1.0f;
-    return;
-  }
-
-  const float g_max = logits[0];
-  float w[2 * kernels::kTp2TopK];
-  float sum_w = 0.0f;
-  for (int32_t i = 0; i < n_valid; ++i) {
-    w[i] = __expf((logits[i] - g_max) * inv_temp);
-    sum_w += w[i];
-  }
-
-  float denom_full = sum_w;
-  if (fabsf(temp - 1.0f) < 1e-5f) {
-    const float lse_max = fmaxf(p0.log_sum_exp, p1.log_sum_exp);
-    const float global_lse = lse_max + logf(__expf(p0.log_sum_exp - lse_max) +
-                                            __expf(p1.log_sum_exp - lse_max));
-    denom_full = fmaxf(sum_w, __expf(global_lse - g_max));
-  }
-
-  int32_t n_keep = n_valid;
-  float denom = denom_full;
-  if (use_top_k || use_top_p) {
-    if (use_top_k && top_k < n_keep)
-      n_keep = top_k;
-    float sum_k = 0.0f;
-    for (int32_t i = 0; i < n_keep; ++i)
-      sum_k += w[i];
-    if (use_top_p) {
-      const float base_sum = use_top_k ? sum_k : denom_full;
-      const float p_thresh = top_p * base_sum;
-      float cum_w = 0.0f;
-      int32_t cut = 0;
-      for (int32_t i = 0; i < n_keep; ++i) {
-        cum_w += w[i];
-        cut = i + 1;
-        if (cum_w >= p_thresh)
-          break;
-      }
-      n_keep = max(1, cut);
-      sum_k = cum_w;
-    }
-    denom = sum_k;
-  }
-
-  float tok_w = 0.0f;
-  for (int32_t i = 0; i < n_keep; ++i) {
-    if (ids[i] == tok) {
-      tok_w = w[i];
-      break;
-    }
-  }
-  *d_draft_prob_out = (denom > 1e-30f) ? (tok_w / denom) : 1.0f;
-}
-
 __global__ void
 copy_strided_qkv_rows_kernel(const __nv_bfloat16 *__restrict__ src,
                              __nv_bfloat16 *__restrict__ dst, int32_t T,
@@ -364,21 +253,23 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_mtp_batch_sample(
 
   const int32_t rand_base = draft_step * rand_u_step_stride;
   for (int32_t b = 0; b < B; ++b) {
+    const int32_t slot_idx = b * K_total + draft_step;
     kernels::Tp2MtpSampleOptions sopts;
     sopts.d_temperature = rt.d_temperatures + b;
     sopts.d_top_p = rt.d_top_p + b;
     sopts.d_top_k = rt.d_top_k + b;
     sopts.rand_u_resample = rt.d_rand_u_res + rand_base + b;
+    sopts.d_sampled_prob_out = rt.d_draft_probs + slot_idx;
+    sopts.d_out_cand_ids = rt.d_draft_cand_ids + static_cast<size_t>(slot_idx) *
+                                                     kernels::kTp2MergedTopK;
+    sopts.d_out_q_rows = rt.d_draft_q_rows + static_cast<size_t>(slot_idx) *
+                                                 kernels::kTp2MergedTopK;
+    sopts.out_top_k = kernels::kTp2MergedTopK;
     EDGENG_TRY(kernels::tp2_merge_and_mtp_sample(
         rt.pkt_rank0 + b, rt.pkt_rank1 + b, nullptr, nullptr,
         rt.d_rand_u + rand_base + b, 0, temps[b], cfg.eos_token_id,
         rt.d_accepted_tokens + b, rt.d_num_accept + b, rt.d_stop_flag + b,
         sopts, stream));
-    extract_draft_prob_kernel<<<1, 32, 0, stream>>>(
-        rt.pkt_rank0 + b, rt.pkt_rank1 + b, rt.d_accepted_tokens + b, temps[b],
-        rt.d_temperatures + b, rt.d_top_p + b, rt.d_top_k + b,
-        rt.d_draft_probs + b * K_total + draft_step);
-    EDGENG_CUDA_CHECK(cudaGetLastError());
   }
   return Status::ok();
 }
@@ -896,7 +787,7 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_lm_head_and_sample(
     RankRt &rt, const Qwen4GatedResidualWeights<KernelsT> &mixer,
     __nv_bfloat16 *hc_src, int32_t M_logits, int32_t num_draft_k,
     float temperature, bool use_draft_lowbit, const Qwen4Config &cfg,
-    cudaStream_t stream, int32_t rand_u_offset) {
+    cudaStream_t stream, int32_t rand_u_offset, int32_t draft_prob_slot) {
   EDGENG_TRY(qops_.launch_gated_residual({.x_hc = hc_src,
                                           .hc_norm_w = mixer.hc_norm_w,
                                           .down_w = &mixer.down,
@@ -930,10 +821,25 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_lm_head_and_sample(
   sopts.d_top_p = rt.d_top_p;
   sopts.d_top_k = rt.d_top_k;
   sopts.rand_u_resample = rt.d_rand_u_res + rand_u_offset;
-  if (num_draft_k > 0 && rt.dflash2.active) {
-    sopts.draft_cand_ids = rt.dflash2.ws.cand_ids;
-    sopts.draft_q_rows = rt.dflash2.ws.q_rows;
-    sopts.draft_top_k = rt.dflash2.cfg.selector_top_k;
+  if (num_draft_k > 0) {
+    if (rt.dflash2.active) {
+      sopts.draft_cand_ids = rt.dflash2.ws.cand_ids;
+      sopts.draft_q_rows = rt.dflash2.ws.q_rows;
+      sopts.draft_top_k = rt.dflash2.cfg.selector_top_k;
+    } else {
+      sopts.draft_cand_ids = rt.d_draft_cand_ids;
+      sopts.draft_q_rows = rt.d_draft_q_rows;
+      sopts.draft_top_k = kernels::kTp2MergedTopK;
+    }
+  } else if (draft_prob_slot >= 0) {
+    sopts.d_sampled_prob_out = rt.d_draft_probs + draft_prob_slot;
+    sopts.d_out_cand_ids =
+        rt.d_draft_cand_ids +
+        static_cast<size_t>(draft_prob_slot) * kernels::kTp2MergedTopK;
+    sopts.d_out_q_rows =
+        rt.d_draft_q_rows +
+        static_cast<size_t>(draft_prob_slot) * kernels::kTp2MergedTopK;
+    sopts.out_top_k = kernels::kTp2MergedTopK;
   }
   return kernels::tp2_merge_and_mtp_sample(
       rt.pkt_rank0, rt.pkt_rank1,
@@ -1021,17 +927,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_mtp_draft_step_on_stream(
                                     static_cast<int32_t>(rt.attn_kv.size()),
                                     mtp_kv_before, 1, cfg, s, dev_bkt));
   EDGENG_TRY(run_mtp_mlp_and_moe(rt, 1, cfg, s));
-  EDGENG_TRY(run_lm_head_and_sample(
+  return run_lm_head_and_sample(
       rt, mw.final_mixer, rt.mtp_hc, 1, 0, temperature, /*use_draft_i4=*/true,
-      cfg, s, /*rand_u_offset=*/std::max(0, draft_prob_slot)));
-  if (draft_prob_slot >= 0) {
-    extract_draft_prob_kernel<<<1, 32, 0, s>>>(
-        rt.pkt_rank0, rt.pkt_rank1, rt.d_accepted_tokens, temperature,
-        rt.d_temperatures, rt.d_top_p, rt.d_top_k,
-        rt.d_draft_probs + draft_prob_slot);
-    EDGENG_CUDA_CHECK(cudaGetLastError());
-  }
-  return Status::ok();
+      cfg, s, /*rand_u_offset=*/std::max(0, draft_prob_slot), draft_prob_slot);
 }
 
 template <typename KernelsT, typename Qwen4T>
@@ -1051,16 +949,9 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_mtp_layer(
   auto run_mtp_tail = [&](cudaStream_t s) -> Status {
     EDGENG_TRY(run_mtp_mlp_and_moe(rt, T, cfg, s));
     if (do_sample) {
-      EDGENG_TRY(run_lm_head_and_sample(rt, mw.final_mixer, rt.mtp_hc, 1, 0,
-                                        temperature, /*use_draft_i4=*/true, cfg,
-                                        s));
-      if (draft_prob_slot >= 0) {
-        extract_draft_prob_kernel<<<1, 32, 0, s>>>(
-            rt.pkt_rank0, rt.pkt_rank1, rt.d_accepted_tokens, temperature,
-            rt.d_temperatures, rt.d_top_p, rt.d_top_k,
-            rt.d_draft_probs + draft_prob_slot);
-        EDGENG_CUDA_CHECK(cudaGetLastError());
-      }
+      return run_lm_head_and_sample(rt, mw.final_mixer, rt.mtp_hc, 1, 0,
+                                    temperature, /*use_draft_i4=*/true, cfg, s,
+                                    /*rand_u_offset=*/0, draft_prob_slot);
     }
     return Status::ok();
   };
@@ -1121,31 +1012,19 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_fast_commit_on_rank(
         stream));
   }
 
-  // 2. All 30 GDN layers: commit conv_state + commit FP32 delta-rule state!
+  // 2. All 30 GDN layers: fused multi-layer conv_state + FP32 delta-rule state
+  //    commit (2 kernels total instead of 60 per-layer launches).
   kernels::GdnConfig commit_cfg = rt.gdn_cfg;
   commit_cfg.qkv_row_stride =
-      (2 * commit_cfg.num_k_heads + commit_cfg.num_v_heads) *
-      commit_cfg.head_dim;
+      0; // vb.qkv_raw is tightly packed [max_W, D_qkv_l]
   commit_cfg.force_fp32_verify = false;
 
-  const int32_t num_gdn = static_cast<int32_t>(rt.gdn_states.size());
-  for (int32_t i = 0; i < num_gdn; ++i) {
-    const auto &vb = rt.gdn_verify_buf[static_cast<size_t>(i)];
-    EDGENG_TRY(kops_.gdn_commit_conv_state(
-        vb.qkv_raw, rt.gdn_convs[static_cast<size_t>(i)], rt.d_num_accept,
-        commit_cfg, stream));
-
-    kernels::GdnWorkspace cws{};
-    cws.q_f32 = vb.q_f32;
-    cws.k_f32 = vb.k_f32;
-    cws.v_f32 = vb.v_f32;
-    cws.alpha_f32 = vb.alpha_f32;
-    cws.beta_f32 = vb.beta_f32;
-    cws.o_f32 = rt.gdn_ws.o_f32;
-    EDGENG_TRY(kops_.gdn_recurrence(
-        cws, rt.gdn_states[static_cast<size_t>(i)], verify_W, rt.d_num_accept,
-        /*write_state=*/true, /*write_output=*/false, commit_cfg, stream));
-  }
+  kernels::GdnMultiLayerCommitDesc desc{};
+  desc.batch_size = 1;
+  desc.num_layers = static_cast<int32_t>(rt.gdn_states.size());
+  desc.slot_layers[0] = rt.gdn_commit_ptrs;
+  EDGENG_TRY(kops_.gdn_commit_layers_batch(desc, verify_W, rt.d_num_accept,
+                                           commit_cfg, stream));
 
   // 3. Select `last_hc = hc_verify[*d_num_accept - 1]` on device.
   return launch_qwen4_select_row(rt.hc_verify, rt.last_hc, rt.d_num_accept, 0,
@@ -1928,35 +1807,18 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_fast_commit_batch(
   }
 
   kernels::GdnConfig commit_cfg = rt.gdn_cfg;
-  commit_cfg.qkv_row_stride =
-      (2 * commit_cfg.num_k_heads + commit_cfg.num_v_heads) *
-      commit_cfg.head_dim;
+  commit_cfg.qkv_row_stride = 0;
   commit_cfg.force_fp32_verify = false;
 
-  const int32_t num_gdn = static_cast<int32_t>(rt.slots[0].gdn_states.size());
-  for (int32_t i = 0; i < num_gdn; ++i) {
-    kernels::GdnBatchSlots gslots;
-    gslots.batch_size = B;
-    for (int32_t b = 0; b < B; ++b) {
-      auto &sl = rt.slots[static_cast<size_t>(slot_ids[b])];
-      const auto &vb = sl.gdn_verify_buf[static_cast<size_t>(i)];
-      gslots.conv_state[b] = sl.gdn_convs[static_cast<size_t>(i)];
-      gslots.qkv_raw_save[b] = vb.qkv_raw;
-      gslots.state_s[b] = sl.gdn_states[static_cast<size_t>(i)];
-      gslots.q_f32[b] = vb.q_f32;
-      gslots.k_f32[b] = vb.k_f32;
-      gslots.v_f32[b] = vb.v_f32;
-      gslots.alpha_f32[b] = vb.alpha_f32;
-      gslots.beta_f32[b] = vb.beta_f32;
-      gslots.o_f32[b] = rt.gdn_ws.o_f32;
-    }
-    EDGENG_TRY(kops_.gdn_commit_conv_state_batch(gslots, rt.d_num_accept,
-                                                 commit_cfg, stream));
-    EDGENG_TRY(kops_.gdn_recurrence_batch(gslots, verify_W, rt.d_num_accept,
-                                          /*write_state=*/true,
-                                          /*write_output=*/false, commit_cfg,
-                                          stream));
+  kernels::GdnMultiLayerCommitDesc desc{};
+  desc.batch_size = B;
+  desc.num_layers = static_cast<int32_t>(rt.slots[0].gdn_states.size());
+  for (int32_t b = 0; b < B; ++b) {
+    desc.slot_layers[b] =
+        rt.slots[static_cast<size_t>(slot_ids[b])].d_gdn_commit_ptrs;
   }
+  EDGENG_TRY(kops_.gdn_commit_layers_batch(desc, verify_W, rt.d_num_accept,
+                                           commit_cfg, stream));
 
   for (int32_t b = 0; b < B; ++b) {
     auto &sl = rt.slots[static_cast<size_t>(slot_ids[b])];
@@ -2026,7 +1888,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_fast_commit_batch(
   template Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_lm_head_and_sample(   \
       RankRuntime<KernelsT, Qwen4T> &,                                         \
       const Qwen4GatedResidualWeights<KernelsT> &, __nv_bfloat16 *, int32_t,   \
-      int32_t, float, bool, const Qwen4Config &, cudaStream_t, int32_t);       \
+      int32_t, float, bool, const Qwen4Config &, cudaStream_t, int32_t,        \
+      int32_t);                                                                \
   template Status Qwen4EngineImpl<KernelsT, Qwen4T>::run_mtp_kv_only(          \
       RankRuntime<KernelsT, Qwen4T> &, const __nv_bfloat16 *,                  \
       const __nv_bfloat16 *, int32_t, int32_t, const Qwen4Config &,            \

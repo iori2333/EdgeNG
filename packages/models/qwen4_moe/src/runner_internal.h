@@ -97,9 +97,28 @@ template <typename Qwen4T> struct RankSeqSlot {
   std::vector<FullAttnCacheSlot<Qwen4T>> attn_kv; // shared KV + rings
   FullAttnCacheSlot<Qwen4T> mtp_kv;               // shared KV + ring
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf; // 30 layers x max_W
-  int32_t *d_page_table = nullptr;                // [max_logical_pages]
-  uint32_t *d_page_hit_counts = nullptr;          // Rank 0 [max_logical_p]
+  kernels::GdnLayerCommitPointers *d_gdn_commit_ptrs = nullptr; // [30]
+  int32_t *d_page_table = nullptr;       // [max_logical_pages]
+  uint32_t *d_page_hit_counts = nullptr; // Rank 0 [max_logical_p]
   bool has_host_pages = false;
+};
+
+// Packed POD structs for single-DMA H2D/D2H step control transfers.
+struct alignas(16) Qwen4StepInputPack {
+  float rand_u[kMaxExchangeTokens];
+  float rand_u_res[kMaxExchangeTokens];
+  float temperatures[kMaxBatchSlots];
+  float top_p[kMaxBatchSlots];
+  int32_t top_k[kMaxBatchSlots];
+  int32_t kv_lens[kMaxBatchSlots];
+  int32_t slot_mapping[kMaxExchangeTokens];
+  int32_t pos_ids[kMaxExchangeTokens * 3];
+};
+
+struct alignas(16) Qwen4StepOutputPack {
+  int32_t accepted_tokens[kMaxExchangeTokens];
+  int32_t num_accept[kMaxBatchSlots];
+  uint32_t stop_flag[kMaxBatchSlots];
 };
 
 template <typename KernelsT, typename Qwen4T> struct RankRuntime {
@@ -138,6 +157,7 @@ template <typename KernelsT, typename Qwen4T> struct RankRuntime {
   std::vector<FullAttnCacheSlot<Qwen4T>> attn_kv;
   FullAttnCacheSlot<Qwen4T> mtp_kv;
   std::vector<GdnVerifyCommitBuf> gdn_verify_buf;
+  kernels::GdnLayerCommitPointers *gdn_commit_ptrs = nullptr;
   int32_t *page_table = nullptr;
   uint32_t *page_hit_counts = nullptr;
   bool active_has_host_pages = false;
@@ -166,6 +186,7 @@ template <typename KernelsT, typename Qwen4T> struct RankRuntime {
     attn_kv = sl.attn_kv;
     mtp_kv = sl.mtp_kv;
     gdn_verify_buf = sl.gdn_verify_buf;
+    gdn_commit_ptrs = sl.d_gdn_commit_ptrs;
     page_table = sl.d_page_table;
     page_hit_counts = sl.d_page_hit_counts;
     active_has_host_pages = sl.has_host_pages;
@@ -187,6 +208,10 @@ template <typename KernelsT, typename Qwen4T> struct RankRuntime {
   IdxElem *q_idx_quant = nullptr;
   IdxScale *q_idx_sc = nullptr;
 
+  Qwen4StepInputPack *d_step_in = nullptr;
+  Qwen4StepOutputPack *d_step_out = nullptr;
+  int32_t *d_prefill_pos_ids = nullptr;
+  int32_t *d_prefill_slot_mapping = nullptr;
   int32_t *d_pos_ids = nullptr;
   int32_t *d_slot_mapping = nullptr;
   int32_t *d_kv_lens = nullptr;
@@ -203,6 +228,8 @@ template <typename KernelsT, typename Qwen4T> struct RankRuntime {
   kernels::LocalTopKPacket *pkt_rank1 = nullptr;
   int32_t *d_draft_tokens = nullptr;
   float *d_draft_probs = nullptr;
+  int32_t *d_draft_cand_ids = nullptr;
+  float *d_draft_q_rows = nullptr;
   float *d_rand_u = nullptr;
   float *d_rand_u_res = nullptr;
   float *d_temperatures = nullptr;
@@ -226,6 +253,8 @@ template <typename KernelsT, typename Qwen4T> struct RankRuntime {
   MoeWs moe_ws;
 
   // Pinned host staging buffers for low-latency H2D/D2H transfers.
+  PinnedHostBuffer<Qwen4StepInputPack> h_step_in;
+  PinnedHostBuffer<Qwen4StepOutputPack> h_step_out;
   PinnedHostBuffer<uint16_t> h_embed_pin;
   PinnedHostBuffer<uint16_t> h_ple_pin;
   PinnedHostBuffer<int32_t> h_pos_pin;
@@ -606,7 +635,8 @@ struct Qwen4EngineImpl final : public Qwen4DualGpuEngine::Impl {
       RankRt &rt, const Qwen4GatedResidualWeights<KernelsT> &mixer,
       __nv_bfloat16 *hc_src, int32_t M_logits, int32_t num_draft_k,
       float temperature, bool use_draft_lowbit, const Qwen4Config &cfg,
-      cudaStream_t stream, int32_t rand_u_offset = 0);
+      cudaStream_t stream, int32_t rand_u_offset = 0,
+      int32_t draft_prob_slot = -1);
   Status run_mtp_kv_only(RankRt &rt, const __nv_bfloat16 *embed_in,
                          const __nv_bfloat16 *hc_in, int32_t mtp_kv_before,
                          int32_t T, const Qwen4Config &cfg, cudaStream_t stream,

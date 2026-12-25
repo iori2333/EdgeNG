@@ -478,16 +478,28 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::prefill_chunks_impl(
         chunk_max_pos = std::max(chunk_max_pos, p);
       }
     }
-    r0.h_rand_u_pin[0] = u_rand;
-    r0.h_rand_u_res_pin[0] = Impl::next_uniform(rng_state_);
-    r0.h_temps_pin[0] = temperature;
-    r0.h_top_p_pin[0] = top_p;
-    r0.h_top_k_pin[0] = top_k;
+    auto &pin_in = r0.h_step_in[0];
+    pin_in.rand_u[0] = u_rand;
+    pin_in.rand_u_res[0] = Impl::next_uniform(rng_state_);
+    pin_in.temperatures[0] = temperature;
+    pin_in.top_p[0] = top_p;
+    pin_in.top_k[0] = top_k;
 
     auto st = workers.run_all([&](int rank, int dev_id) -> Status {
       CudaDeviceGuard guard(dev_id);
       auto &rt = *ranks[static_cast<size_t>(rank)];
       rt.bind_slot(slot_id);
+      struct PrefillPosSlotGuard {
+        RankRt &r;
+        explicit PrefillPosSlotGuard(RankRt &rt_in) : r(rt_in) {
+          r.d_pos_ids = r.d_prefill_pos_ids;
+          r.d_slot_mapping = r.d_prefill_slot_mapping;
+        }
+        ~PrefillPosSlotGuard() {
+          r.d_pos_ids = r.d_step_in->pos_ids;
+          r.d_slot_mapping = r.d_step_in->slot_mapping;
+        }
+      } pos_slot_guard(rt);
       cudaStream_t stream = rt.stream.get();
 
       EDGENG_CUDA_CHECK(
@@ -613,20 +625,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::prefill_chunks_impl(
         return r_st;
 
       if (is_last_chunk) {
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_rand_u, r0.h_rand_u_pin.data(),
-                                          sizeof(float), cudaMemcpyHostToDevice,
-                                          stream));
-        EDGENG_CUDA_CHECK(
-            cudaMemcpyAsync(rt.d_rand_u_res, r0.h_rand_u_res_pin.data(),
-                            sizeof(float), cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_temperatures,
-                                          r0.h_temps_pin.data(), sizeof(float),
-                                          cudaMemcpyHostToDevice, stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_p, r0.h_top_p_pin.data(),
-                                          sizeof(float), cudaMemcpyHostToDevice,
-                                          stream));
-        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_top_k, r0.h_top_k_pin.data(),
-                                          sizeof(int32_t),
+        EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.d_step_in, r0.h_step_in.data(),
+                                          sizeof(Qwen4StepInputPack),
                                           cudaMemcpyHostToDevice, stream));
         r_st =
             run_lm_head_and_sample(rt, rt.weights.final_mixer, rt.last_hc, 1, 0,
@@ -634,11 +634,8 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::prefill_chunks_impl(
         if (!r_st.is_ok())
           return r_st;
         if (rank == 0) {
-          EDGENG_CUDA_CHECK(
-              cudaMemcpyAsync(rt.h_sample_out_pin.data(), rt.d_accepted_tokens,
-                              sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_sample_out_pin.data() + 1,
-                                            rt.d_stop_flag, sizeof(uint32_t),
+          EDGENG_CUDA_CHECK(cudaMemcpyAsync(rt.h_step_out.data(), rt.d_step_out,
+                                            sizeof(Qwen4StepOutputPack),
                                             cudaMemcpyDeviceToHost, stream));
         }
       }
@@ -677,9 +674,10 @@ Status Qwen4EngineImpl<KernelsT, Qwen4T>::prefill_chunks_impl(
 
   done_out = (cursor_inout >= num_tokens);
   if (done_out) {
-    first_token_out = ranks[0]->h_sample_out_pin[0];
+    const auto &out_pack = ranks[0]->h_step_out[0];
+    first_token_out = out_pack.accepted_tokens[0];
     sl.pending_tok = first_token_out;
-    const bool hit_eos = (ranks[0]->h_sample_out_pin[1] != 0);
+    const bool hit_eos = (out_pack.stop_flag[0] != 0);
     if (stats_out) {
       const auto t1 = std::chrono::steady_clock::now();
       stats_out->tokens_emitted = 1;

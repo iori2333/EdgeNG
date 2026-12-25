@@ -1004,6 +1004,10 @@ void test_parallel_spi(const std::vector<int> &device_ids) {
                     cudaStream_t) override {
       return Status::ok();
     }
+    Status all_gather_small(const void *, void *, size_t, size_t, int,
+                            cudaStream_t) override {
+      return Status::ok();
+    }
 
   private:
     std::vector<int> devs_;

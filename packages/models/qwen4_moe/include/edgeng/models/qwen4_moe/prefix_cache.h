@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-#include "edgeng/kernels/sm86/sparse_attn.h"
+#include "edgeng/models/qwen4_moe/arch_ops.h"
 #include "edgeng/spi/types.h"
 
 namespace edgeng::models::qwen4_moe {
@@ -50,8 +50,9 @@ struct Qwen4PrefixCacheStats {
 
 // Lightweight per-rank, per-slot device pointer view bound once during init.
 // All slots on a rank share the same unified physical KV page pool pointers
-// (`k_cache`, `v_cache`, `k_scales`, `v_scales`, `k_comp_i8`, `k_comp_scale`),
-// while recurrent states and indexer raw rings remain per-slot.
+// (`k_cache`, `v_cache`, `k_scales`, `v_scales`, `k_comp`, `k_comp_scale`)
+// stored as architecture-agnostic byte slabs, while recurrent states and
+// indexer raw rings remain per-slot.
 struct RankStatePointers {
   int rank = 0;
   int device_id = 0;
@@ -61,9 +62,13 @@ struct RankStatePointers {
   int32_t num_attn_layers = 0; // 10 main + (1 MTP if present)
   int32_t attn_hkv_local = 1;
   int32_t attn_head_dim = 256;
-  // Total page capacity of `k_comp_i8` / `k_comp_scale` in GPU VRAM. When
+  size_t kv_elem_bytes = 1;
+  size_t kv_scale_bytes = 4;
+  size_t idx_elem_bytes = 1;
+  size_t idx_scale_bytes = 4;
+  // Total page capacity of `k_comp` / `k_comp_scale` in GPU VRAM. When
   // >= `total_gpu_kv_pages + max_host_kv_pages`, every D2H page offload also
-  // mirrors its 528B compressed indexer key into GPU slot `total_gpu_kv_pages +
+  // mirrors its compressed indexer key into GPU slot `total_gpu_kv_pages +
   // host_page_id` so Indexer Top-K stays 100% HBM-resident.
   int32_t k_comp_capacity_pages = 0;
   bool has_mtp = false;
@@ -73,12 +78,12 @@ struct RankStatePointers {
   __nv_bfloat16 *ple_conv_state = nullptr;
   __nv_bfloat16 *last_hc = nullptr;
 
-  std::vector<int8_t *> k_cache;
-  std::vector<int8_t *> v_cache;
-  std::vector<float *> k_scales;
-  std::vector<float *> v_scales;
-  std::vector<int8_t *> k_comp_i8;
-  std::vector<float *> k_comp_scale;
+  std::vector<uint8_t *> k_cache;
+  std::vector<uint8_t *> v_cache;
+  std::vector<uint8_t *> k_scales;
+  std::vector<uint8_t *> v_scales;
+  std::vector<uint8_t *> k_comp;
+  std::vector<uint8_t *> k_comp_scale;
   std::vector<float *> k_raw_ring;
   std::vector<int32_t *> k_pos_ring;
 

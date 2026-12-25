@@ -74,6 +74,16 @@ public:
   virtual Status p2p_copy(const void *send_buf, void *recv_buf, size_t bytes,
                           int src_rank, int dst_rank, int rank,
                           cudaStream_t stream) = 0;
+
+  // Graph-safe small-payload AllGather (e.g., TP vocab Top-K packets).
+  // Rank `rank` provides `per_rank_bytes` at `send_buf` and receives every
+  // rank r's bytes at `static_cast<uint8_t*>(recv_all_buf) + r * stride`,
+  // where `stride = recv_rank_stride_bytes ? recv_rank_stride_bytes :
+  // per_rank_bytes`.
+  virtual Status all_gather_small(const void *send_buf, void *recv_all_buf,
+                                  size_t per_rank_bytes,
+                                  size_t recv_rank_stride_bytes, int rank,
+                                  cudaStream_t stream) = 0;
 };
 
 using CommFactoryFn =

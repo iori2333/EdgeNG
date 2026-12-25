@@ -16,8 +16,7 @@
 
 #include "edgeng/common/cuda_utils.h"
 #include "edgeng/io/safetensors.h"
-#include "edgeng/kernels/sm86/int8_linear.h"
-#include "edgeng/kernels/sm86/mhc_router_sample.h"
+#include "edgeng/models/qwen4_moe/arch_dispatch.h"
 #include "edgeng/models/qwen4_moe/config.h"
 #include "edgeng/models/qwen4_moe/parallel_plan.h"
 #include "edgeng/models/qwen4_moe/ple_host_table.h"
@@ -27,7 +26,6 @@
 #include "edgeng/spi/model_runner.h"
 
 using namespace edgeng;
-using namespace edgeng::kernels::sm86;
 using namespace edgeng::models::qwen4_moe;
 
 namespace {
@@ -82,10 +80,80 @@ template <typename T> T *gpu_alloc(size_t n) {
   return d;
 }
 
+void *gpu_alloc_bytes(size_t bytes) {
+  void *d = nullptr;
+  cudaMalloc(&d, bytes > 0 ? bytes : 16);
+  if (bytes > 0)
+    cudaMemset(d, 0, bytes);
+  return d;
+}
+
+template <typename KernelsT> struct OwnedQuantWeight {
+  void *data_buf = nullptr;
+  void *scale_buf = nullptr;
+  typename KernelsT::LinearWeight view{};
+
+  void init(const KernelsT &kops, const __nv_bfloat16 *d_bf16, int32_t N,
+            int32_t K) {
+    const auto fp = kops.weight_footprint(N, K);
+    data_buf = gpu_alloc_bytes(fp.data_bytes);
+    scale_buf = gpu_alloc_bytes(fp.scale_bytes);
+    view = kops.bind_weight(N, K, data_buf, scale_buf);
+    kops.quantize_weight_rows(d_bf16, view, 0, N, nullptr);
+  }
+  ~OwnedQuantWeight() {
+    if (data_buf)
+      cudaFree(data_buf);
+    if (scale_buf)
+      cudaFree(scale_buf);
+  }
+};
+
+template <typename KernelsT> struct OwnedQuantAct {
+  void *data_buf = nullptr;
+  void *scale_buf = nullptr;
+  typename KernelsT::QuantAct view{};
+
+  void init(const KernelsT &kops, int32_t M, int32_t K) {
+    data_buf = gpu_alloc_bytes(kops.act_data_bytes(M, K));
+    scale_buf = gpu_alloc_bytes(kops.act_scale_bytes(M, K));
+    view = kops.bind_act(data_buf, scale_buf);
+  }
+  ~OwnedQuantAct() {
+    if (data_buf)
+      cudaFree(data_buf);
+    if (scale_buf)
+      cudaFree(scale_buf);
+  }
+};
+
+template <typename Qwen4T> struct OwnedDraftLmHead {
+  void *data_buf = nullptr;
+  void *scale_buf = nullptr;
+  typename Qwen4T::DraftLmHeadWeights view{};
+
+  Status init(const Qwen4T &qops, const __nv_bfloat16 *d_bf16, int32_t N,
+              int32_t K) {
+    const auto fp = qops.draft_lm_head_footprint(N, K);
+    data_buf = gpu_alloc_bytes(fp.data_bytes);
+    scale_buf = gpu_alloc_bytes(fp.scale_bytes);
+    view = qops.bind_draft_lm_head(N, K, data_buf, scale_buf);
+    return qops.quantize_draft_lm_head_bf16_rows(d_bf16, view, 0, N, nullptr);
+  }
+  ~OwnedDraftLmHead() {
+    if (data_buf)
+      cudaFree(data_buf);
+    if (scale_buf)
+      cudaFree(scale_buf);
+  }
+};
+
 // ============================================================================
 // Test 1: Qwen4GatedResidual (with and without fused PostInject)
 // ============================================================================
-bool test_gated_residual(std::mt19937 &rng) {
+template <typename KernelsT, typename Qwen4T>
+bool test_gated_residual_impl(const KernelsT &kops, const Qwen4T &qops,
+                              std::mt19937 &rng) {
   constexpr int32_t T = 6;
   constexpr int32_t H = 2048;
   constexpr int32_t H4 = 8192;
@@ -182,47 +250,43 @@ bool test_gated_residual(std::mt19937 &rng) {
   auto *d_dbf = gpu_alloc_copy(h_down_bf);
   auto *d_ubf = gpu_alloc_copy(h_up_bf);
 
-  Sm86Int8LinearWeights w_down{R, H4, gpu_alloc<int8_t>(R * H4),
-                               gpu_alloc<float>(R), nullptr};
-  Sm86Int8LinearWeights w_up{H4, R, gpu_alloc<int8_t>(H4 * R),
-                             gpu_alloc<float>(H4), nullptr};
-  quantize_bf16_weights_per_channel_int8(d_dbf, w_down.weight, w_down.w_scales,
-                                         R, H4, nullptr);
-  quantize_bf16_weights_per_channel_int8(d_ubf, w_up.weight, w_up.w_scales, H4,
-                                         R, nullptr);
+  OwnedQuantWeight<KernelsT> w_down, w_up;
+  w_down.init(kops, d_dbf, R, H4);
+  w_up.init(kops, d_ubf, H4, R);
 
-  Qwen4GatedResidualWorkspace ws{gpu_alloc<__nv_bfloat16>(T * H4),
-                                 gpu_alloc<int8_t>(T * H4),
-                                 gpu_alloc<float>(T),
-                                 gpu_alloc<__nv_bfloat16>(T * R),
-                                 gpu_alloc<int8_t>(T * R),
-                                 gpu_alloc<float>(T),
-                                 gpu_alloc<__nv_bfloat16>(T * H4)};
-  Int8LinearWorkspace lws{gpu_alloc<float>(T * H4 * 8), T * H4 * 8};
+  OwnedQuantAct<KernelsT> xn_q, dn_q, out_q;
+  xn_q.init(kops, T, H4);
+  dn_q.init(kops, T, R);
+  out_q.init(kops, T, H);
+
+  Qwen4GatedResidualWorkspace<KernelsT> ws{};
+  ws.x_norm_bf16 = gpu_alloc<__nv_bfloat16>(T * H4);
+  ws.x_norm_quant = xn_q.view;
+  ws.down_bf16 = gpu_alloc<__nv_bfloat16>(T * R);
+  ws.down_quant = dn_q.view;
+  ws.up_bf16 = gpu_alloc<__nv_bfloat16>(T * H4);
+  kernels::LinearWorkspace lws{gpu_alloc<float>(T * H4 * 8), T * H4 * 8};
 
   auto *d_out_bf = gpu_alloc<__nv_bfloat16>(T * H);
-  auto *d_out_i8 = gpu_alloc<int8_t>(T * H);
-  auto *d_out_sc = gpu_alloc<float>(T);
   auto *d_next_a = gpu_alloc<float>(T * 4);
 
-  auto st = launch_qwen4_gated_residual({.x_hc = d_xhc,
-                                         .prev_sub_out = d_sub,
-                                         .prev_shared_out = d_shr,
-                                         .prev_shared_gate_logit = d_sg,
-                                         .prev_alpha_inj = d_pa,
-                                         .hc_norm_w = d_nw,
-                                         .block_inject_w = d_iw,
-                                         .down_w = &w_down,
-                                         .up_w = &w_up,
-                                         .out_bf16 = d_out_bf,
-                                         .out_int8 = d_out_i8,
-                                         .out_scales = d_out_sc,
-                                         .next_alpha_inj = d_next_a,
-                                         .num_tokens = T,
-                                         .eps = eps,
-                                         .ws = &ws,
-                                         .lin_ws = &lws},
-                                        nullptr);
+  auto st = qops.launch_gated_residual({.x_hc = d_xhc,
+                                        .prev_sub_out = d_sub,
+                                        .prev_shared_out = d_shr,
+                                        .prev_shared_gate_logit = d_sg,
+                                        .prev_alpha_inj = d_pa,
+                                        .hc_norm_w = d_nw,
+                                        .block_inject_w = d_iw,
+                                        .down_w = &w_down.view,
+                                        .up_w = &w_up.view,
+                                        .out_bf16 = d_out_bf,
+                                        .out_quant = out_q.view,
+                                        .next_alpha_inj = d_next_a,
+                                        .num_tokens = T,
+                                        .eps = eps,
+                                        .ws = &ws,
+                                        .lin_ws = &lws},
+                                       nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok()) {
     std::printf("GatedResidual launch failed: %s\n", st.message.c_str());
@@ -251,30 +315,30 @@ bool test_gated_residual(std::mt19937 &rng) {
   cudaFree(d_iw);
   cudaFree(d_dbf);
   cudaFree(d_ubf);
-  cudaFree(w_down.weight);
-  cudaFree(w_down.w_scales);
-  cudaFree(w_up.weight);
-  cudaFree(w_up.w_scales);
   cudaFree(ws.x_norm_bf16);
-  cudaFree(ws.x_norm_int8);
-  cudaFree(ws.x_norm_scales);
   cudaFree(ws.down_bf16);
-  cudaFree(ws.down_int8);
-  cudaFree(ws.down_scales);
   cudaFree(ws.up_bf16);
   cudaFree(lws.splitk_acc);
   cudaFree(d_out_bf);
-  cudaFree(d_out_i8);
-  cudaFree(d_out_sc);
   cudaFree(d_next_a);
 
   return cos_out > 0.999 && cos_xhc > 0.9999 && err_a < 1e-2f;
 }
 
+bool test_gated_residual(std::mt19937 &rng) {
+  bool ok = false;
+  auto st = dispatch_current_device_qwen4_arch([&](auto kops, auto qops) {
+    ok = test_gated_residual_impl(kops, qops, rng);
+    return Status::ok();
+  });
+  return st.is_ok() && ok;
+}
+
 // ============================================================================
 // Test 2: Layer 1 PLE (Dilated Conv k=4 d=3 + Sqrt-Sign Gate + Verify/Commit)
 // ============================================================================
-bool test_ple_layer(std::mt19937 &rng) {
+template <typename KernelsT>
+bool test_ple_layer_impl(const KernelsT &kops, std::mt19937 &rng) {
   constexpr int32_t T = 12;
   constexpr int32_t H = 2048;
   constexpr int32_t H4 = 8192;
@@ -293,45 +357,46 @@ bool test_ple_layer(std::mt19937 &rng) {
 
   auto *d_kw_bf = gpu_alloc_copy(h_kw);
   auto *d_vw_bf = gpu_alloc_copy(h_vw);
-  Sm86Int8LinearWeights w_k{H4, H, gpu_alloc<int8_t>(H4 * H),
-                            gpu_alloc<float>(H4), nullptr};
-  Sm86Int8LinearWeights w_v{H, H, gpu_alloc<int8_t>(H * H), gpu_alloc<float>(H),
-                            nullptr};
-  quantize_bf16_weights_per_channel_int8(d_kw_bf, w_k.weight, w_k.w_scales, H4,
-                                         H, nullptr);
-  quantize_bf16_weights_per_channel_int8(d_vw_bf, w_v.weight, w_v.w_scales, H,
-                                         H, nullptr);
+  OwnedQuantWeight<KernelsT> w_k, w_v;
+  w_k.init(kops, d_kw_bf, H4, H);
+  w_v.init(kops, d_vw_bf, H, H);
 
   auto *d_nk = gpu_alloc_copy(h_nk);
   auto *d_nq = gpu_alloc_copy(h_nq);
   auto *d_nc = gpu_alloc_copy(h_nc);
   auto *d_cw = gpu_alloc_copy(h_cw);
 
-  Qwen4PleWorkspace ws{
-      gpu_alloc<int8_t>(T * H),         gpu_alloc<float>(T),
-      gpu_alloc<__nv_bfloat16>(T * H4), gpu_alloc<__nv_bfloat16>(T * H),
-      gpu_alloc<__nv_bfloat16>(T * H4), gpu_alloc<__nv_bfloat16>(T * H4)};
-  Int8LinearWorkspace lws{gpu_alloc<float>(T * H4 * 8), T * H4 * 8};
+  OwnedQuantAct<KernelsT> emb_q;
+  emb_q.init(kops, T, H);
+  Qwen4PleWorkspace<KernelsT> ws{};
+  ws.emb_quant = emb_q.view;
+  ws.k_bf16 = gpu_alloc<__nv_bfloat16>(T * H4);
+  ws.v_bf16 = gpu_alloc<__nv_bfloat16>(T * H);
+  ws.gv_bf16 = gpu_alloc<__nv_bfloat16>(T * H4);
+  ws.gv_normed = gpu_alloc<__nv_bfloat16>(T * H4);
+  kernels::LinearWorkspace lws{gpu_alloc<float>(T * H4 * 8), T * H4 * 8};
 
   // Run full 12-token update in one shot.
   auto *d_xhc_full = gpu_alloc_copy(h_xhc0);
   auto *d_emb_full = gpu_alloc_copy(h_emb);
   auto *d_st_full = gpu_alloc_copy(h_state0);
-  auto st = launch_qwen4_ple_layer({.x_hc = d_xhc_full,
-                                    .ple_emb_bf16 = d_emb_full,
-                                    .key_proj = &w_k,
-                                    .value_proj = &w_v,
-                                    .norm_key_w = d_nk,
-                                    .norm_query_w = d_nq,
-                                    .norm_conv_w = d_nc,
-                                    .conv1d_w = d_cw,
-                                    .ple_conv_state = d_st_full,
-                                    .num_tokens = T,
-                                    .eps = eps,
-                                    .update_conv_state = true,
-                                    .ws = &ws,
-                                    .lin_ws = &lws},
-                                   nullptr);
+  auto st = launch_qwen4_ple_layer(
+      kops,
+      Qwen4PleLayerArgs<KernelsT>{.x_hc = d_xhc_full,
+                                  .ple_emb_bf16 = d_emb_full,
+                                  .key_proj = &w_k.view,
+                                  .value_proj = &w_v.view,
+                                  .norm_key_w = d_nk,
+                                  .norm_query_w = d_nq,
+                                  .norm_conv_w = d_nc,
+                                  .conv1d_w = d_cw,
+                                  .ple_conv_state = d_st_full,
+                                  .num_tokens = T,
+                                  .eps = eps,
+                                  .update_conv_state = true,
+                                  .ws = &ws,
+                                  .lin_ws = &lws},
+      nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok())
     return false;
@@ -340,58 +405,64 @@ bool test_ple_layer(std::mt19937 &rng) {
   // 4 tokens, then last 3 tokens -> MUST match full 12-token output & state!
   auto *d_xhc_split = gpu_alloc_copy(h_xhc0);
   auto *d_st_split = gpu_alloc_copy(h_state0);
-  launch_qwen4_ple_layer({.x_hc = d_xhc_split,
-                          .ple_emb_bf16 = d_emb_full,
-                          .key_proj = &w_k,
-                          .value_proj = &w_v,
-                          .norm_key_w = d_nk,
-                          .norm_query_w = d_nq,
-                          .norm_conv_w = d_nc,
-                          .conv1d_w = d_cw,
-                          .ple_conv_state = d_st_split,
-                          .num_tokens = 5,
-                          .eps = eps,
-                          .update_conv_state = true,
-                          .ws = &ws,
-                          .lin_ws = &lws},
-                         nullptr);
+  launch_qwen4_ple_layer(
+      kops,
+      Qwen4PleLayerArgs<KernelsT>{.x_hc = d_xhc_split,
+                                  .ple_emb_bf16 = d_emb_full,
+                                  .key_proj = &w_k.view,
+                                  .value_proj = &w_v.view,
+                                  .norm_key_w = d_nk,
+                                  .norm_query_w = d_nq,
+                                  .norm_conv_w = d_nc,
+                                  .conv1d_w = d_cw,
+                                  .ple_conv_state = d_st_split,
+                                  .num_tokens = 5,
+                                  .eps = eps,
+                                  .update_conv_state = true,
+                                  .ws = &ws,
+                                  .lin_ws = &lws},
+      nullptr);
   // Read-only verify tokens [5..11] (7 tokens), then commit only 4 tokens!
-  launch_qwen4_ple_layer({.x_hc = d_xhc_split + 5 * H4,
-                          .ple_emb_bf16 = d_emb_full + 5 * H,
-                          .key_proj = &w_k,
-                          .value_proj = &w_v,
-                          .norm_key_w = d_nk,
-                          .norm_query_w = d_nq,
-                          .norm_conv_w = d_nc,
-                          .conv1d_w = d_cw,
-                          .ple_conv_state = d_st_split,
-                          .num_tokens = 7,
-                          .eps = eps,
-                          .update_conv_state = false,
-                          .ws = &ws,
-                          .lin_ws = &lws},
-                         nullptr);
+  launch_qwen4_ple_layer(
+      kops,
+      Qwen4PleLayerArgs<KernelsT>{.x_hc = d_xhc_split + 5 * H4,
+                                  .ple_emb_bf16 = d_emb_full + 5 * H,
+                                  .key_proj = &w_k.view,
+                                  .value_proj = &w_v.view,
+                                  .norm_key_w = d_nk,
+                                  .norm_query_w = d_nq,
+                                  .norm_conv_w = d_nc,
+                                  .conv1d_w = d_cw,
+                                  .ple_conv_state = d_st_split,
+                                  .num_tokens = 7,
+                                  .eps = eps,
+                                  .update_conv_state = false,
+                                  .ws = &ws,
+                                  .lin_ws = &lws},
+      nullptr);
   int32_t *d_acc = gpu_alloc_copy(std::vector<int32_t>{4});
   launch_qwen4_ple_commit_conv_state(ws.gv_normed, d_st_split, d_acc, 7,
                                      nullptr);
   // Reset tokens [9..11] in d_xhc_split and re-run them from committed state!
   cudaMemcpy(d_xhc_split + 9 * H4, h_xhc0.data() + 9 * H4, 3 * H4 * 2,
              cudaMemcpyHostToDevice);
-  launch_qwen4_ple_layer({.x_hc = d_xhc_split + 9 * H4,
-                          .ple_emb_bf16 = d_emb_full + 9 * H,
-                          .key_proj = &w_k,
-                          .value_proj = &w_v,
-                          .norm_key_w = d_nk,
-                          .norm_query_w = d_nq,
-                          .norm_conv_w = d_nc,
-                          .conv1d_w = d_cw,
-                          .ple_conv_state = d_st_split,
-                          .num_tokens = 3,
-                          .eps = eps,
-                          .update_conv_state = true,
-                          .ws = &ws,
-                          .lin_ws = &lws},
-                         nullptr);
+  launch_qwen4_ple_layer(
+      kops,
+      Qwen4PleLayerArgs<KernelsT>{.x_hc = d_xhc_split + 9 * H4,
+                                  .ple_emb_bf16 = d_emb_full + 9 * H,
+                                  .key_proj = &w_k.view,
+                                  .value_proj = &w_v.view,
+                                  .norm_key_w = d_nk,
+                                  .norm_query_w = d_nq,
+                                  .norm_conv_w = d_nc,
+                                  .conv1d_w = d_cw,
+                                  .ple_conv_state = d_st_split,
+                                  .num_tokens = 3,
+                                  .eps = eps,
+                                  .update_conv_state = true,
+                                  .ws = &ws,
+                                  .lin_ws = &lws},
+      nullptr);
   cudaDeviceSynchronize();
 
   std::vector<__nv_bfloat16> o_full(T * H4), o_split(T * H4);
@@ -409,16 +480,10 @@ bool test_ple_layer(std::mt19937 &rng) {
 
   cudaFree(d_kw_bf);
   cudaFree(d_vw_bf);
-  cudaFree(w_k.weight);
-  cudaFree(w_k.w_scales);
-  cudaFree(w_v.weight);
-  cudaFree(w_v.w_scales);
   cudaFree(d_nk);
   cudaFree(d_nq);
   cudaFree(d_nc);
   cudaFree(d_cw);
-  cudaFree(ws.emb_int8);
-  cudaFree(ws.emb_scales);
   cudaFree(ws.k_bf16);
   cudaFree(ws.v_bf16);
   cudaFree(ws.gv_bf16);
@@ -434,10 +499,21 @@ bool test_ple_layer(std::mt19937 &rng) {
   return cos_o > 0.9999 && err_s < 1e-2f;
 }
 
+bool test_ple_layer(std::mt19937 &rng) {
+  bool ok = false;
+  auto st = dispatch_current_device_qwen4_arch([&](auto kops, auto /*qops*/) {
+    ok = test_ple_layer_impl(kops, rng);
+    return Status::ok();
+  });
+  return st.is_ok() && ok;
+}
+
 // ============================================================================
-// Test 3: MTP Input Fusion + MTP W8A8 Routed Experts
+// Test 3: MTP Input Fusion + MTP Quantized Routed Experts
 // ============================================================================
-bool test_mtp_ops(std::mt19937 &rng) {
+template <typename KernelsT, typename Qwen4T>
+bool test_mtp_ops_impl(const KernelsT &kops, const Qwen4T &qops,
+                       std::mt19937 &rng) {
   constexpr int32_t T = 4;
   constexpr int32_t H = 2048;
   constexpr int32_t H4 = 8192;
@@ -499,23 +575,23 @@ bool test_mtp_ops(std::mt19937 &rng) {
   auto *d_nh = gpu_alloc_copy(h_nh);
   auto *d_fe_bf = gpu_alloc_copy(h_fe);
   auto *d_fh_bf = gpu_alloc_copy(h_fh);
-  Sm86Int8LinearWeights w_fe{H, H, gpu_alloc<int8_t>(H * H),
-                             gpu_alloc<float>(H), nullptr};
-  Sm86Int8LinearWeights w_fh{H, H, gpu_alloc<int8_t>(H * H),
-                             gpu_alloc<float>(H), nullptr};
-  quantize_bf16_weights_per_channel_int8(d_fe_bf, w_fe.weight, w_fe.w_scales, H,
-                                         H, nullptr);
-  quantize_bf16_weights_per_channel_int8(d_fh_bf, w_fh.weight, w_fh.w_scales, H,
-                                         H, nullptr);
+  OwnedQuantWeight<KernelsT> w_fe, w_fh;
+  w_fe.init(kops, d_fe_bf, H, H);
+  w_fh.init(kops, d_fh_bf, H, H);
 
-  Qwen4MtpFuseWorkspace fws{gpu_alloc<int8_t>(T * H), gpu_alloc<float>(T),
-                            gpu_alloc<__nv_bfloat16>(T * H),
-                            gpu_alloc<int8_t>(T * H4), gpu_alloc<float>(T * 4)};
-  Int8LinearWorkspace lws{gpu_alloc<float>(T * H4 * 8), T * H4 * 8};
+  OwnedQuantAct<KernelsT> emb_q, h_q;
+  emb_q.init(kops, T, H);
+  h_q.init(kops, T * 4, H);
+  Qwen4MtpFuseWorkspace<KernelsT> fws{};
+  fws.emb_quant = emb_q.view;
+  fws.e_proj = gpu_alloc<__nv_bfloat16>(T * H);
+  fws.h_quant = h_q.view;
+  kernels::LinearWorkspace lws{gpu_alloc<float>(T * H4 * 8), T * H4 * 8};
   auto *d_out = gpu_alloc<__nv_bfloat16>(T * H4);
 
-  auto st = launch_qwen4_mtp_input_fuse(d_emb, d_hc, d_ne, d_nh, w_fe, w_fh,
-                                        d_out, T, eps, fws, &lws, nullptr);
+  auto st =
+      qops.launch_mtp_input_fuse(d_emb, d_hc, d_ne, d_nh, w_fe.view, w_fh.view,
+                                 d_out, T, eps, fws, &lws, nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok())
     return false;
@@ -523,7 +599,7 @@ bool test_mtp_ops(std::mt19937 &rng) {
   cudaMemcpy(h_out.data(), d_out, T * H4 * 2, cudaMemcpyDeviceToHost);
   const double cos_fuse = cosine_sim(bf16_to_f32(h_out), ref_out);
 
-  // Also test MTP W8A8 experts!
+  // Also test MTP quantized experts!
   auto h_x = rand_bf16(T * H, 0.5f, rng);
   auto h_gu = rand_bf16(E * 2 * I * H, 0.04f, rng);
   auto h_dn = rand_bf16(E * H * I, 0.04f, rng);
@@ -564,46 +640,40 @@ bool test_mtp_ops(std::mt19937 &rng) {
   }
 
   auto *d_x_bf = gpu_alloc_copy(h_x);
-  auto *d_x_i8 = gpu_alloc<int8_t>(T * H);
-  auto *d_x_sc = gpu_alloc<float>(T);
-  launch_quantize_bf16_rows_int8(d_x_bf, d_x_i8, d_x_sc, T, H, nullptr);
+  OwnedQuantAct<KernelsT> x_q, inter_q;
+  x_q.init(kops, T, H);
+  inter_q.init(kops, T * 8, I);
+  kops.quantize_act(d_x_bf, x_q.view, T, H, nullptr);
 
   auto *d_gu_bf = gpu_alloc_copy(h_gu);
   auto *d_dn_bf = gpu_alloc_copy(h_dn);
-  auto *d_gu_i8 = gpu_alloc<int8_t>(E * 2 * I * H);
-  auto *d_gu_sc = gpu_alloc<float>(E * 2 * I);
-  auto *d_dn_i8 = gpu_alloc<int8_t>(E * H * I);
-  auto *d_dn_sc = gpu_alloc<float>(E * H);
-  quantize_bf16_weights_per_channel_int8(d_gu_bf, d_gu_i8, d_gu_sc, E * 2 * I,
-                                         H, nullptr);
-  quantize_bf16_weights_per_channel_int8(d_dn_bf, d_dn_i8, d_dn_sc, E * H, I,
-                                         nullptr);
+  OwnedQuantWeight<KernelsT> w_gu, w_dn;
+  w_gu.init(kops, d_gu_bf, E * 2 * I, H);
+  w_dn.init(kops, d_dn_bf, E * H, I);
 
   auto *d_off = gpu_alloc_copy(h_off);
   auto *d_toks = gpu_alloc_copy(h_toks);
   auto *d_wts = gpu_alloc_copy(h_wts);
   auto *d_tot = gpu_alloc_copy(std::vector<int32_t>{total_p});
   auto *d_moe_out = gpu_alloc<__nv_bfloat16>(T * H);
-  Qwen4MtpMoeWorkspace mws{gpu_alloc<float>(T * 8 * I),
-                           gpu_alloc<int8_t>(T * 8 * I),
-                           gpu_alloc<float>(T * 8), gpu_alloc<int32_t>(T * 8),
-                           gpu_alloc<float>(T * H)};
+  Qwen4MtpMoeWorkspace<KernelsT> mws{};
+  mws.inter_f32 = gpu_alloc<float>(T * 8 * I);
+  mws.inter_quant = inter_q.view;
+  mws.pair_to_expert = gpu_alloc<int32_t>(T * 8);
+  mws.out_f32 = gpu_alloc<float>(T * H);
 
-  st = launch_qwen4_mtp_w8a8_experts({.x_int8 = d_x_i8,
-                                      .x_scales = d_x_sc,
-                                      .gate_up_i8 = d_gu_i8,
-                                      .gate_up_scales = d_gu_sc,
-                                      .down_i8 = d_dn_i8,
-                                      .down_scales = d_dn_sc,
-                                      .expert_offsets = d_off,
-                                      .permuted_tok_ids = d_toks,
-                                      .permuted_weights = d_wts,
-                                      .d_total_local_assignments = d_tot,
-                                      .out_bf16 = d_moe_out,
-                                      .ws = &mws,
-                                      .num_tokens = T,
-                                      .num_local_experts = E},
-                                     nullptr);
+  st = qops.launch_mtp_experts({.x = x_q.view,
+                                .gate_up = w_gu.view,
+                                .down = w_dn.view,
+                                .expert_offsets = d_off,
+                                .permuted_tok_ids = d_toks,
+                                .permuted_weights = d_wts,
+                                .d_total_local_assignments = d_tot,
+                                .out_bf16 = d_moe_out,
+                                .ws = &mws,
+                                .num_tokens = T,
+                                .num_local_experts = E},
+                               nullptr);
   cudaDeviceSynchronize();
   if (!st.is_ok())
     return false;
@@ -611,7 +681,7 @@ bool test_mtp_ops(std::mt19937 &rng) {
   std::vector<__nv_bfloat16> h_moe_out(T * H);
   cudaMemcpy(h_moe_out.data(), d_moe_out, T * H * 2, cudaMemcpyDeviceToHost);
   const double cos_moe = cosine_sim(bf16_to_f32(h_moe_out), ref_moe);
-  std::printf("[Test 3] Qwen4MtpInputFuse: cos=%.6f | MtpW8A8Experts: "
+  std::printf("[Test 3] Qwen4MtpInputFuse: cos=%.6f | MtpExperts: "
               "cos=%.6f\n",
               cos_fuse, cos_moe);
 
@@ -621,38 +691,31 @@ bool test_mtp_ops(std::mt19937 &rng) {
   cudaFree(d_nh);
   cudaFree(d_fe_bf);
   cudaFree(d_fh_bf);
-  cudaFree(w_fe.weight);
-  cudaFree(w_fe.w_scales);
-  cudaFree(w_fh.weight);
-  cudaFree(w_fh.w_scales);
-  cudaFree(fws.emb_int8);
-  cudaFree(fws.emb_scales);
   cudaFree(fws.e_proj);
-  cudaFree(fws.h_int8);
-  cudaFree(fws.h_scales);
   cudaFree(lws.splitk_acc);
   cudaFree(d_out);
   cudaFree(d_x_bf);
-  cudaFree(d_x_i8);
-  cudaFree(d_x_sc);
   cudaFree(d_gu_bf);
   cudaFree(d_dn_bf);
-  cudaFree(d_gu_i8);
-  cudaFree(d_gu_sc);
-  cudaFree(d_dn_i8);
-  cudaFree(d_dn_sc);
   cudaFree(d_off);
   cudaFree(d_toks);
   cudaFree(d_wts);
   cudaFree(d_tot);
   cudaFree(d_moe_out);
   cudaFree(mws.inter_f32);
-  cudaFree(mws.inter_i8);
-  cudaFree(mws.inter_scales);
   cudaFree(mws.pair_to_expert);
   cudaFree(mws.out_f32);
 
   return cos_fuse > 0.999 && cos_moe > 0.995;
+}
+
+bool test_mtp_ops(std::mt19937 &rng) {
+  bool ok = false;
+  auto st = dispatch_current_device_qwen4_arch([&](auto kops, auto qops) {
+    ok = test_mtp_ops_impl(kops, qops, rng);
+    return Status::ok();
+  });
+  return st.is_ok() && ok;
 }
 
 // ============================================================================
@@ -694,9 +757,11 @@ bool test_real_config_and_ple() {
 }
 
 // ============================================================================
-// Test 5: Per-64-Group INT4 Draft LMHead Quantize + GEMV vs FP64 Reference
+// Test 5: Low-bit Draft LMHead Quantize + GEMV vs FP64 Reference
 // ============================================================================
-bool test_int4_g64_lm_head(std::mt19937 &rng) {
+template <typename KernelsT, typename Qwen4T>
+bool test_int4_g64_lm_head_impl(const KernelsT &kops, const Qwen4T &qops,
+                                std::mt19937 &rng) {
   constexpr int32_t N = 512;
   constexpr int32_t K = 2048;
   auto h_x = rand_bf16(K, 0.5f, rng);
@@ -713,36 +778,46 @@ bool test_int4_g64_lm_head(std::mt19937 &rng) {
   }
 
   auto *d_x_bf = gpu_alloc_copy(h_x);
-  auto *d_x_i8 = gpu_alloc<int8_t>(K);
-  auto *d_x_sc = gpu_alloc<float>(1);
-  launch_quantize_bf16_rows_int8(d_x_bf, d_x_i8, d_x_sc, 1, K, nullptr);
+  OwnedQuantAct<KernelsT> x_q;
+  x_q.init(kops, 1, K);
+  kops.quantize_act(d_x_bf, x_q.view, 1, K, nullptr);
 
   auto *d_w_bf = gpu_alloc_copy(h_w);
-  Qwen4Int4G64Weights wi4{N, K, gpu_alloc<uint4>(N * 64),
-                          gpu_alloc<__nv_bfloat16>(N * 32)};
-  auto st = quantize_bf16_weights_int4_g64(d_w_bf, wi4.w_q4, wi4.w_scales, N, K,
-                                           nullptr);
-  if (!st.is_ok())
+  OwnedDraftLmHead<Qwen4T> wi4;
+  auto st = wi4.init(qops, d_w_bf, N, K);
+  if (!st.is_ok()) {
+    cudaFree(d_x_bf);
+    cudaFree(d_w_bf);
     return false;
+  }
   auto *d_out = gpu_alloc<__nv_bfloat16>(N);
-  st = launch_qwen4_int4_g64_gemv(d_x_i8, d_x_sc, d_out, wi4, nullptr);
+  st = qops.launch_draft_lm_head_gemv(x_q.view, d_out, wi4.view, nullptr);
   cudaDeviceSynchronize();
-  if (!st.is_ok())
+  if (!st.is_ok()) {
+    cudaFree(d_x_bf);
+    cudaFree(d_w_bf);
+    cudaFree(d_out);
     return false;
+  }
 
   std::vector<__nv_bfloat16> h_out(N);
   cudaMemcpy(h_out.data(), d_out, N * 2, cudaMemcpyDeviceToHost);
   const double cos_i4 = cosine_sim(bf16_to_f32(h_out), ref);
-  std::printf("[Test 5] Qwen4Int4G64 Draft LMHead: cos=%.6f\n", cos_i4);
+  std::printf("[Test 5] Qwen4 Draft LMHead: cos=%.6f\n", cos_i4);
 
   cudaFree(d_x_bf);
-  cudaFree(d_x_i8);
-  cudaFree(d_x_sc);
   cudaFree(d_w_bf);
-  cudaFree(wi4.w_q4);
-  cudaFree(wi4.w_scales);
   cudaFree(d_out);
   return cos_i4 > 0.992;
+}
+
+bool test_int4_g64_lm_head(std::mt19937 &rng) {
+  bool ok = false;
+  auto st = dispatch_current_device_qwen4_arch([&](auto kops, auto qops) {
+    ok = test_int4_g64_lm_head_impl(kops, qops, rng);
+    return Status::ok();
+  });
+  return st.is_ok() && ok;
 }
 
 // ============================================================================
@@ -1145,6 +1220,10 @@ bool test_prefix_cache(std::mt19937 &rng) {
     rp.num_attn_layers = kNumAttn;
     rp.attn_hkv_local = kHkv;
     rp.attn_head_dim = kHd;
+    rp.kv_elem_bytes = sizeof(int8_t);
+    rp.kv_scale_bytes = sizeof(float);
+    rp.idx_elem_bytes = sizeof(int8_t);
+    rp.idx_scale_bytes = sizeof(float);
     rp.has_mtp = true;
     for (int i = 0; i < kNumGdn; ++i) {
       rp.gdn_states.push_back(gpu_alloc<float>(gdn_st_elems));
@@ -1153,12 +1232,13 @@ bool test_prefix_cache(std::mt19937 &rng) {
     rp.ple_conv_state = gpu_alloc<__nv_bfloat16>(8192 * 9);
     rp.last_hc = gpu_alloc<__nv_bfloat16>(8192);
     for (int i = 0; i < kNumAttn; ++i) {
-      rp.k_cache.push_back(shared_k[i]);
-      rp.v_cache.push_back(shared_v[i]);
-      rp.k_scales.push_back(shared_ks[i]);
-      rp.v_scales.push_back(shared_vs[i]);
-      rp.k_comp_i8.push_back(shared_k_comp_i8[i]);
-      rp.k_comp_scale.push_back(shared_k_comp_sc[i]);
+      rp.k_cache.push_back(reinterpret_cast<uint8_t *>(shared_k[i]));
+      rp.v_cache.push_back(reinterpret_cast<uint8_t *>(shared_v[i]));
+      rp.k_scales.push_back(reinterpret_cast<uint8_t *>(shared_ks[i]));
+      rp.v_scales.push_back(reinterpret_cast<uint8_t *>(shared_vs[i]));
+      rp.k_comp.push_back(reinterpret_cast<uint8_t *>(shared_k_comp_i8[i]));
+      rp.k_comp_scale.push_back(
+          reinterpret_cast<uint8_t *>(shared_k_comp_sc[i]));
       rp.k_raw_ring.push_back(gpu_alloc<float>(1024 * 128));
       rp.k_pos_ring.push_back(gpu_alloc<int32_t>(1024 * 3));
     }
@@ -1502,26 +1582,29 @@ bool test_prefix_cache(std::mt19937 &rng) {
   return ok_gdn && ok_hc && ok_kv && ok_ring && ok_tail_sc && ok_clear;
 }
 
-bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
+template <typename KernelsT, typename Qwen4T>
+bool test_batched_int4_g64_and_uva_prep_impl(const KernelsT &kops,
+                                             const Qwen4T &qops,
+                                             std::mt19937 &rng) {
   constexpr int32_t N = 2048, K = 2048, M = 7;
   auto h_x = rand_bf16(M * K, 1.0f, rng);
   auto h_w = rand_bf16(N * K, 0.1f, rng);
   auto *d_x = gpu_alloc_copy(h_x);
   auto *d_w = gpu_alloc_copy(h_w);
-  auto *d_xi8 = gpu_alloc<int8_t>(M * K);
-  auto *d_xsc = gpu_alloc<float>(M);
-  auto *d_wq4 = gpu_alloc<uint4>(static_cast<size_t>(N) * 64);
-  auto *d_wsc = gpu_alloc<__nv_bfloat16>(static_cast<size_t>(N) * 32);
+  OwnedQuantAct<KernelsT> x_q;
+  x_q.init(kops, M, K);
+  kops.quantize_act(d_x, x_q.view, M, K, nullptr);
+  OwnedDraftLmHead<Qwen4T> w;
+  auto st = w.init(qops, d_w, N, K);
   auto *d_out_b = gpu_alloc<__nv_bfloat16>(M * N);
   auto *d_out_1 = gpu_alloc<__nv_bfloat16>(M * N);
 
-  launch_quantize_bf16_rows_int8(d_x, d_xi8, d_xsc, M, K, nullptr);
-  quantize_bf16_weights_int4_g64(d_w, d_wq4, d_wsc, N, K, nullptr);
-  Qwen4Int4G64Weights w{N, K, d_wq4, d_wsc};
-  auto st = launch_qwen4_int4_g64_gemv(d_xi8, d_xsc, d_out_b, w, nullptr, M);
+  if (st.is_ok()) {
+    st = qops.launch_draft_lm_head_gemv(x_q.view, d_out_b, w.view, nullptr, M);
+  }
   for (int m = 0; m < M; ++m) {
-    launch_qwen4_int4_g64_gemv(d_xi8 + m * K, d_xsc + m, d_out_1 + m * N, w,
-                               nullptr, 1);
+    auto x_row = kops.slice_act_rows(x_q.view, m, K);
+    qops.launch_draft_lm_head_gemv(x_row, d_out_1 + m * N, w.view, nullptr, 1);
   }
   cudaDeviceSynchronize();
   std::vector<__nv_bfloat16> ob(M * N), o1(M * N);
@@ -1584,17 +1667,13 @@ bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
       got_kvl[0] == 16 && got_kvl[1] == 32 && got_sm[0] == 20 * 16 + 0 &&
       got_sm[1] == 70 * 16 + 0 && got_dt[0] == 17 && got_dt[2] == 42;
 
-  std::printf("[Test 8] Batched INT4-G64 (M=7 bit-exact=%d) & UVA DraftPrep "
+  std::printf("[Test 8] Batched DraftHead (M=7 bit-exact=%d) & UVA DraftPrep "
               "(exact=%d)\n",
               ok_i4, ok_uva);
 
   cudaFreeHost(h_uva);
   cudaFree(d_x);
   cudaFree(d_w);
-  cudaFree(d_xi8);
-  cudaFree(d_xsc);
-  cudaFree(d_wq4);
-  cudaFree(d_wsc);
   cudaFree(d_out_b);
   cudaFree(d_out_1);
   cudaFree(d_pt0);
@@ -1607,6 +1686,15 @@ bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
   cudaFree(d_pos);
   cudaFree(d_sm);
   return ok_i4 && ok_uva;
+}
+
+bool test_batched_int4_g64_and_uva_prep(std::mt19937 &rng) {
+  bool ok = false;
+  auto st = dispatch_current_device_qwen4_arch([&](auto kops, auto qops) {
+    ok = test_batched_int4_g64_and_uva_prep_impl(kops, qops, rng);
+    return Status::ok();
+  });
+  return st.is_ok() && ok;
 }
 
 bool test_qwen4_parallel_planner() {
@@ -1786,6 +1874,10 @@ bool test_hybrid_uva_offload_and_direct_hit(std::mt19937 &rng) {
   rp.num_attn_layers = kNumAttn;
   rp.attn_hkv_local = kHkv;
   rp.attn_head_dim = kHd;
+  rp.kv_elem_bytes = sizeof(int8_t);
+  rp.kv_scale_bytes = sizeof(float);
+  rp.idx_elem_bytes = sizeof(int8_t);
+  rp.idx_scale_bytes = sizeof(float);
   rp.k_comp_capacity_pages = kTotalCompPages;
   rp.has_mtp = true;
   for (int i = 0; i < kNumGdn; ++i) {
@@ -1799,12 +1891,12 @@ bool test_hybrid_uva_offload_and_direct_hit(std::mt19937 &rng) {
   cudaMemset(rp.ple_conv_state, 0x33, 8192 * 9 * sizeof(__nv_bfloat16));
   cudaMemset(rp.last_hc, 0x44, 8192 * sizeof(__nv_bfloat16));
   for (int i = 0; i < kNumAttn; ++i) {
-    rp.k_cache.push_back(shared_k[i]);
-    rp.v_cache.push_back(shared_v[i]);
-    rp.k_scales.push_back(shared_ks[i]);
-    rp.v_scales.push_back(shared_vs[i]);
-    rp.k_comp_i8.push_back(shared_k_comp_i8[i]);
-    rp.k_comp_scale.push_back(shared_k_comp_sc[i]);
+    rp.k_cache.push_back(reinterpret_cast<uint8_t *>(shared_k[i]));
+    rp.v_cache.push_back(reinterpret_cast<uint8_t *>(shared_v[i]));
+    rp.k_scales.push_back(reinterpret_cast<uint8_t *>(shared_ks[i]));
+    rp.v_scales.push_back(reinterpret_cast<uint8_t *>(shared_vs[i]));
+    rp.k_comp.push_back(reinterpret_cast<uint8_t *>(shared_k_comp_i8[i]));
+    rp.k_comp_scale.push_back(reinterpret_cast<uint8_t *>(shared_k_comp_sc[i]));
     rp.k_raw_ring.push_back(gpu_alloc<float>(1024 * 128));
     rp.k_pos_ring.push_back(gpu_alloc<int32_t>(1024 * 3));
     cudaMemset(rp.k_raw_ring[i], 0, 1024 * 128 * sizeof(float));

@@ -139,7 +139,7 @@ fn build_static_core(repo_root: &Path, cuda_archs: &str) -> PathBuf {
         .arg("-DBUILD_SHARED_LIBS=OFF")
         .arg(format!("-DEDGENG_CUDA_ARCHS={cuda_archs}"))
         .arg("-DEDGENG_COMM_BACKENDS=")
-        .arg("-DEDGENG_KERNEL_ARCHS=")
+        .arg("-DEDGENG_BUILD_KERNELS=OFF")
         .arg("-DEDGENG_MODELS=")
         .arg("-DEDGENG_BUILD_TESTS=OFF")
         .arg("-DEDGENG_BUILD_BENCHMARKS=OFF");

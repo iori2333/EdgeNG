@@ -92,3 +92,16 @@
 2. **EP2 负载随窗口趋于均衡**：$K=0$ 时单层仅 8 个专家分配给 2 卡，随机偏斜较明显；验证窗口 $W \ge 4$ 时去重激活专家增至约 25–45 个，双卡负载方差显著下降。
 3. **Draft LM Head 轻量化**：1 层 MTP 主体读取量远小于 248K 全词表 `lm_head`；在 draft 阶段使用低比特 `lm_head`（如 INT4-G64）降低单步 draft 开销，主模型 verify 仍使用全词表执行 rejection sampling，保持输出分布无损。
 4. **自适应批大小推测深度 $K(B)$**：`B=1` 使用较高 $K$（`K <= 3..7`）降低单流 TPOT；并发增大时有效 token 数 $T = B(K+1)$ 上升，按实测拐点收敛至 `B=2 -> K=2`、`B>=3 -> K=1`。
+
+---
+
+## 7. 算子归属边界与 `src/arch/<sm>` 分层
+
+遵循 [docs/architecture.md](file:///home/iori/workspace/edgeng/docs/architecture.md) §2.1 的内聚单包与格式无关抽象原则，`qwen4_moe` 涉及的算子按以下四层边界清晰划分，避免将 `sm_86` 专属的 INT8 路径或 NVFP4 软件解包耦合到模型主干与通用接口中：
+
+| 归属层 | 包含的 Qwen4 相关算子 / 组件 | 架构与格式边界 |
+| :--- | :--- | :--- |
+| **`packages/kernels/`**（`include/` 能力基类 + `src/{common,arch/<sm>}/`） | 1. **核心量化线性与归一化（`LinearOpsBase<TraitsT>`）**（`Sm86KernelBackend` 为 W8A8 INT8，规划 `Sm89` 为 W8A8 FP8、`Sm120` 为 FP8/NVFP4）<br>2. **NVFP4 MoE 与 Router（`Nvfp4MoeOpsBase<TraitsT>`）**（`sm86` 使用 `src/arch/sm86/` 内置 bit-exact FP4→INT8 软件解包；`sm120` 直接走硬件 NVFP4 Tensor Core，无需软件 LUT）<br>3. **GDN（`GdnOpsBase<TraitsT>`）**（输出强类型 `TraitsT::QuantAct`）<br>4. **跨 SM 通用采样（`sampling.h` / `src/common/sampling.cu`）**（纯 BF16/FP32 `tp2_local_topk` 与 `tp2_merge_and_mtp_sample` 自由函数） | `qwen4_moe/src/` 仅通过模板参数 `KernelsT`（具体 `final` 后端对象）调用，编译期完全去虚化（零虚表、零函数指针、零 `void*` 擦除）；`arch_name()` / `sm_arch()` 直接由基类 `static constexpr` 从 `TraitsT` 导出 |
+| **`packages/models/qwen4_moe/src/arch/<sm>/`**（模型专属 SM `final` 后端，继承 `Qwen4BackendBase`） | 1. **Qwen4 4-Stream 量化 mHC / GatedResidual 融合家族**（含 `shortk_silu_linear`，纯 BF16 `mhc_pre_mix`/`mhc_post_inject` 已抽离至通用 `qwen4_ops.cu`）<br>2. **Draft LMHead**（`Sm86Qwen4Backend` 为 INT4-G64 `mma.m16n8k32.u8.s8` 专化核）<br>3. **QSA Sparse Attn + 4-Token Indexer**（`Qwen4Traits::PagedKvCache` 按 SM 强类型定义，`sm86` 为 INT8 KV）<br>4. **DFlash2 量化与 Tensor-Core 核**（`dflash2_rmsnorm`、`dflash2_swiglu`、`dflash2_grouped_conv`、`dflash2_sliding_attn`）<br>5. **量化相关模型融合核**（SharedMLP SwiGLU+Quant、MTP InputFuse/Experts） | 允许针对特定 SM（`sm86` / `sm89` / `sm120`）使用激进融合、内联 PTX 与特化 SMEM 瓦片；CMake 内部对各 `src/arch/<sm>/` 独立过滤 `CUDA_ARCHITECTURES` |
+| **`packages/models/qwen4_moe/src/`**（模型通用层） | 模板化编排引擎（`Qwen4EngineImpl<KernelsT, Qwen4T>`、`config`、`parallel_plan`、`weight_loader`、`forward_layers`、`prefill`、`decode_step`、`prefix_cache`、`ple_host_table`、`dflash2`）与全部纯 BF16/FP32/索引核（`qwen4_ops.cu`：`init_hc`、`mhc_pre_mix`/`post_inject`、PLE Dilated Conv、UVA Draft Prep、Select/Pack Row 及 6 个纯 BF16 DFlash2 辅助核） | 仅在 `Qwen4DualGpuEngine::init()` 入口通过 `dispatch_device_qwen4_arch` 派发一次构造具体 `Qwen4EngineImpl`；严禁在通用层硬编码 `Sm86`、特定 SM PTX 或 `int8_t` 线性权重与激活 |
+| **`packages/comm/`**（通信层） | `ICommunicator::all_gather_small()` 统一承载 TP2 `LocalTopKPacket` 跨卡交换 | 消除模型层私有 `st.release.sys` / `ld.acquire.sys` 同步代码 |

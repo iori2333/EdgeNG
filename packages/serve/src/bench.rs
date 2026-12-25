@@ -23,14 +23,13 @@ fn build_shared_system_prompt(target_words: usize) -> String {
         - packages/core/: StaticArena, UnifiedStatePool (GPU+Host paged KV and GDN snapshots), \
         SpeculativeScheduler, CudaGraphPool (CUDA 13.5 conditional WHILE graphs), \
         WorkerGroup (1-thread-per-GPU), SafetensorsArchive (zero-copy mmap), AsyncServingEngine (Linux eventfd).\n\
-        - packages/kernels/sm86/: NVFP4->INT8 Tensor Core persistent MoE kernel, \
-        W8A8 INT8 Linear (long-K GEMV, short-K MMA, tiled prefill), \
-        Gated DeltaNet (30L Chunk-32 WY prefill + BF16/FP32 read-only verify + fast commit), \
-        Sparse Indexer + INT8 KV FlashDecode (10L QSA Top-512 active blocks), \
-        mHC Hyper-Connection fused post+pre-mix and TP2 Top-K rejection sampler.\n\
-        - packages/comm/pcie_dual/: Zero-NCCL dual-GPU AllReduce over pinned host_mapped_shm \
-        with split-phase compute/communication overlap.\n\
-        - packages/models/qwen4_moe/: 40-layer hybrid Qwen4-35B-A3B-NVFP4 runner, \
+        - packages/kernels/: unified edgeng::kernels library (src/common/ + src/arch/sm86/) with \
+        NVFP4->INT8 Tensor Core persistent MoE, W8A8 INT8 Linear, Gated DeltaNet, MoE Router, \
+        and architecture-agnostic TP2 Top-K rejection sampler.\n\
+        - packages/comm/pcie_dual/: Zero-NCCL dual-GPU AllReduce and small-payload AllGather \
+        over pinned host_mapped_shm with split-phase compute/communication overlap.\n\
+        - packages/models/qwen4_moe/: 40-layer hybrid Qwen4-35B-A3B-NVFP4 runner (src/ + src/arch/sm86/ \
+        for QSA Sparse Attention, mHC, INT4-G64 Draft LMHead, and DFlash2 kernels), \
         20.48GB Host RAM mmap PLE N-gram table, 1-layer MTP speculative draft with INT4-G64 LMHead, \
         27-layer CUDA/cuBLAS ViT vision encoder with 3D MRoPE, and two-tier GPU+Host Prefix Cache.\n\n";
 

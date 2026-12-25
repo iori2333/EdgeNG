@@ -250,7 +250,7 @@ public:
     return engine_.memory_plan().gpu_total_kv_pages;
   }
   int32_t kv_pool_gpu_tokens() const override {
-    return kv_pool_gpu_pages() * kernels::sm86::kKvPageSize;
+    return kv_pool_gpu_pages() * kKvPageSize;
   }
   size_t kv_pool_host_bytes() const override {
     return engine_.memory_plan().host_kv_pool_bytes_total;

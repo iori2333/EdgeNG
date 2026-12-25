@@ -29,9 +29,11 @@ target_compile_options(edgeng_core PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
 )
+edgeng_set_target_cuda_archs(edgeng_core)
 
 if(EDGENG_BUILD_TESTS)
   add_executable(test_core tests/test_core.cu)
   target_link_libraries(test_core PRIVATE edgeng::core)
+  edgeng_set_target_cuda_archs(test_core)
   add_test(NAME test_core COMMAND test_core)
 endif()

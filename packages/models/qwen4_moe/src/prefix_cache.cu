@@ -18,10 +18,10 @@ namespace edgeng::models::qwen4_moe {
 
 namespace {
 
-constexpr int32_t kPageTokens = edgeng::kernels::sm86::kKvPageSize; // 16
-constexpr int32_t kMaxLayers = 12;    // 10 main + 1 MTP <= 12
-constexpr int32_t kMaxGdnLayers = 32; // 30 GDN <= 32
-constexpr int32_t kMaxGdnGroups = 12; // ceil(30 / 3) = 10 <= 12
+constexpr int32_t kPageTokens = kKvPageSize; // 16
+constexpr int32_t kMaxLayers = 12;           // 10 main + 1 MTP <= 12
+constexpr int32_t kMaxGdnLayers = 32;        // 30 GDN <= 32
+constexpr int32_t kMaxGdnGroups = 12;        // ceil(30 / 3) = 10 <= 12
 constexpr int32_t kMaxRingRem = 3;
 constexpr int32_t kRingMask = 1023;
 
@@ -75,12 +75,12 @@ void compute_prefix_hashes(const int32_t *tokens, int32_t num_tokens,
 }
 
 struct DeviceLayerTable {
-  int8_t *k_cache[kMaxLayers];
-  int8_t *v_cache[kMaxLayers];
-  float *k_scales[kMaxLayers];
-  float *v_scales[kMaxLayers];
-  int8_t *k_comp_i8[kMaxLayers];
-  float *k_comp_scale[kMaxLayers];
+  uint8_t *k_cache[kMaxLayers];
+  uint8_t *v_cache[kMaxLayers];
+  uint8_t *k_scales[kMaxLayers];
+  uint8_t *v_scales[kMaxLayers];
+  uint8_t *k_comp[kMaxLayers];
+  uint8_t *k_comp_scale[kMaxLayers];
   float *k_raw_ring[kMaxLayers];
   int32_t *k_pos_ring[kMaxLayers];
 
@@ -93,10 +93,10 @@ struct DeviceLayerTable {
   int32_t num_gdn_layers;
   int32_t gpu_num_pages;   // Base GPU KV page count
   int32_t host_comp_pages; // Mirrored GPU k_comp slots for Host UVA pages
-  size_t kv_page_bytes;    // h_kv_l * 16 * head_dim
-  size_t sc_page_bytes;    // h_kv_l * 16 * 4
-  size_t comp_i8_bytes;    // 4 * 128 = 512
-  size_t comp_sc_bytes;    // 4 * 4 = 16
+  size_t kv_page_bytes;    // h_kv_l * 16 * head_dim * kv_elem_bytes
+  size_t sc_page_bytes;    // h_kv_l * 16 * kv_scale_bytes
+  size_t comp_bytes;       // 4 * 128 * idx_elem_bytes
+  size_t comp_sc_bytes;    // 4 * idx_scale_bytes
   size_t layer_page_size;  // aligned to 64B
   size_t gdn_state_bytes;  // H_v_l * 128 * 128 * 4
   size_t gdn_conv_bytes;   // D_qkv_l * 3 * 2
@@ -155,8 +155,8 @@ prefix_layer_stage_kernel(DeviceLayerTable tbl, int32_t layer,
                     p_sz * tbl.sc_page_bytes;
   uint8_t *act_vs = reinterpret_cast<uint8_t *>(tbl.v_scales[layer]) +
                     p_sz * tbl.sc_page_bytes;
-  uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
-                    p_sz * tbl.comp_i8_bytes;
+  uint8_t *act_kc =
+      reinterpret_cast<uint8_t *>(tbl.k_comp[layer]) + p_sz * tbl.comp_bytes;
   uint8_t *act_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
                      p_sz * tbl.comp_sc_bytes;
 
@@ -170,19 +170,19 @@ prefix_layer_stage_kernel(DeviceLayerTable tbl, int32_t layer,
     off += tbl.sc_page_bytes;
     copy_16b(slot + off, act_vs, tbl.sc_page_bytes);
     off += tbl.sc_page_bytes;
-    copy_16b(slot + off, act_kc, tbl.comp_i8_bytes);
-    off += tbl.comp_i8_bytes;
+    copy_16b(slot + off, act_kc, tbl.comp_bytes);
+    off += tbl.comp_bytes;
     copy_16b(slot + off, act_kcs, tbl.comp_sc_bytes);
     // Mirror compressed indexer keys into GPU HBM slot `gpu_num_pages + hp`
     // so Indexer Top-K never crosses PCIe.
     const int32_t hp = host_start + idx;
     if (host_start >= 0 && hp < tbl.host_comp_pages) {
       const size_t dst_p = static_cast<size_t>(tbl.gpu_num_pages + hp);
-      uint8_t *dst_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
-                        dst_p * tbl.comp_i8_bytes;
+      uint8_t *dst_kc = reinterpret_cast<uint8_t *>(tbl.k_comp[layer]) +
+                        dst_p * tbl.comp_bytes;
       uint8_t *dst_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
                          dst_p * tbl.comp_sc_bytes;
-      copy_16b(dst_kc, act_kc, tbl.comp_i8_bytes);
+      copy_16b(dst_kc, act_kc, tbl.comp_bytes);
       copy_16b(dst_kcs, act_kcs, tbl.comp_sc_bytes);
     }
   } else {
@@ -194,8 +194,8 @@ prefix_layer_stage_kernel(DeviceLayerTable tbl, int32_t layer,
     off += tbl.sc_page_bytes;
     copy_16b(act_vs, slot + off, tbl.sc_page_bytes);
     off += tbl.sc_page_bytes;
-    copy_16b(act_kc, slot + off, tbl.comp_i8_bytes);
-    off += tbl.comp_i8_bytes;
+    copy_16b(act_kc, slot + off, tbl.comp_bytes);
+    off += tbl.comp_bytes;
     copy_16b(act_kcs, slot + off, tbl.comp_sc_bytes);
   }
 }
@@ -227,8 +227,8 @@ __global__ void prefix_layer_uva_xfer_kernel(
                       p_sz * tbl.sc_page_bytes;
     uint8_t *act_vs = reinterpret_cast<uint8_t *>(tbl.v_scales[layer]) +
                       p_sz * tbl.sc_page_bytes;
-    uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
-                      p_sz * tbl.comp_i8_bytes;
+    uint8_t *act_kc =
+        reinterpret_cast<uint8_t *>(tbl.k_comp[layer]) + p_sz * tbl.comp_bytes;
     uint8_t *act_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
                        p_sz * tbl.comp_sc_bytes;
 
@@ -242,17 +242,17 @@ __global__ void prefix_layer_uva_xfer_kernel(
       off += tbl.sc_page_bytes;
       copy_16b(hslot + off, act_vs, tbl.sc_page_bytes);
       off += tbl.sc_page_bytes;
-      copy_16b(hslot + off, act_kc, tbl.comp_i8_bytes);
-      off += tbl.comp_i8_bytes;
+      copy_16b(hslot + off, act_kc, tbl.comp_bytes);
+      off += tbl.comp_bytes;
       copy_16b(hslot + off, act_kcs, tbl.comp_sc_bytes);
       if (hp < tbl.host_comp_pages) {
         const size_t dst_p = static_cast<size_t>(tbl.gpu_num_pages + hp);
-        uint8_t *dst_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
-                          dst_p * tbl.comp_i8_bytes;
+        uint8_t *dst_kc = reinterpret_cast<uint8_t *>(tbl.k_comp[layer]) +
+                          dst_p * tbl.comp_bytes;
         uint8_t *dst_kcs =
             reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
             dst_p * tbl.comp_sc_bytes;
-        copy_16b(dst_kc, act_kc, tbl.comp_i8_bytes);
+        copy_16b(dst_kc, act_kc, tbl.comp_bytes);
         copy_16b(dst_kcs, act_kcs, tbl.comp_sc_bytes);
       }
     } else {
@@ -264,8 +264,8 @@ __global__ void prefix_layer_uva_xfer_kernel(
       off += tbl.sc_page_bytes;
       copy_16b_cs_src(act_vs, hslot + off, tbl.sc_page_bytes);
       off += tbl.sc_page_bytes;
-      copy_16b_cs_src(act_kc, hslot + off, tbl.comp_i8_bytes);
-      off += tbl.comp_i8_bytes;
+      copy_16b_cs_src(act_kc, hslot + off, tbl.comp_bytes);
+      off += tbl.comp_bytes;
       copy_16b_cs_src(act_kcs, hslot + off, tbl.comp_sc_bytes);
     }
   }
@@ -366,8 +366,8 @@ __global__ void prefix_recurrent_pack_unpack_kernel(
                         p_sz * tbl.sc_page_bytes;
       uint8_t *act_vs = reinterpret_cast<uint8_t *>(tbl.v_scales[layer]) +
                         p_sz * tbl.sc_page_bytes;
-      uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
-                        p_sz * tbl.comp_i8_bytes;
+      uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp[layer]) +
+                        p_sz * tbl.comp_bytes;
       uint8_t *act_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
                          p_sz * tbl.comp_sc_bytes;
 
@@ -381,8 +381,8 @@ __global__ void prefix_recurrent_pack_unpack_kernel(
         off += tbl.sc_page_bytes;
         copy_16b(slot + off, act_vs, tbl.sc_page_bytes);
         off += tbl.sc_page_bytes;
-        copy_16b(slot + off, act_kc, tbl.comp_i8_bytes);
-        off += tbl.comp_i8_bytes;
+        copy_16b(slot + off, act_kc, tbl.comp_bytes);
+        off += tbl.comp_bytes;
         copy_16b(slot + off, act_kcs, tbl.comp_sc_bytes);
       } else {
         copy_16b(act_k, slot + off, tbl.kv_page_bytes);
@@ -393,8 +393,8 @@ __global__ void prefix_recurrent_pack_unpack_kernel(
         off += tbl.sc_page_bytes;
         copy_16b(act_vs, slot + off, tbl.sc_page_bytes);
         off += tbl.sc_page_bytes;
-        copy_16b(act_kc, slot + off, tbl.comp_i8_bytes);
-        off += tbl.comp_i8_bytes;
+        copy_16b(act_kc, slot + off, tbl.comp_bytes);
+        off += tbl.comp_bytes;
         copy_16b(act_kcs, slot + off, tbl.comp_sc_bytes);
 
         __syncthreads();
@@ -405,9 +405,10 @@ __global__ void prefix_recurrent_pack_unpack_kernel(
           const int32_t tail_toks =
               max(0, len - tail_logical_page * kPageTokens);
           const int32_t valid_sub = min(4, tail_toks / 4);
-          float *kcs = tbl.k_comp_scale[layer] + p_sz * 4;
-          for (int32_t sub = valid_sub; sub < 4; ++sub) {
-            kcs[sub] = 0.0f;
+          const size_t sub_stride = tbl.comp_sc_bytes / 4;
+          for (size_t b = static_cast<size_t>(valid_sub) * sub_stride;
+               b < tbl.comp_sc_bytes; ++b) {
+            act_kcs[b] = 0;
           }
         }
         __syncthreads();
@@ -480,8 +481,8 @@ __global__ void prefix_recurrent_meta_tail_unpack_kernel(
                         p_sz * tbl.sc_page_bytes;
       uint8_t *act_vs = reinterpret_cast<uint8_t *>(tbl.v_scales[layer]) +
                         p_sz * tbl.sc_page_bytes;
-      uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp_i8[layer]) +
-                        p_sz * tbl.comp_i8_bytes;
+      uint8_t *act_kc = reinterpret_cast<uint8_t *>(tbl.k_comp[layer]) +
+                        p_sz * tbl.comp_bytes;
       uint8_t *act_kcs = reinterpret_cast<uint8_t *>(tbl.k_comp_scale[layer]) +
                          p_sz * tbl.comp_sc_bytes;
 
@@ -494,8 +495,8 @@ __global__ void prefix_recurrent_meta_tail_unpack_kernel(
       off += tbl.sc_page_bytes;
       copy_16b(act_vs, slot + off, tbl.sc_page_bytes);
       off += tbl.sc_page_bytes;
-      copy_16b(act_kc, slot + off, tbl.comp_i8_bytes);
-      off += tbl.comp_i8_bytes;
+      copy_16b(act_kc, slot + off, tbl.comp_bytes);
+      off += tbl.comp_bytes;
       copy_16b(act_kcs, slot + off, tbl.comp_sc_bytes);
 
       __syncthreads();
@@ -504,9 +505,10 @@ __global__ void prefix_recurrent_meta_tail_unpack_kernel(
         const int32_t len = is_mtp_layer ? mtp_len : seq_len;
         const int32_t tail_toks = max(0, len - tail_logical_page * kPageTokens);
         const int32_t valid_sub = min(4, tail_toks / 4);
-        float *kcs = tbl.k_comp_scale[layer] + p_sz * 4;
-        for (int32_t sub = valid_sub; sub < 4; ++sub) {
-          kcs[sub] = 0.0f;
+        const size_t sub_stride = tbl.comp_sc_bytes / 4;
+        for (size_t b = static_cast<size_t>(valid_sub) * sub_stride;
+             b < tbl.comp_sc_bytes; ++b) {
+          act_kcs[b] = 0;
         }
       }
       __syncthreads();
@@ -1539,13 +1541,14 @@ Status Qwen4PrefixCache::init_multi_slot(
                        rp.k_comp_capacity_pages - cfg_.total_gpu_kv_pages)
             : 0;
     tbl.kv_page_bytes = static_cast<size_t>(rp.attn_hkv_local) * kPageTokens *
-                        static_cast<size_t>(rp.attn_head_dim);
-    tbl.sc_page_bytes =
-        static_cast<size_t>(rp.attn_hkv_local) * kPageTokens * sizeof(float);
-    tbl.comp_i8_bytes = 4ULL * 128ULL;
-    tbl.comp_sc_bytes = 4ULL * sizeof(float);
+                        static_cast<size_t>(rp.attn_head_dim) *
+                        rp.kv_elem_bytes;
+    tbl.sc_page_bytes = static_cast<size_t>(rp.attn_hkv_local) * kPageTokens *
+                        rp.kv_scale_bytes;
+    tbl.comp_bytes = 4ULL * 128ULL * rp.idx_elem_bytes;
+    tbl.comp_sc_bytes = 4ULL * rp.idx_scale_bytes;
     const size_t raw_lp = 2ULL * tbl.kv_page_bytes + 2ULL * tbl.sc_page_bytes +
-                          tbl.comp_i8_bytes + tbl.comp_sc_bytes;
+                          tbl.comp_bytes + tbl.comp_sc_bytes;
     tbl.layer_page_size = align_up(raw_lp, 64ULL);
     tbl.gdn_state_bytes =
         static_cast<size_t>(rp.gdn_hv_local) * 128ULL * 128ULL * sizeof(float);
@@ -1557,7 +1560,7 @@ Status Qwen4PrefixCache::init_multi_slot(
       tbl.v_cache[i] = rp.v_cache[static_cast<size_t>(i)];
       tbl.k_scales[i] = rp.k_scales[static_cast<size_t>(i)];
       tbl.v_scales[i] = rp.v_scales[static_cast<size_t>(i)];
-      tbl.k_comp_i8[i] = rp.k_comp_i8[static_cast<size_t>(i)];
+      tbl.k_comp[i] = rp.k_comp[static_cast<size_t>(i)];
       tbl.k_comp_scale[i] = rp.k_comp_scale[static_cast<size_t>(i)];
       tbl.k_raw_ring[i] = rp.k_raw_ring[static_cast<size_t>(i)];
       tbl.k_pos_ring[i] = rp.k_pos_ring[static_cast<size_t>(i)];

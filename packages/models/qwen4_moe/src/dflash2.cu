@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "edgeng/common/cuda_utils.h"
+#include "edgeng/models/qwen4_moe/arch_dispatch.h"
 
 namespace edgeng::models::qwen4_moe {
 
@@ -37,11 +38,13 @@ dflash2_pack_pred_hidden_kernel(const __nv_bfloat16 *__restrict__ src,
   }
 }
 
-Status run_dflash2_linear(const __nv_bfloat16 *x_bf16, const int8_t *x_i8,
-                          const float *x_sc, __nv_bfloat16 *out_bf16, int32_t M,
-                          const DFlash2LinearWeight &w, bool use_bf16,
+template <typename KernelsT>
+Status run_dflash2_linear(const KernelsT &kops, const __nv_bfloat16 *x_bf16,
+                          const typename KernelsT::QuantAct &x_quant,
+                          __nv_bfloat16 *out_bf16, int32_t M,
+                          const DFlash2LinearWeight<KernelsT> &w, bool use_bf16,
                           cublasHandle_t cublas,
-                          const kernels::sm86::Int8LinearWorkspace *lin_ws,
+                          const kernels::LinearWorkspace *lin_ws,
                           cudaStream_t stream) {
   if (M <= 0)
     return Status::ok();
@@ -52,8 +55,6 @@ Status run_dflash2_linear(const __nv_bfloat16 *x_bf16, const int8_t *x_i8,
     const float alpha = 1.0f;
     const float beta = 0.0f;
     EDGENG_CUBLAS_CHECK(cublasSetStream(cublas, stream));
-    // Row-major Y[M, N] = X[M, K] * W[N, K]^T
-    // Col-major Y^T[N, M] = W^T^T * X^T = (W_col)^T * X_col
     EDGENG_CUBLAS_CHECK(cublasGemmEx(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N, w.out_features, M, w.in_features,
         &alpha, w.bf16, CUDA_R_16BF, w.in_features, x_bf16, CUDA_R_16BF,
@@ -61,8 +62,8 @@ Status run_dflash2_linear(const __nv_bfloat16 *x_bf16, const int8_t *x_i8,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
     return Status::ok();
   }
-  return kernels::sm86::launch_int8_linear(x_i8, x_sc, out_bf16, nullptr, M,
-                                           w.i8, lin_ws, stream);
+  return kops.launch_linear(x_quant, out_bf16, nullptr, M, w.quant, lin_ws,
+                            stream);
 }
 
 const SafetensorInfo *
@@ -74,11 +75,11 @@ find_tensor_with_optional_model_prefix(const SafetensorsArchive &archive,
   return archive.find("model." + name);
 }
 
-class DFlash2WeightLoader {
+template <typename KernelsT> class DFlash2WeightLoader {
 public:
-  DFlash2WeightLoader(int32_t device_id, bool use_bf16, StaticArena &arena,
-                      cudaStream_t stream)
-      : device_id_(device_id), use_bf16_(use_bf16), arena_(arena),
+  DFlash2WeightLoader(const KernelsT &kops, int32_t device_id, bool use_bf16,
+                      StaticArena &arena, cudaStream_t stream)
+      : kops_(kops), device_id_(device_id), use_bf16_(use_bf16), arena_(arena),
         stream_(stream) {}
 
   Status init(size_t max_bf16_elems) {
@@ -114,20 +115,19 @@ public:
   }
 
   Status load_linear_from_host(const uint16_t *host_bf16, int32_t N, int32_t K,
-                               DFlash2LinearWeight &out) {
+                               DFlash2LinearWeight<KernelsT> &out) {
     out.out_features = N;
     out.in_features = K;
     if (use_bf16_) {
       return load_bf16_raw(host_bf16, static_cast<size_t>(N) * K, out.bf16);
     }
-    out.i8.out_features = N;
-    out.i8.in_features = K;
-    out.i8.bias = nullptr;
-    out.i8.weight = arena_.alloc<int8_t>(static_cast<size_t>(N) * K);
-    out.i8.w_scales = arena_.alloc<float>(static_cast<size_t>(N));
-    if (!out.i8.weight || !out.i8.w_scales) {
-      return Status::oom("DFlash2 weight arena OOM (INT8 linear)");
+    const auto fp = kops_.weight_footprint(N, K);
+    void *w_data = arena_.allocate(fp.data_bytes);
+    void *w_scales = arena_.allocate(fp.scale_bytes);
+    if (!w_data || !w_scales) {
+      return Status::oom("DFlash2 weight arena OOM (quantized linear)");
     }
+    out.quant = kops_.bind_weight(N, K, w_data, w_scales);
     const int32_t max_rows =
         std::max<int32_t>(1, static_cast<int32_t>(d_stage_.size() / K));
     for (int32_t r0 = 0; r0 < N; r0 += max_rows) {
@@ -136,15 +136,14 @@ public:
       EDGENG_CUDA_CHECK(cudaMemcpyAsync(
           d_stage_.data(), host_bf16 + static_cast<size_t>(r0) * K,
           elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream_));
-      EDGENG_TRY(kernels::sm86::quantize_bf16_weights_per_channel_int8(
-          d_stage_.data(), out.i8.weight + static_cast<size_t>(r0) * K,
-          out.i8.w_scales + r0, chunk_n, K, stream_));
+      EDGENG_TRY(kops_.quantize_weight_rows(d_stage_.data(), out.quant, r0,
+                                            chunk_n, stream_));
     }
     return Status::ok();
   }
 
   Status load_linear(const SafetensorsArchive &archive, const std::string &name,
-                     int32_t N, int32_t K, DFlash2LinearWeight &out) {
+                     int32_t N, int32_t K, DFlash2LinearWeight<KernelsT> &out) {
     const SafetensorInfo *t =
         find_tensor_with_optional_model_prefix(archive, name);
     if (!t || t->dtype != DType::BF16 ||
@@ -155,11 +154,11 @@ public:
                                  K, out);
   }
 
-  // Loads column-sharded [N, K_full] -> rank's [N, K_local] slice.
   Status load_col_sharded_linear(const SafetensorsArchive &archive,
                                  const std::string &name, int32_t N,
                                  int32_t K_full, int32_t rank,
-                                 int32_t world_size, DFlash2LinearWeight &out) {
+                                 int32_t world_size,
+                                 DFlash2LinearWeight<KernelsT> &out) {
     const SafetensorInfo *t =
         find_tensor_with_optional_model_prefix(archive, name);
     if (!t || t->dtype != DType::BF16 ||
@@ -180,6 +179,7 @@ public:
   }
 
 private:
+  const KernelsT &kops_;
   int32_t device_id_ = 0;
   bool use_bf16_ = false;
   StaticArena &arena_;
@@ -296,14 +296,14 @@ size_t dflash2_slot_kv_bytes(const DFlash2Config &cfg, int32_t world_size) {
          sizeof(__nv_bfloat16);
 }
 
-Status load_dflash2_rank_weights(const SafetensorsArchive &archive,
-                                 const DFlash2Config &cfg, int32_t rank,
-                                 int32_t world_size, int32_t device_id,
-                                 bool use_bf16_backbone,
-                                 StaticArena &weight_arena,
-                                 DFlash2RankWeights &out, cudaStream_t stream) {
+template <typename KernelsT>
+Status load_dflash2_rank_weights(
+    const KernelsT &kops, const SafetensorsArchive &archive,
+    const DFlash2Config &cfg, int32_t rank, int32_t world_size,
+    int32_t device_id, bool use_bf16_backbone, StaticArena &weight_arena,
+    DFlash2RankWeights<KernelsT> &out, cudaStream_t stream) {
   CudaDeviceGuard guard(device_id);
-  out = DFlash2RankWeights{};
+  out = DFlash2RankWeights<KernelsT>{};
   out.loaded = true;
   out.use_bf16_backbone = use_bf16_backbone;
   out.rank = rank;
@@ -328,14 +328,13 @@ Status load_dflash2_rank_weights(const SafetensorsArchive &archive,
   out.h_kv_l = h_kv_l;
   out.intermediate_l = I_l;
 
-  DFlash2WeightLoader loader(device_id, use_bf16_backbone, weight_arena,
-                             stream);
+  DFlash2WeightLoader<KernelsT> loader(kops, device_id, use_bf16_backbone,
+                                       weight_arena, stream);
   const size_t max_elems =
       std::max<size_t>(static_cast<size_t>(H) * cfg.num_taps() * H,
                        static_cast<size_t>(2 * I_l) * H);
   EDGENG_TRY(loader.init(max_elems));
 
-  // Global projection, norms, and selector hidden projection.
   EDGENG_TRY(
       loader.load_linear(archive, "fc.weight", H, cfg.num_taps() * H, out.fc));
   EDGENG_TRY(loader.load_bf16_tensor(archive, "hidden_norm.weight", H,
@@ -374,7 +373,6 @@ Status load_dflash2_rank_weights(const SafetensorsArchive &archive,
                                   pfx + "mlp_conv.kernel_projection.weight",
                                   conv_proj_n, H, lw.mlp_conv_proj));
 
-    // Fused TP2 QKV projection: [q_size_l, k_size_l, v_size_l] x H.
     const SafetensorInfo *tq = find_tensor_with_optional_model_prefix(
         archive, pfx + "self_attn.q_proj.weight");
     const SafetensorInfo *tk = find_tensor_with_optional_model_prefix(
@@ -405,25 +403,19 @@ Status load_dflash2_rank_weights(const SafetensorsArchive &archive,
     EDGENG_TRY(loader.load_linear_from_host(qkv_host.data(), qkv_rows_l, H,
                                             lw.qkv_proj));
 
-    // Zero-copy slice of K+V rows for context KV materialization.
     lw.kv_proj.out_features = 2 * kv_rows_l;
     lw.kv_proj.in_features = H;
     if (use_bf16_backbone) {
       lw.kv_proj.bf16 = lw.qkv_proj.bf16 + static_cast<size_t>(q_rows_l) * H;
     } else {
-      lw.kv_proj.i8.out_features = 2 * kv_rows_l;
-      lw.kv_proj.i8.in_features = H;
-      lw.kv_proj.i8.weight =
-          lw.qkv_proj.i8.weight + static_cast<size_t>(q_rows_l) * H;
-      lw.kv_proj.i8.w_scales = lw.qkv_proj.i8.w_scales + q_rows_l;
-      lw.kv_proj.i8.bias = nullptr;
+      EDGENG_TRY(kops.slice_weight_rows(lw.qkv_proj.quant, q_rows_l,
+                                        2 * kv_rows_l, lw.kv_proj.quant));
     }
 
     EDGENG_TRY(loader.load_col_sharded_linear(
         archive, pfx + "self_attn.o_proj.weight", H,
         cfg.num_attention_heads * D, rank, world_size, lw.o_proj));
 
-    // Fused TP2 gate_up_proj: [I_l (gate), I_l (up)] x H.
     const SafetensorInfo *tg = find_tensor_with_optional_model_prefix(
         archive, pfx + "mlp.gate_proj.weight");
     const SafetensorInfo *tu = find_tensor_with_optional_model_prefix(
@@ -453,14 +445,15 @@ Status load_dflash2_rank_weights(const SafetensorsArchive &archive,
   return Status::ok();
 }
 
-Status DFlash2RankRuntime::init_runtime(
+template <typename KernelsT, typename Qwen4T>
+Status DFlash2RankRuntime<KernelsT, Qwen4T>::init_runtime(
     const DFlash2Config &dcfg, int32_t dev_id, int32_t rk, int32_t ws_size,
     int32_t num_slots, int32_t max_chunk, bool bf16_backbone,
-    bool int4_draft_head, StaticArena &scratch_arena, cudaStream_t stream) {
+    bool lowbit_draft_head, StaticArena &scratch_arena, cudaStream_t stream) {
   CudaDeviceGuard guard(dev_id);
   active = true;
   use_bf16_backbone = bf16_backbone;
-  use_int4_draft_lm_head = int4_draft_head;
+  use_lowbit_draft_lm_head = lowbit_draft_head;
   device_id = dev_id;
   rank = rk;
   world_size = ws_size;
@@ -501,16 +494,17 @@ Status DFlash2RankRuntime::init_runtime(
   d_anchor_tokens = scratch_arena.alloc<int32_t>(kMaxSlots);
   d_prefix_lens = scratch_arena.alloc<int32_t>(kMaxSlots);
 
+  const int32_t aux_dim = cfg.num_taps() * H;
   aux_hidden = scratch_arena.alloc<__nv_bfloat16>(
-      static_cast<size_t>(max_chunk_tokens) * cfg.num_taps() * H);
-  aux_i8 = scratch_arena.alloc<int8_t>(static_cast<size_t>(max_chunk_tokens) *
-                                       cfg.num_taps() * H);
-  aux_sc = scratch_arena.alloc<float>(static_cast<size_t>(max_chunk_tokens));
+      static_cast<size_t>(max_chunk_tokens) * aux_dim);
+  aux_quant = kops.bind_act(
+      scratch_arena.allocate(kops.act_data_bytes(max_chunk_tokens, aux_dim)),
+      scratch_arena.allocate(kops.act_scale_bytes(max_chunk_tokens, aux_dim)));
   ctx_hidden = scratch_arena.alloc<__nv_bfloat16>(
       static_cast<size_t>(max_chunk_tokens) * H);
-  ctx_i8 =
-      scratch_arena.alloc<int8_t>(static_cast<size_t>(max_chunk_tokens) * H);
-  ctx_sc = scratch_arena.alloc<float>(static_cast<size_t>(max_chunk_tokens));
+  ctx_quant = kops.bind_act(
+      scratch_arena.allocate(kops.act_data_bytes(max_chunk_tokens, H)),
+      scratch_arena.allocate(kops.act_scale_bytes(max_chunk_tokens, H)));
   kv_buf = scratch_arena.alloc<__nv_bfloat16>(
       static_cast<size_t>(max_chunk_tokens) * 2 * h_kv_l * D);
 
@@ -532,38 +526,40 @@ Status DFlash2RankRuntime::init_runtime(
   blk_sub_reduced = scratch_arena.alloc<__nv_bfloat16>(kT * H);
   blk_pred_h = scratch_arena.alloc<__nv_bfloat16>(kT * H);
   blk_h_sel = scratch_arena.alloc<__nv_bfloat16>(kT * cfg.selector_rank);
-  blk_i8 = scratch_arena.alloc<int8_t>(kT * std::max(H, I_l));
-  blk_sc = scratch_arena.alloc<float>(kT);
+  const int32_t max_blk_k = std::max(H, I_l);
+  blk_quant = kops.bind_act(
+      scratch_arena.allocate(kops.act_data_bytes(kMaxDraftTokens, max_blk_k)),
+      scratch_arena.allocate(kops.act_scale_bytes(kMaxDraftTokens, max_blk_k)));
 
-  const size_t n_parts = kT * h_q_l * kernels::sm86::kDFlash2AttnSplits;
+  const size_t n_parts = kT * h_q_l * kDFlash2AttnSplits;
   ws.attn_part_m = scratch_arena.alloc<float>(n_parts);
   ws.attn_part_l = scratch_arena.alloc<float>(n_parts);
   ws.attn_part_o = scratch_arena.alloc<float>(n_parts * D);
-  ws.cand_ids =
-      scratch_arena.alloc<int32_t>(kT * kernels::sm86::kDFlash2MaxTopK);
-  ws.unary_logits =
-      scratch_arena.alloc<float>(kT * kernels::sm86::kDFlash2MaxTopK);
-  ws.q_rows = scratch_arena.alloc<float>(kT * kernels::sm86::kDFlash2MaxTopK);
-  ws.edge_scores = scratch_arena.alloc<float>(
-      kT * kernels::sm86::kDFlash2MaxTopK * kernels::sm86::kDFlash2MaxTopK);
+  ws.cand_ids = scratch_arena.alloc<int32_t>(kT * kDFlash2MaxTopK);
+  ws.unary_logits = scratch_arena.alloc<float>(kT * kDFlash2MaxTopK);
+  ws.q_rows = scratch_arena.alloc<float>(kT * kDFlash2MaxTopK);
+  ws.edge_scores =
+      scratch_arena.alloc<float>(kT * kDFlash2MaxTopK * kDFlash2MaxTopK);
 
-  if (!ws.edge_scores || !blk_i8 || !aux_hidden) {
+  if (!ws.edge_scores || !blk_quant.is_valid() || !aux_hidden) {
     return Status::oom("Scratch arena OOM in DFlash2RankRuntime");
   }
 
-  // Bind default slot 0 pointers.
   const int32_t s0 = 0;
   return bind_slots(std::span<const int32_t>{&s0, 1}, stream);
 }
 
-void DFlash2RankRuntime::destroy() {
+template <typename KernelsT, typename Qwen4T>
+void DFlash2RankRuntime<KernelsT, Qwen4T>::destroy() {
   h_k_ring_ptrs_pin.reset();
   h_v_ring_ptrs_pin.reset();
   cublas.reset();
   active = false;
 }
 
-Status DFlash2RankRuntime::clear_slot(int32_t slot, cudaStream_t stream) {
+template <typename KernelsT, typename Qwen4T>
+Status DFlash2RankRuntime<KernelsT, Qwen4T>::clear_slot(int32_t slot,
+                                                        cudaStream_t stream) {
   if (!active || slot < 0 || slot >= max_slots)
     return Status::ok();
   EDGENG_CUDA_CHECK(cudaMemsetAsync(slot_kv_rings[static_cast<size_t>(slot)], 0,
@@ -571,8 +567,9 @@ Status DFlash2RankRuntime::clear_slot(int32_t slot, cudaStream_t stream) {
   return Status::ok();
 }
 
-Status DFlash2RankRuntime::bind_slots(std::span<const int32_t> slot_ids,
-                                      cudaStream_t stream) {
+template <typename KernelsT, typename Qwen4T>
+Status DFlash2RankRuntime<KernelsT, Qwen4T>::bind_slots(
+    std::span<const int32_t> slot_ids, cudaStream_t stream) {
   const int32_t batch_size = static_cast<int32_t>(slot_ids.size());
   if (!active || batch_size <= 0)
     return Status::ok();
@@ -610,58 +607,59 @@ Status DFlash2RankRuntime::bind_slots(std::span<const int32_t> slot_ids,
   return Status::ok();
 }
 
-Status DFlash2RankRuntime::materialize_context_kv_single(
+template <typename KernelsT, typename Qwen4T>
+Status DFlash2RankRuntime<KernelsT, Qwen4T>::materialize_context_kv_single(
     int32_t slot, int32_t num_tokens, int32_t pos_start_host,
     const int32_t *d_pos_start, const int32_t *d_num_valid,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream) {
+    const kernels::LinearWorkspace *lin_ws, cudaStream_t stream) {
   if (!active || num_tokens <= 0)
     return Status::ok();
   const int32_t H = cfg.hidden_size;
   const int32_t aux_dim = cfg.num_taps() * H;
 
   if (!use_bf16_backbone) {
-    EDGENG_TRY(kernels::sm86::launch_dflash2_quant_int8(
-        aux_hidden, aux_i8, aux_sc, num_tokens, aux_dim, stream));
+    EDGENG_TRY(
+        kops.quantize_act(aux_hidden, aux_quant, num_tokens, aux_dim, stream));
   }
-  EDGENG_TRY(run_dflash2_linear(aux_hidden, aux_i8, aux_sc, ctx_hidden,
+  EDGENG_TRY(run_dflash2_linear(kops, aux_hidden, aux_quant, ctx_hidden,
                                 num_tokens, weights.fc, use_bf16_backbone,
                                 cublas.get(), lin_ws, stream));
 
-  EDGENG_TRY(kernels::sm86::launch_dflash2_rmsnorm(
-      ctx_hidden, nullptr, weights.hidden_norm_w,
-      use_bf16_backbone ? ctx_hidden : nullptr,
-      use_bf16_backbone ? nullptr : ctx_i8,
-      use_bf16_backbone ? nullptr : ctx_sc, num_tokens, H, cfg.rms_norm_eps,
-      stream));
+  EDGENG_TRY(
+      qops.launch_dflash2_rmsnorm(ctx_hidden, nullptr, weights.hidden_norm_w,
+                                  use_bf16_backbone ? ctx_hidden : nullptr,
+                                  use_bf16_backbone ? nullptr : &ctx_quant,
+                                  num_tokens, H, cfg.rms_norm_eps, stream));
 
   for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
     const auto &lw = weights.layers[static_cast<size_t>(l)];
-    EDGENG_TRY(run_dflash2_linear(ctx_hidden, ctx_i8, ctx_sc, kv_buf,
+    EDGENG_TRY(run_dflash2_linear(kops, ctx_hidden, ctx_quant, kv_buf,
                                   num_tokens, lw.kv_proj, use_bf16_backbone,
                                   cublas.get(), lin_ws, stream));
-    EDGENG_TRY(kernels::sm86::launch_dflash2_context_kv_write(
-        {.kv_in = kv_buf,
-         .k_norm_w = lw.k_norm_w,
-         .k_ring = k_ring_ptr(slot, l),
-         .v_ring = v_ring_ptr(slot, l),
-         .num_tokens = num_tokens,
-         .h_kv_l = weights.h_kv_l,
-         .head_dim = cfg.head_dim,
-         .ring_cap = ring_cap,
-         .pos_start_host = pos_start_host,
-         .d_pos_start = d_pos_start,
-         .d_num_valid = d_num_valid,
-         .eps = cfg.rms_norm_eps,
-         .rope_theta = cfg.rope_theta},
-        stream));
+    EDGENG_TRY(
+        launch_dflash2_context_kv_write({.kv_in = kv_buf,
+                                         .k_norm_w = lw.k_norm_w,
+                                         .k_ring = k_ring_ptr(slot, l),
+                                         .v_ring = v_ring_ptr(slot, l),
+                                         .num_tokens = num_tokens,
+                                         .h_kv_l = weights.h_kv_l,
+                                         .head_dim = cfg.head_dim,
+                                         .ring_cap = ring_cap,
+                                         .pos_start_host = pos_start_host,
+                                         .d_pos_start = d_pos_start,
+                                         .d_num_valid = d_num_valid,
+                                         .eps = cfg.rms_norm_eps,
+                                         .rope_theta = cfg.rope_theta},
+                                        stream));
   }
   return Status::ok();
 }
 
-Status DFlash2RankRuntime::materialize_context_kv_batch(
+template <typename KernelsT, typename Qwen4T>
+Status DFlash2RankRuntime<KernelsT, Qwen4T>::materialize_context_kv_batch(
     int32_t batch_size, int32_t stride_tokens, const int32_t *d_pos_starts,
-    const int32_t *d_num_valid,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream) {
+    const int32_t *d_num_valid, const kernels::LinearWorkspace *lin_ws,
+    cudaStream_t stream) {
   if (!active || batch_size <= 0 || stride_tokens <= 0)
     return Status::ok();
   const int32_t total_t = batch_size * stride_tokens;
@@ -669,26 +667,25 @@ Status DFlash2RankRuntime::materialize_context_kv_batch(
   const int32_t aux_dim = cfg.num_taps() * H;
 
   if (!use_bf16_backbone) {
-    EDGENG_TRY(kernels::sm86::launch_dflash2_quant_int8(
-        aux_hidden, aux_i8, aux_sc, total_t, aux_dim, stream));
+    EDGENG_TRY(
+        kops.quantize_act(aux_hidden, aux_quant, total_t, aux_dim, stream));
   }
-  EDGENG_TRY(run_dflash2_linear(aux_hidden, aux_i8, aux_sc, ctx_hidden, total_t,
-                                weights.fc, use_bf16_backbone, cublas.get(),
-                                lin_ws, stream));
+  EDGENG_TRY(run_dflash2_linear(kops, aux_hidden, aux_quant, ctx_hidden,
+                                total_t, weights.fc, use_bf16_backbone,
+                                cublas.get(), lin_ws, stream));
 
-  EDGENG_TRY(kernels::sm86::launch_dflash2_rmsnorm(
-      ctx_hidden, nullptr, weights.hidden_norm_w,
-      use_bf16_backbone ? ctx_hidden : nullptr,
-      use_bf16_backbone ? nullptr : ctx_i8,
-      use_bf16_backbone ? nullptr : ctx_sc, total_t, H, cfg.rms_norm_eps,
-      stream));
+  EDGENG_TRY(
+      qops.launch_dflash2_rmsnorm(ctx_hidden, nullptr, weights.hidden_norm_w,
+                                  use_bf16_backbone ? ctx_hidden : nullptr,
+                                  use_bf16_backbone ? nullptr : &ctx_quant,
+                                  total_t, H, cfg.rms_norm_eps, stream));
 
   for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
     const auto &lw = weights.layers[static_cast<size_t>(l)];
-    EDGENG_TRY(run_dflash2_linear(ctx_hidden, ctx_i8, ctx_sc, kv_buf, total_t,
+    EDGENG_TRY(run_dflash2_linear(kops, ctx_hidden, ctx_quant, kv_buf, total_t,
                                   lw.kv_proj, use_bf16_backbone, cublas.get(),
                                   lin_ws, stream));
-    EDGENG_TRY(kernels::sm86::launch_dflash2_context_kv_write_batch(
+    EDGENG_TRY(launch_dflash2_context_kv_write_batch(
         {.kv_in = kv_buf,
          .k_norm_w = lw.k_norm_w,
          .d_k_rings = d_k_ring_ptrs + static_cast<size_t>(l) * kMaxSlots,
@@ -707,20 +704,20 @@ Status DFlash2RankRuntime::materialize_context_kv_batch(
   return Status::ok();
 }
 
-Status DFlash2RankRuntime::draft_step(
+template <typename KernelsT, typename Qwen4T>
+Status DFlash2RankRuntime<KernelsT, Qwen4T>::draft_step(
     int32_t batch_size, int32_t block_size,
     const __nv_bfloat16 *embed_table_uva, const DFlash2HostCodebooks &codebooks,
-    const kernels::sm86::Sm86Int8LinearWeights &target_lm_head_i8,
-    const Qwen4Int4G64Weights &target_lm_head_i4, int32_t vocab_start,
+    const LinearWeight &target_lm_head,
+    const DraftLmHeadWeights &target_lm_head_draft, int32_t vocab_start,
     int32_t vocab_local, __nv_bfloat16 *lm_logits_buf,
-    kernels::sm86::LocalTopKWorkspace *topk_ws,
-    kernels::sm86::LocalTopKPacket *local_pkts,
-    kernels::sm86::LocalTopKPacket *pkt_rank0,
-    kernels::sm86::LocalTopKPacket *pkt_rank1,
-    const DFlash2PacketExchanger &pkt_exchanger, ICommunicator *comm,
-    const kernels::sm86::Int8LinearWorkspace *lin_ws, const float *d_rand_u,
-    float temperature, int32_t *d_draft_tokens_out, float *d_draft_probs_out,
-    cudaStream_t stream, const float *d_temperatures) {
+    kernels::LocalTopKWorkspace *topk_ws, kernels::LocalTopKPacket *local_pkts,
+    kernels::LocalTopKPacket *pkt_all, int32_t pkt_rank_stride,
+    ICommunicator *lm_comm, int32_t lm_rank, int32_t lm_world_size,
+    ICommunicator *comm, const kernels::LinearWorkspace *lin_ws,
+    const float *d_rand_u, float temperature, int32_t *d_draft_tokens_out,
+    float *d_draft_probs_out, cudaStream_t stream,
+    const float *d_temperatures) {
   if (!active || batch_size <= 0 || block_size < 2)
     return Status::ok();
 
@@ -731,27 +728,23 @@ Status DFlash2RankRuntime::draft_step(
   const int32_t D = cfg.head_dim;
   const int32_t L = cfg.num_hidden_layers;
 
-  // 1. Prepare [B * block_size, H] BF16 embeddings directly from Host UVA.
-  EDGENG_TRY(kernels::sm86::launch_dflash2_prepare_block_embeds(
+  EDGENG_TRY(launch_dflash2_prepare_block_embeds(
       embed_table_uva, d_anchor_tokens, cfg.mask_token_id, batch_size,
       block_size, H, blk_res, stream));
 
-  // Layer 0 input_layernorm (residual = blk_res, h = input_layernorm(blk_res)).
-  EDGENG_TRY(kernels::sm86::launch_dflash2_rmsnorm(
+  EDGENG_TRY(qops.launch_dflash2_rmsnorm(
       blk_res, nullptr, weights.layers[0].input_layernorm_w, blk_h,
-      use_bf16_backbone ? nullptr : blk_i8,
-      use_bf16_backbone ? nullptr : blk_sc, T, H, cfg.rms_norm_eps, stream));
+      use_bf16_backbone ? nullptr : &blk_quant, T, H, cfg.rms_norm_eps,
+      stream));
 
-  // 2. Five causal sliding-window GQA + grouped dynamic conv + SwiGLU layers.
+  const QuantAct empty_q{};
   for (int32_t l = 0; l < L; ++l) {
     const auto &lw = weights.layers[static_cast<size_t>(l)];
 
-    // 2a. Attention conv prepare: kernel_projection(blk_h) ->
-    // grouped_conv(side=0)
-    EDGENG_TRY(run_dflash2_linear(blk_h, blk_i8, blk_sc, blk_delta, T,
+    EDGENG_TRY(run_dflash2_linear(kops, blk_h, blk_quant, blk_delta, T,
                                   lw.attn_conv_proj, use_bf16_backbone,
                                   cublas.get(), lin_ws, stream));
-    EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
+    EDGENG_TRY(qops.launch_dflash2_grouped_conv(
         {.x = blk_h,
          .delta_all = blk_delta,
          .base_kernel = lw.attn_conv_base,
@@ -763,32 +756,28 @@ Status DFlash2RankRuntime::draft_step(
          .group_size = cfg.conv_group_size,
          .eps = cfg.rms_norm_eps,
          .out_bf16 = use_bf16_backbone ? blk_conv : nullptr,
-         .out_int8 = use_bf16_backbone ? nullptr : blk_i8,
-         .out_scales = use_bf16_backbone ? nullptr : blk_sc},
+         .out_quant = use_bf16_backbone ? empty_q : blk_quant},
         stream));
 
-    // 2b. Self-Attention: QKV -> QK-Norm + NeoX RoPE -> Sliding GQA -> o_proj
-    //     -> TP2 AllReduce.
-    EDGENG_TRY(run_dflash2_linear(blk_conv, blk_i8, blk_sc, blk_qkv, T,
+    EDGENG_TRY(run_dflash2_linear(kops, blk_conv, blk_quant, blk_qkv, T,
                                   lw.qkv_proj, use_bf16_backbone, cublas.get(),
                                   lin_ws, stream));
-    EDGENG_TRY(kernels::sm86::launch_dflash2_qk_norm_rope(
-        {.qkv_in = blk_qkv,
-         .q_norm_w = lw.q_norm_w,
-         .k_norm_w = lw.k_norm_w,
-         .d_prefix_lens = d_prefix_lens,
-         .batch_size = batch_size,
-         .block_size = block_size,
-         .h_q_l = weights.h_q_l,
-         .h_kv_l = weights.h_kv_l,
-         .head_dim = D,
-         .eps = cfg.rms_norm_eps,
-         .rope_theta = cfg.rope_theta,
-         .q_out = blk_q,
-         .k_out = blk_k,
-         .v_out = blk_v},
-        stream));
-    EDGENG_TRY(kernels::sm86::launch_dflash2_sliding_attn(
+    EDGENG_TRY(launch_dflash2_qk_norm_rope({.qkv_in = blk_qkv,
+                                            .q_norm_w = lw.q_norm_w,
+                                            .k_norm_w = lw.k_norm_w,
+                                            .d_prefix_lens = d_prefix_lens,
+                                            .batch_size = batch_size,
+                                            .block_size = block_size,
+                                            .h_q_l = weights.h_q_l,
+                                            .h_kv_l = weights.h_kv_l,
+                                            .head_dim = D,
+                                            .eps = cfg.rms_norm_eps,
+                                            .rope_theta = cfg.rope_theta,
+                                            .q_out = blk_q,
+                                            .k_out = blk_k,
+                                            .v_out = blk_v},
+                                           stream));
+    EDGENG_TRY(qops.launch_dflash2_sliding_attn(
         {.q_blk = blk_q,
          .k_blk = blk_k,
          .v_blk = blk_v,
@@ -807,10 +796,10 @@ Status DFlash2RankRuntime::draft_step(
         stream));
 
     if (!use_bf16_backbone) {
-      EDGENG_TRY(kernels::sm86::launch_dflash2_quant_int8(
-          blk_attn_out, blk_i8, blk_sc, T, weights.h_q_l * D, stream));
+      EDGENG_TRY(kops.quantize_act(blk_attn_out, blk_quant, T,
+                                   weights.h_q_l * D, stream));
     }
-    EDGENG_TRY(run_dflash2_linear(blk_attn_out, blk_i8, blk_sc, blk_sub_local,
+    EDGENG_TRY(run_dflash2_linear(kops, blk_attn_out, blk_quant, blk_sub_local,
                                   T, lw.o_proj, use_bf16_backbone, cublas.get(),
                                   lin_ws, stream));
     const __nv_bfloat16 *attn_reduced = blk_sub_local;
@@ -821,8 +810,7 @@ Status DFlash2RankRuntime::draft_step(
       attn_reduced = blk_sub_reduced;
     }
 
-    // 2c. Fused attn_conv.finish + residual add + post_attention_layernorm!
-    EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
+    EDGENG_TRY(qops.launch_dflash2_grouped_conv(
         {.x = attn_reduced,
          .delta_all = blk_delta,
          .base_kernel = lw.attn_conv_base,
@@ -836,15 +824,13 @@ Status DFlash2RankRuntime::draft_step(
          .norm_w = lw.post_attention_layernorm_w,
          .eps = cfg.rms_norm_eps,
          .out_bf16 = blk_h,
-         .out_int8 = use_bf16_backbone ? nullptr : blk_i8,
-         .out_scales = use_bf16_backbone ? nullptr : blk_sc},
+         .out_quant = use_bf16_backbone ? empty_q : blk_quant},
         stream));
 
-    // 2d. MLP conv prepare -> gate_up -> SwiGLU -> down -> TP2 AllReduce.
-    EDGENG_TRY(run_dflash2_linear(blk_h, blk_i8, blk_sc, blk_delta, T,
+    EDGENG_TRY(run_dflash2_linear(kops, blk_h, blk_quant, blk_delta, T,
                                   lw.mlp_conv_proj, use_bf16_backbone,
                                   cublas.get(), lin_ws, stream));
-    EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
+    EDGENG_TRY(qops.launch_dflash2_grouped_conv(
         {.x = blk_h,
          .delta_all = blk_delta,
          .base_kernel = lw.mlp_conv_base,
@@ -856,19 +842,17 @@ Status DFlash2RankRuntime::draft_step(
          .group_size = cfg.conv_group_size,
          .eps = cfg.rms_norm_eps,
          .out_bf16 = use_bf16_backbone ? blk_conv : nullptr,
-         .out_int8 = use_bf16_backbone ? nullptr : blk_i8,
-         .out_scales = use_bf16_backbone ? nullptr : blk_sc},
+         .out_quant = use_bf16_backbone ? empty_q : blk_quant},
         stream));
 
-    EDGENG_TRY(run_dflash2_linear(blk_conv, blk_i8, blk_sc, blk_gate_up, T,
+    EDGENG_TRY(run_dflash2_linear(kops, blk_conv, blk_quant, blk_gate_up, T,
                                   lw.gate_up_proj, use_bf16_backbone,
                                   cublas.get(), lin_ws, stream));
-    EDGENG_TRY(kernels::sm86::launch_dflash2_swiglu(
+    EDGENG_TRY(qops.launch_dflash2_swiglu(
         blk_gate_up, use_bf16_backbone ? blk_swiglu : nullptr,
-        use_bf16_backbone ? nullptr : blk_i8,
-        use_bf16_backbone ? nullptr : blk_sc, T, weights.intermediate_l,
+        use_bf16_backbone ? nullptr : &blk_quant, T, weights.intermediate_l,
         stream));
-    EDGENG_TRY(run_dflash2_linear(blk_swiglu, blk_i8, blk_sc, blk_sub_local, T,
+    EDGENG_TRY(run_dflash2_linear(kops, blk_swiglu, blk_quant, blk_sub_local, T,
                                   lw.down_proj, use_bf16_backbone, cublas.get(),
                                   lin_ws, stream));
     const __nv_bfloat16 *mlp_reduced = blk_sub_local;
@@ -879,13 +863,11 @@ Status DFlash2RankRuntime::draft_step(
       mlp_reduced = blk_sub_reduced;
     }
 
-    // 2e. Fused mlp_conv.finish + residual add + next norm (either next
-    //     layer's input_layernorm or final model.norm)!
     const __nv_bfloat16 *next_norm_w =
         (l + 1 < L)
             ? weights.layers[static_cast<size_t>(l + 1)].input_layernorm_w
             : weights.norm_w;
-    EDGENG_TRY(kernels::sm86::launch_dflash2_grouped_conv(
+    EDGENG_TRY(qops.launch_dflash2_grouped_conv(
         {.x = mlp_reduced,
          .delta_all = blk_delta,
          .base_kernel = lw.mlp_conv_base,
@@ -899,15 +881,13 @@ Status DFlash2RankRuntime::draft_step(
          .norm_w = next_norm_w,
          .eps = cfg.rms_norm_eps,
          .out_bf16 = blk_h,
-         .out_int8 = (l + 1 < L && !use_bf16_backbone) ? blk_i8 : nullptr,
-         .out_scales = (l + 1 < L && !use_bf16_backbone) ? blk_sc : nullptr},
+         .out_quant = (l + 1 < L && !use_bf16_backbone) ? blk_quant : empty_q},
         stream));
   }
 
-  // 3. Extract the `B * (block_size - 1)` non-anchor hidden rows `pred_hidden`.
   const __nv_bfloat16 *pred_bf16 = nullptr;
   if (batch_size == 1) {
-    pred_bf16 = blk_h + H; // zero-copy slice [1..block_size-1]
+    pred_bf16 = blk_h + H;
   } else {
     dflash2_pack_pred_hidden_kernel<<<M_pred, 256, 0, stream>>>(
         blk_h, blk_pred_h, block_size, H);
@@ -915,43 +895,38 @@ Status DFlash2RankRuntime::draft_step(
     pred_bf16 = blk_pred_h;
   }
 
-  // Quantize `pred_hidden` once for target LMHead (and selector proj if W8A8).
-  EDGENG_TRY(kernels::sm86::launch_dflash2_quant_int8(pred_bf16, blk_i8, blk_sc,
-                                                      M_pred, H, stream));
+  EDGENG_TRY(kops.quantize_act(pred_bf16, blk_quant, M_pred, H, stream));
 
-  // 4. Candidate selector hidden projection: [M_pred, 256].
-  EDGENG_TRY(run_dflash2_linear(pred_bf16, blk_i8, blk_sc, blk_h_sel, M_pred,
+  EDGENG_TRY(run_dflash2_linear(kops, pred_bf16, blk_quant, blk_h_sel, M_pred,
                                 weights.selector_hidden_proj, use_bf16_backbone,
                                 cublas.get(), lin_ws, stream));
 
-  // 5. Target LMHead -> local Top-32 -> TP2 packet exchange.
-  if (use_int4_draft_lm_head && target_lm_head_i4.w_q4 != nullptr &&
+  if (use_lowbit_draft_lm_head && target_lm_head_draft.is_valid() &&
       M_pred <= 8) {
-    EDGENG_TRY(launch_qwen4_int4_g64_gemv(blk_i8, blk_sc, lm_logits_buf,
-                                          target_lm_head_i4, stream, M_pred));
+    EDGENG_TRY(qops.launch_draft_lm_head_gemv(
+        blk_quant, lm_logits_buf, target_lm_head_draft, stream, M_pred));
   } else {
-    EDGENG_TRY(kernels::sm86::launch_int8_linear(
-        blk_i8, blk_sc, lm_logits_buf, nullptr, M_pred, target_lm_head_i8,
-        lin_ws, stream));
+    EDGENG_TRY(kops.launch_linear(blk_quant, lm_logits_buf, nullptr, M_pred,
+                                  target_lm_head, lin_ws, stream));
   }
 
-  EDGENG_TRY(kernels::sm86::launch_tp2_local_topk(
-      lm_logits_buf, nullptr, vocab_start, M_pred, vocab_local, local_pkts,
-      topk_ws, stream));
+  EDGENG_TRY(kernels::tp2_local_topk(lm_logits_buf, nullptr, vocab_start,
+                                     M_pred, vocab_local, local_pkts, topk_ws,
+                                     stream));
 
-  const kernels::sm86::LocalTopKPacket *p0 = local_pkts;
-  const kernels::sm86::LocalTopKPacket *p1 = nullptr;
-  if (pkt_exchanger.exchanger != nullptr) {
-    const int32_t ex_rank =
-        (pkt_exchanger.lm_rank >= 0) ? pkt_exchanger.lm_rank : rank;
-    EDGENG_TRY(pkt_exchanger.exchanger->exchange(
-        local_pkts, pkt_rank0, pkt_rank1, M_pred, ex_rank, stream));
-    p0 = pkt_rank0;
-    p1 = pkt_rank1;
+  const kernels::LocalTopKPacket *p0 = local_pkts;
+  const kernels::LocalTopKPacket *p1 = nullptr;
+  if (lm_comm != nullptr && lm_world_size > 1) {
+    EDGENG_TRY(lm_comm->all_gather_small(
+        local_pkts, pkt_all,
+        static_cast<size_t>(M_pred) * sizeof(kernels::LocalTopKPacket),
+        static_cast<size_t>(pkt_rank_stride) * sizeof(kernels::LocalTopKPacket),
+        lm_rank, stream));
+    p0 = pkt_all;
+    p1 = pkt_all + pkt_rank_stride;
   }
 
-  // 6. Merge global Top-16 -> score K x K edges (Host UVA codebooks) -> walk!
-  return kernels::sm86::launch_dflash2_selector_merge_score_walk(
+  return launch_dflash2_selector_merge_score_walk(
       {.pkt_rank0 = p0,
        .pkt_rank1 = p1,
        .h_sel = blk_h_sel,
@@ -971,5 +946,15 @@ Status DFlash2RankRuntime::draft_step(
        .draft_probs_out = d_draft_probs_out},
       stream);
 }
+
+#define EDGENG_INST_DFLASH2(KernelsT, Qwen4T)                                  \
+  template Status load_dflash2_rank_weights<KernelsT>(                         \
+      const KernelsT &, const SafetensorsArchive &, const DFlash2Config &,     \
+      int32_t, int32_t, int32_t, bool, StaticArena &,                          \
+      DFlash2RankWeights<KernelsT> &, cudaStream_t);                           \
+  template struct DFlash2RankRuntime<KernelsT, Qwen4T>;
+
+EDGENG_FOR_EACH_QWEN4_ARCH(EDGENG_INST_DFLASH2)
+#undef EDGENG_INST_DFLASH2
 
 } // namespace edgeng::models::qwen4_moe

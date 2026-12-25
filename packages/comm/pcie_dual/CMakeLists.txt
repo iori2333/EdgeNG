@@ -19,6 +19,7 @@ target_compile_options(edgeng_comm_pcie PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
 )
+edgeng_set_target_cuda_archs(edgeng_comm_pcie)
 
 if(EDGENG_BUILD_BENCHMARKS)
   add_executable(bench_hw_topo benchmarks/bench_hw_topo.cu)
@@ -26,4 +27,5 @@ if(EDGENG_BUILD_BENCHMARKS)
   target_compile_options(bench_hw_topo PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
   )
+  edgeng_set_target_cuda_archs(bench_hw_topo)
 endif()

@@ -70,53 +70,28 @@ fn has_ninja() -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_cuda_archs() -> (String, Vec<String>) {
-    let mut feat_sms: Vec<String> = Vec::new();
+fn resolve_cuda_archs() -> String {
+    let mut feat_sms: Vec<&str> = Vec::new();
     for (env_key, sm) in [
         ("CARGO_FEATURE_SM86", "86"),
         ("CARGO_FEATURE_SM89", "89"),
         ("CARGO_FEATURE_SM120", "120"),
     ] {
         if env::var_os(env_key).is_some() {
-            feat_sms.push(sm.to_string());
+            feat_sms.push(sm);
         }
     }
     if let Ok(explicit) = env::var("EDGENG_CUDA_ARCHS") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let list: Vec<String> = trimmed
-                .split(';')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            return (trimmed.to_string(), list);
+            return trimmed.to_string();
         }
     }
     if feat_sms.is_empty() {
-        ("86".to_string(), vec!["86".to_string()])
+        "86".to_string()
     } else {
-        (feat_sms.join(";"), feat_sms)
+        feat_sms.join(";")
     }
-}
-
-fn resolve_kernel_packages(repo_root: &Path, arch_list: &[String]) -> Vec<String> {
-    // qwen4_moe currently links against `edgeng::kernels_sm86` as its baseline
-    // PTX kernel suite (which also compiles cleanly for sm_89 / sm_120). Any
-    // dedicated `packages/kernels/sm<N>` added for selected SMs is also picked up.
-    let mut pkgs: Vec<String> = vec!["sm86".to_string()];
-    for sm in arch_list {
-        let pkg = format!("sm{sm}");
-        if !pkgs.contains(&pkg)
-            && repo_root
-                .join("packages/kernels")
-                .join(&pkg)
-                .join("CMakeLists.txt")
-                .is_file()
-        {
-            pkgs.push(pkg);
-        }
-    }
-    pkgs
 }
 
 fn resolve_comm_packages() -> Vec<(String, String)> {
@@ -140,10 +115,8 @@ fn main() {
         .expect("Failed to locate EdgeNG repository root")
         .to_path_buf();
 
-    let (cuda_archs, arch_list) = resolve_cuda_archs();
-    let kernel_pkgs = resolve_kernel_packages(&repo_root, &arch_list);
+    let cuda_archs = resolve_cuda_archs();
     let comm_pkgs = resolve_comm_packages();
-    let kernel_csv = kernel_pkgs.join(";");
     let comm_csv = comm_pkgs
         .iter()
         .map(|(pkg, _)| pkg.as_str())
@@ -166,7 +139,7 @@ fn main() {
         .arg("-DBUILD_SHARED_LIBS=OFF")
         .arg(format!("-DEDGENG_CUDA_ARCHS={cuda_archs}"))
         .arg(format!("-DEDGENG_COMM_BACKENDS={comm_csv}"))
-        .arg(format!("-DEDGENG_KERNEL_ARCHS={kernel_csv}"))
+        .arg("-DEDGENG_BUILD_KERNELS=ON")
         .arg("-DEDGENG_MODELS=qwen4_moe")
         .arg("-DEDGENG_BUILD_TESTS=OFF")
         .arg("-DEDGENG_BUILD_BENCHMARKS=OFF");
@@ -184,10 +157,8 @@ fn main() {
         .arg("--build")
         .arg(&build_dir)
         .arg("--target")
-        .arg("edgeng_model_qwen4_moe");
-    for kpkg in &kernel_pkgs {
-        build_cmd.arg(format!("edgeng_kernels_{kpkg}"));
-    }
+        .arg("edgeng_model_qwen4_moe")
+        .arg("edgeng_kernels");
     for (_, target) in &comm_pkgs {
         build_cmd.arg(target);
     }
@@ -199,16 +170,12 @@ fn main() {
     assert!(build_status.success(), "CMake build for qwen4_moe failed");
 
     let qwen4_dir = build_dir.join("packages/models/qwen4_moe");
+    let kernels_dir = build_dir.join("packages/kernels");
     let cuda_lib =
         find_cuda_lib_dir().expect("CUDA lib64 directory containing libcudart.so not found");
 
     println!("cargo:rustc-link-search=native={}", qwen4_dir.display());
-    for kpkg in &kernel_pkgs {
-        println!(
-            "cargo:rustc-link-search=native={}",
-            build_dir.join("packages/kernels").join(kpkg).display()
-        );
-    }
+    println!("cargo:rustc-link-search=native={}", kernels_dir.display());
     for (cpkg, _) in &comm_pkgs {
         println!(
             "cargo:rustc-link-search=native={}",
@@ -224,9 +191,7 @@ fn main() {
     for (_, target) in &comm_pkgs {
         println!("cargo:rustc-link-lib=static:+whole-archive,-bundle={target}");
     }
-    for kpkg in &kernel_pkgs {
-        println!("cargo:rustc-link-lib=static:-bundle=edgeng_kernels_{kpkg}");
-    }
+    println!("cargo:rustc-link-lib=static:-bundle=edgeng_kernels");
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
@@ -240,17 +205,19 @@ fn main() {
         "cargo:rerun-if-changed={}",
         repo_root.join("CMakeLists.txt").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo_root.join("cmake/EdgeNgCudaArch.cmake").display()
+    );
     for rel in [
         "packages/models/qwen4_moe/CMakeLists.txt",
         "packages/models/qwen4_moe/include",
         "packages/models/qwen4_moe/src",
+        "packages/kernels/CMakeLists.txt",
+        "packages/kernels/include",
+        "packages/kernels/src",
     ] {
         emit_rerun_recursive(&repo_root.join(rel));
-    }
-    for kpkg in &kernel_pkgs {
-        for sub in ["CMakeLists.txt", "include", "src"] {
-            emit_rerun_recursive(&repo_root.join("packages/kernels").join(kpkg).join(sub));
-        }
     }
     for (cpkg, _) in &comm_pkgs {
         for sub in ["CMakeLists.txt", "include", "src"] {

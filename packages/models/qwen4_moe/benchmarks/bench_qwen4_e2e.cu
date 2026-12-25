@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "edgeng/models/qwen4_moe/arch_dispatch.h"
 #include "edgeng/models/qwen4_moe/runner.h"
 
 using namespace edgeng;
@@ -219,51 +220,59 @@ int main(int argc, char **argv) {
       decode_profile = argv[++i];
     } else if (arg == "--bench-int4-head") {
       constexpr int32_t kN = 124160, kK = 2048;
-      int8_t *d_xi8 = nullptr;
-      float *d_xsc = nullptr;
-      uint4 *d_wq4 = nullptr;
-      __nv_bfloat16 *d_wsc = nullptr, *d_out = nullptr;
-      cudaMalloc(&d_xi8, 8 * kK);
-      cudaMalloc(&d_xsc, 8 * sizeof(float));
-      cudaMalloc(&d_wq4, static_cast<size_t>(kN) * 64 * sizeof(uint4));
-      cudaMalloc(&d_wsc, static_cast<size_t>(kN) * 32 * sizeof(__nv_bfloat16));
-      cudaMalloc(&d_out, static_cast<size_t>(8) * kN * sizeof(__nv_bfloat16));
-      cudaMemset(d_xi8, 1, 8 * kK);
-      cudaMemset(d_xsc, 0, 8 * sizeof(float));
-      cudaMemset(d_wq4, 0x55, static_cast<size_t>(kN) * 64 * sizeof(uint4));
-      cudaMemset(d_wsc, 0,
-                 static_cast<size_t>(kN) * 32 * sizeof(__nv_bfloat16));
-      Qwen4Int4G64Weights w{kN, kK, d_wq4, d_wsc};
-      const double bytes =
-          static_cast<double>(kN) * kK / 2.0 + static_cast<double>(kN) * 32 * 2;
-      for (int m : {1, 6, 7}) {
-        for (int i = 0; i < 10; ++i)
-          launch_qwen4_int4_g64_gemv(d_xi8, d_xsc, d_out, w, nullptr, m);
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        cudaEventRecord(e0);
-        for (int i = 0; i < 40; ++i)
-          launch_qwen4_int4_g64_gemv(d_xi8, d_xsc, d_out, w, nullptr, m);
-        cudaEventRecord(e1);
-        cudaEventSynchronize(e1);
-        float ms = 0.0f;
-        cudaEventElapsedTime(&ms, e0, e1);
-        const double us = ms * 1000.0 / 40.0;
-        const double gbs = bytes / (us * 1e-6) / 1e9;
-        std::printf("int4_g64_gemv (N=%d K=%d M=%d): %6.2f us | %5.1f GB/s "
-                    "(%.1f%% of 760 GB/s peak, roofline %.1f us)\n",
-                    kN, kK, m, us, gbs, 100.0 * gbs / 760.0,
-                    bytes / 760e9 * 1e6);
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-      }
-      cudaFree(d_xi8);
-      cudaFree(d_xsc);
-      cudaFree(d_wq4);
-      cudaFree(d_wsc);
-      cudaFree(d_out);
-      return 0;
+      auto bst = dispatch_current_device_qwen4_arch([&](auto kops, auto qops) {
+        void *d_xdata = nullptr;
+        void *d_xsc = nullptr;
+        void *d_wdata = nullptr;
+        void *d_wsc = nullptr;
+        __nv_bfloat16 *d_out = nullptr;
+        const size_t x_data_b = kops.act_data_bytes(8, kK);
+        const size_t x_sc_b = kops.act_scale_bytes(8, kK);
+        const auto wfp = qops.draft_lm_head_footprint(kN, kK);
+        cudaMalloc(&d_xdata, x_data_b);
+        cudaMalloc(&d_xsc, x_sc_b);
+        cudaMalloc(&d_wdata, wfp.data_bytes);
+        cudaMalloc(&d_wsc, wfp.scale_bytes);
+        cudaMalloc(&d_out, static_cast<size_t>(8) * kN * sizeof(__nv_bfloat16));
+        cudaMemset(d_xdata, 1, x_data_b);
+        cudaMemset(d_xsc, 0, x_sc_b);
+        cudaMemset(d_wdata, 0x55, wfp.data_bytes);
+        cudaMemset(d_wsc, 0, wfp.scale_bytes);
+        auto x_q = kops.bind_act(d_xdata, d_xsc);
+        auto w = qops.bind_draft_lm_head(kN, kK, d_wdata, d_wsc);
+        const double bytes =
+            static_cast<double>(wfp.data_bytes + wfp.scale_bytes);
+        for (int m : {1, 6, 7}) {
+          for (int i = 0; i < 10; ++i)
+            qops.launch_draft_lm_head_gemv(x_q, d_out, w, nullptr, m);
+          cudaEvent_t e0, e1;
+          cudaEventCreate(&e0);
+          cudaEventCreate(&e1);
+          cudaEventRecord(e0);
+          for (int i = 0; i < 40; ++i)
+            qops.launch_draft_lm_head_gemv(x_q, d_out, w, nullptr, m);
+          cudaEventRecord(e1);
+          cudaEventSynchronize(e1);
+          float ms = 0.0f;
+          cudaEventElapsedTime(&ms, e0, e1);
+          const double us = ms * 1000.0 / 40.0;
+          const double gbs = bytes / (us * 1e-6) / 1e9;
+          std::printf(
+              "draft_lm_head_gemv (%s N=%d K=%d M=%d): %6.2f us | "
+              "%5.1f GB/s (%.1f%% of 760 GB/s peak, roofline %.1f us)\n",
+              decltype(qops)::arch_name(), kN, kK, m, us, gbs,
+              100.0 * gbs / 760.0, bytes / 760e9 * 1e6);
+          cudaEventDestroy(e0);
+          cudaEventDestroy(e1);
+        }
+        cudaFree(d_xdata);
+        cudaFree(d_xsc);
+        cudaFree(d_wdata);
+        cudaFree(d_wsc);
+        cudaFree(d_out);
+        return Status::ok();
+      });
+      return bst.is_ok() ? 0 : 1;
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;

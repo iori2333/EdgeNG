@@ -121,6 +121,12 @@ __device__ __forceinline__ uint4 add_vec16_2<__half>(uint4 a, uint4 b) {
   return o;
 }
 
+__device__ __forceinline__ uint32_t ld_global_cv_u32(const uint32_t *ptr) {
+  uint32_t v;
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
 __device__ __forceinline__ uint4 ld_global_cv_v4(const uint4 *ptr) {
   uint4 v;
   asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -305,6 +311,69 @@ __device__ __forceinline__ void wait_for_signal(const uint32_t *flag_ptr,
 #if __CUDA_ARCH__ >= 700
     __nanosleep(16);
 #endif
+  }
+}
+
+// Single-block low-latency Graph-safe AllGather for small payloads (<= 64 KB).
+__global__ void fused_allgather_small_kernel(
+    const uint8_t *__restrict__ send_buf, uint8_t *__restrict__ recv_all_buf,
+    size_t per_rank_bytes, size_t recv_stride_bytes, int rank,
+    uint8_t *peer_write_slot0, uint8_t *peer_write_slot1,
+    const uint8_t *local_read_slot0, const uint8_t *local_read_slot1,
+    SignalSlot *peer_flags0, SignalSlot *peer_flags1, SignalSlot *local_flags0,
+    SignalSlot *local_flags1, uint32_t *d_step_counter) {
+  const uint32_t seq = (*d_step_counter) + 1u;
+  const uint32_t slot = seq & 1u;
+  uint8_t *dst_peer = (slot == 0u) ? peer_write_slot0 : peer_write_slot1;
+  const uint8_t *src_peer = (slot == 0u) ? local_read_slot0 : local_read_slot1;
+  uint32_t *pflag =
+      (slot == 0u) ? &peer_flags0[0].value : &peer_flags1[0].value;
+  uint32_t *lflag =
+      (slot == 0u) ? &local_flags0[0].value : &local_flags1[0].value;
+
+  const size_t n_u32 = per_rank_bytes >> 2;
+  const auto *src_u32 = reinterpret_cast<const uint32_t *>(send_buf);
+  auto *dst_peer_u32 = reinterpret_cast<uint32_t *>(dst_peer);
+  for (size_t i = threadIdx.x; i < n_u32; i += blockDim.x) {
+    dst_peer_u32[i] = src_u32[i];
+  }
+  for (size_t j = (n_u32 << 2) + threadIdx.x; j < per_rank_bytes;
+       j += blockDim.x) {
+    dst_peer[j] = send_buf[j];
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    signal_peer(pflag, seq);
+    wait_for_signal(lflag, seq);
+  }
+  __syncthreads();
+
+  uint8_t *dst_self =
+      recv_all_buf + static_cast<size_t>(rank) * recv_stride_bytes;
+  uint8_t *dst_other =
+      recv_all_buf + static_cast<size_t>(1 - rank) * recv_stride_bytes;
+  auto *dst_self_u32 = reinterpret_cast<uint32_t *>(dst_self);
+  auto *dst_other_u32 = reinterpret_cast<uint32_t *>(dst_other);
+  const auto *src_peer_u32 = reinterpret_cast<const uint32_t *>(src_peer);
+
+  for (size_t i = threadIdx.x; i < n_u32; i += blockDim.x) {
+    if (dst_self != send_buf) {
+      dst_self_u32[i] = src_u32[i];
+    }
+    dst_other_u32[i] = ld_global_cv_u32(src_peer_u32 + i);
+  }
+  for (size_t j = (n_u32 << 2) + threadIdx.x; j < per_rank_bytes;
+       j += blockDim.x) {
+    if (dst_self != send_buf) {
+      dst_self[j] = send_buf[j];
+    }
+    dst_other[j] = src_peer[j];
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    *d_step_counter = seq;
   }
 }
 
@@ -882,6 +951,38 @@ public:
     EDGENG_CUDA_CHECK(cudaMemcpyPeerAsync(recv_buf, dev_ids_[dst_rank],
                                           send_buf, dev_ids_[src_rank], bytes,
                                           stream));
+    return Status::ok();
+  }
+
+  Status all_gather_small(const void *send_buf, void *recv_all_buf,
+                          size_t per_rank_bytes, size_t recv_rank_stride_bytes,
+                          int rank, cudaStream_t stream) override {
+    if (rank < 0 || rank >= kNumRanks) {
+      return Status::error(-1, "Invalid rank in all_gather_small");
+    }
+    if (per_rank_bytes == 0) {
+      return Status::ok();
+    }
+    if (per_rank_bytes > kFastPathMaxBytes || per_rank_bytes > buffer_bytes_) {
+      return Status::error(
+          -1, "all_gather_small payload exceeds small-message buffer limit");
+    }
+    const size_t stride =
+        (recv_rank_stride_bytes > 0) ? recv_rank_stride_bytes : per_rank_bytes;
+    if (stride < per_rank_bytes) {
+      return Status::error(
+          -1, "all_gather_small recv_rank_stride_bytes < per_rank_bytes");
+    }
+    CudaDeviceGuard guard(dev_ids_[rank]);
+    const int threads = choose_small_threads(per_rank_bytes);
+    fused_allgather_small_kernel<<<1, threads, 0, stream>>>(
+        static_cast<const uint8_t *>(send_buf),
+        static_cast<uint8_t *>(recv_all_buf), per_rank_bytes, stride, rank,
+        peer_write_buf_[rank][0], peer_write_buf_[rank][1],
+        local_read_buf_[rank][0], local_read_buf_[rank][1],
+        peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
+        local_flags_[rank][1], d_step_counter_[rank].data());
+    EDGENG_CUDA_CHECK(cudaGetLastError());
     return Status::ok();
   }
 

@@ -12,10 +12,9 @@
 #include "edgeng/common/cublas_utils.h"
 #include "edgeng/common/cuda_utils.h"
 #include "edgeng/io/safetensors.h"
-#include "edgeng/kernels/sm86/dflash2.h"
-#include "edgeng/kernels/sm86/int8_linear.h"
-#include "edgeng/kernels/sm86/mhc_router_sample.h"
+#include "edgeng/kernels/sampling.h"
 #include "edgeng/memory/arena.h"
+#include "edgeng/models/qwen4_moe/arch_ops.h"
 #include "edgeng/models/qwen4_moe/qwen4_ops.h"
 #include "edgeng/spi/comm.h"
 #include "edgeng/spi/types.h"
@@ -48,10 +47,6 @@ struct DFlash2Config {
     return static_cast<int32_t>(target_layer_ids.size());
   }
 
-  // HF/DFlash `target_layer_ids` are 0-based post-layer indices, whereas
-  // Qwen4 captures pre-attention `attn_hyper_connection.mix` entering layer
-  // `target_layer_id + 1` (matching SGLang `Qwen3VLForConditionalGeneration::
-  // set_dflash_layers_to_capture([val + 1 for val in layer_ids])`).
   int32_t tap_index_for_layer(int32_t layer_idx) const {
     for (size_t i = 0; i < target_layer_ids.size(); ++i) {
       if (target_layer_ids[i] + 1 == layer_idx) {
@@ -87,38 +82,40 @@ private:
   UvaBuffer<__nv_bfloat16> succ_;
 };
 
-struct DFlash2LinearWeight {
+template <typename KernelsT> struct DFlash2LinearWeight {
+  using LinearWeight = typename KernelsT::LinearWeight;
+
   int32_t out_features = 0;
   int32_t in_features = 0;
-  // Exactly one of `bf16` or `i8` is populated depending on
+  // Exactly one of `bf16` or `quant` is populated depending on
   // `use_bf16_backbone`.
   __nv_bfloat16 *bf16 = nullptr;
-  kernels::sm86::Sm86Int8LinearWeights i8;
+  LinearWeight quant{};
 };
 
-struct DFlash2LayerWeights {
+template <typename KernelsT> struct DFlash2LayerWeights {
   __nv_bfloat16 *input_layernorm_w = nullptr;          // [H]
   __nv_bfloat16 *post_attention_layernorm_w = nullptr; // [H]
   __nv_bfloat16 *q_norm_w = nullptr;                   // [D]
   __nv_bfloat16 *k_norm_w = nullptr;                   // [D]
 
   __nv_bfloat16 *attn_conv_base = nullptr; // [2, taps, H]
-  DFlash2LinearWeight attn_conv_proj;      // [2 * taps * groups, H]
-  __nv_bfloat16 *mlp_conv_base = nullptr;  // [2, taps, H]
-  DFlash2LinearWeight mlp_conv_proj;       // [2 * taps * groups, H]
+  DFlash2LinearWeight<KernelsT> attn_conv_proj;
+  __nv_bfloat16 *mlp_conv_base = nullptr; // [2, taps, H]
+  DFlash2LinearWeight<KernelsT> mlp_conv_proj;
 
   // TP2-sharded QKV: [q_size_l + 2 * kv_size_l, H]; `kv_proj` is a zero-copy
   // row slice pointing to the trailing `2 * kv_size_l` rows of `qkv_proj`.
-  DFlash2LinearWeight qkv_proj;
-  DFlash2LinearWeight kv_proj;
-  DFlash2LinearWeight o_proj; // [H, q_size_l] (column-sharded, AllReduce)
+  DFlash2LinearWeight<KernelsT> qkv_proj;
+  DFlash2LinearWeight<KernelsT> kv_proj;
+  DFlash2LinearWeight<KernelsT> o_proj;
 
   // TP2-sharded SwiGLU MLP: gate_up [2 * I_l, H], down [H, I_l].
-  DFlash2LinearWeight gate_up_proj;
-  DFlash2LinearWeight down_proj;
+  DFlash2LinearWeight<KernelsT> gate_up_proj;
+  DFlash2LinearWeight<KernelsT> down_proj;
 };
 
-struct DFlash2RankWeights {
+template <typename KernelsT> struct DFlash2RankWeights {
   bool loaded = false;
   bool use_bf16_backbone = false;
   int32_t rank = 0;
@@ -127,48 +124,38 @@ struct DFlash2RankWeights {
   int32_t h_kv_l = 0;
   int32_t intermediate_l = 0;
 
-  DFlash2LinearWeight fc;                   // [H, num_taps * H] (replicated)
-  __nv_bfloat16 *hidden_norm_w = nullptr;   // [H]
-  __nv_bfloat16 *norm_w = nullptr;          // [H]
-  DFlash2LinearWeight selector_hidden_proj; // [rank, H] (replicated)
-  std::vector<DFlash2LayerWeights> layers;  // num_hidden_layers (5)
+  DFlash2LinearWeight<KernelsT> fc;
+  __nv_bfloat16 *hidden_norm_w = nullptr;
+  __nv_bfloat16 *norm_w = nullptr;
+  DFlash2LinearWeight<KernelsT> selector_hidden_proj;
+  std::vector<DFlash2LayerWeights<KernelsT>> layers;
 };
 
-Status load_dflash2_rank_weights(const SafetensorsArchive &archive,
-                                 const DFlash2Config &cfg, int32_t rank,
-                                 int32_t world_size, int32_t device_id,
-                                 bool use_bf16_backbone,
-                                 StaticArena &weight_arena,
-                                 DFlash2RankWeights &out, cudaStream_t stream);
+template <typename KernelsT>
+Status load_dflash2_rank_weights(
+    const KernelsT &kops, const SafetensorsArchive &archive,
+    const DFlash2Config &cfg, int32_t rank, int32_t world_size,
+    int32_t device_id, bool use_bf16_backbone, StaticArena &weight_arena,
+    DFlash2RankWeights<KernelsT> &out, cudaStream_t stream);
 
-// Returns exact per-slot BF16 ring-buffer KV bytes on one GPU rank
-// (e.g., 5 layers * 2 (K+V) * 2048 * 1 * 128 * 2 B = 5,242,880 B = 5.0 MiB).
+// Returns exact per-slot BF16 ring-buffer KV bytes on one GPU rank.
 size_t dflash2_slot_kv_bytes(const DFlash2Config &cfg, int32_t world_size);
 
-// Typed interface for TP2 LocalTopKPacket exchange across GPUs.
-class IDFlash2PacketExchanger {
-public:
-  virtual ~IDFlash2PacketExchanger() = default;
-  virtual Status exchange(const kernels::sm86::LocalTopKPacket *local_pkts,
-                          kernels::sm86::LocalTopKPacket *out_rank0,
-                          kernels::sm86::LocalTopKPacket *out_rank1,
-                          int32_t num_tokens, int32_t rank,
-                          cudaStream_t stream) const = 0;
-};
-
-struct DFlash2PacketExchanger {
-  const IDFlash2PacketExchanger *exchanger = nullptr;
-  int32_t lm_rank = -1; // >=0 overrides draft backbone rank for LMHead exchange
-};
-
 // Complete per-GPU runtime state & execution engine for DFlash2.
-struct DFlash2RankRuntime {
+template <typename KernelsT, typename Qwen4T> struct DFlash2RankRuntime {
+  using LinearWeight = typename KernelsT::LinearWeight;
+  using QuantAct = typename KernelsT::QuantAct;
+  using DraftLmHeadWeights = typename Qwen4T::DraftLmHeadWeights;
+
   static constexpr int32_t kMaxSlots = 4;
   static constexpr int32_t kMaxDraftTokens = 8;
 
+  KernelsT kops{};
+  Qwen4T qops{};
+
   bool active = false;
   bool use_bf16_backbone = false;
-  bool use_int4_draft_lm_head = true;
+  bool use_lowbit_draft_lm_head = true;
   int32_t device_id = 0;
   int32_t rank = 0;
   int32_t world_size = 2;
@@ -177,59 +164,52 @@ struct DFlash2RankRuntime {
   int32_t ring_cap = 2048;
 
   DFlash2Config cfg;
-  DFlash2RankWeights weights;
+  DFlash2RankWeights<KernelsT> weights;
   CublasHandle cublas;
 
-  // Per-slot contiguous BF16 ring KV buffer:
-  // layout: [layer (0..L-1)][0=K, 1=V][ring_cap][h_kv_l][head_dim]
-  std::vector<__nv_bfloat16 *> slot_kv_rings; // size = max_slots
+  std::vector<__nv_bfloat16 *> slot_kv_rings;
   size_t slot_kv_bytes = 0;
-  size_t layer_half_elems = 0; // ring_cap * h_kv_l * head_dim
+  size_t layer_half_elems = 0;
 
-  // Device pointer tables for batched multi-slot ops:
-  // [num_layers][kMaxSlots]
   __nv_bfloat16 **d_k_ring_ptrs = nullptr;
   __nv_bfloat16 **d_v_ring_ptrs = nullptr;
   PinnedHostBuffer<__nv_bfloat16 *> h_k_ring_ptrs_pin;
   PinnedHostBuffer<__nv_bfloat16 *> h_v_ring_ptrs_pin;
   int32_t bound_batch_size = 0;
   int32_t bound_slot_ids[kMaxSlots] = {-1, -1, -1, -1};
-  int32_t *d_anchor_tokens = nullptr; // [kMaxSlots]
-  int32_t *d_prefix_lens = nullptr;   // [kMaxSlots]
+  int32_t *d_anchor_tokens = nullptr;
+  int32_t *d_prefix_lens = nullptr;
 
-  // Context tap & materialization buffers (sized for max_chunk_tokens):
-  __nv_bfloat16 *aux_hidden = nullptr; // [max_chunk, num_taps * H]
-  int8_t *aux_i8 = nullptr;            // [max_chunk, num_taps * H]
-  float *aux_sc = nullptr;             // [max_chunk]
-  __nv_bfloat16 *ctx_hidden = nullptr; // [max_chunk, H]
-  int8_t *ctx_i8 = nullptr;            // [max_chunk, H]
-  float *ctx_sc = nullptr;             // [max_chunk]
-  __nv_bfloat16 *kv_buf = nullptr;     // [max_chunk, 2 * h_kv_l * D]
+  // Context tap & materialization buffers:
+  __nv_bfloat16 *aux_hidden = nullptr;
+  QuantAct aux_quant{};
+  __nv_bfloat16 *ctx_hidden = nullptr;
+  QuantAct ctx_quant{};
+  __nv_bfloat16 *kv_buf = nullptr;
 
-  // Draft block scratch buffers (sized for kMaxDraftTokens = 8):
-  __nv_bfloat16 *blk_h = nullptr;           // [8, H]
-  __nv_bfloat16 *blk_res = nullptr;         // [8, H]
-  __nv_bfloat16 *blk_conv = nullptr;        // [8, H]
-  __nv_bfloat16 *blk_delta = nullptr;       // [8, 512]
-  __nv_bfloat16 *blk_qkv = nullptr;         // [8, (h_q_l + 2*h_kv_l)*D]
-  __nv_bfloat16 *blk_q = nullptr;           // [8, h_q_l * D]
-  __nv_bfloat16 *blk_k = nullptr;           // [8, h_kv_l * D]
-  __nv_bfloat16 *blk_v = nullptr;           // [8, h_kv_l * D]
-  __nv_bfloat16 *blk_attn_out = nullptr;    // [8, h_q_l * D]
-  __nv_bfloat16 *blk_gate_up = nullptr;     // [8, 2 * I_l]
-  __nv_bfloat16 *blk_swiglu = nullptr;      // [8, I_l]
-  __nv_bfloat16 *blk_sub_local = nullptr;   // [8, H]
-  __nv_bfloat16 *blk_sub_reduced = nullptr; // [8, H]
-  __nv_bfloat16 *blk_pred_h = nullptr;      // [8, H]
-  __nv_bfloat16 *blk_h_sel = nullptr;       // [8, rank]
-  int8_t *blk_i8 = nullptr;                 // [8, max(H, I_l)]
-  float *blk_sc = nullptr;                  // [8]
+  // Draft block scratch buffers:
+  __nv_bfloat16 *blk_h = nullptr;
+  __nv_bfloat16 *blk_res = nullptr;
+  __nv_bfloat16 *blk_conv = nullptr;
+  __nv_bfloat16 *blk_delta = nullptr;
+  __nv_bfloat16 *blk_qkv = nullptr;
+  __nv_bfloat16 *blk_q = nullptr;
+  __nv_bfloat16 *blk_k = nullptr;
+  __nv_bfloat16 *blk_v = nullptr;
+  __nv_bfloat16 *blk_attn_out = nullptr;
+  __nv_bfloat16 *blk_gate_up = nullptr;
+  __nv_bfloat16 *blk_swiglu = nullptr;
+  __nv_bfloat16 *blk_sub_local = nullptr;
+  __nv_bfloat16 *blk_sub_reduced = nullptr;
+  __nv_bfloat16 *blk_pred_h = nullptr;
+  __nv_bfloat16 *blk_h_sel = nullptr;
+  QuantAct blk_quant{};
 
-  kernels::sm86::DFlash2Workspace ws;
+  DFlash2Workspace ws;
 
   Status init_runtime(const DFlash2Config &dcfg, int32_t dev_id, int32_t rk,
                       int32_t ws_size, int32_t num_slots, int32_t max_chunk,
-                      bool bf16_backbone, bool int4_draft_head,
+                      bool bf16_backbone, bool lowbit_draft_head,
                       StaticArena &scratch_arena, cudaStream_t stream);
 
   void destroy();
@@ -245,45 +225,34 @@ struct DFlash2RankRuntime {
 
   Status clear_slot(int32_t slot, cudaStream_t stream);
 
-  // Updates `d_k_ring_ptrs` / `d_v_ring_ptrs` on GPU for active `slot_ids`.
   Status bind_slots(std::span<const int32_t> slot_ids, cudaStream_t stream);
 
-  // Materializes `aux_hidden[0..num_tokens-1]` into `slot`'s 5-layer sliding
-  // ring KV cache (supports both prefill chunks and Graph-captured verify
-  // commit gated by `d_num_valid`).
-  Status materialize_context_kv_single(
-      int32_t slot, int32_t num_tokens, int32_t pos_start_host,
-      const int32_t *d_pos_start, const int32_t *d_num_valid,
-      const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream);
+  Status materialize_context_kv_single(int32_t slot, int32_t num_tokens,
+                                       int32_t pos_start_host,
+                                       const int32_t *d_pos_start,
+                                       const int32_t *d_num_valid,
+                                       const kernels::LinearWorkspace *lin_ws,
+                                       cudaStream_t stream);
 
-  // Batched context KV materialization after multi-slot verify (`B` slots,
-  // each `stride_tokens` rows in `aux_hidden`, gated by `d_num_valid[b]`).
-  Status materialize_context_kv_batch(
-      int32_t batch_size, int32_t stride_tokens, const int32_t *d_pos_starts,
-      const int32_t *d_num_valid,
-      const kernels::sm86::Int8LinearWorkspace *lin_ws, cudaStream_t stream);
+  Status materialize_context_kv_batch(int32_t batch_size, int32_t stride_tokens,
+                                      const int32_t *d_pos_starts,
+                                      const int32_t *d_num_valid,
+                                      const kernels::LinearWorkspace *lin_ws,
+                                      cudaStream_t stream);
 
-  // Executes one complete parallel DFlash2 draft pass (`B * block_size` tokens)
-  // and writes `B * (block_size - 1)` proposed draft tokens + probabilities
-  // (plus full sparse `ws.cand_ids` / `ws.q_rows` for unbiased verify
-  // rejection sampling). 100% CUDA Graph capturable (reads `d_anchor_tokens`,
-  // `d_prefix_lens`, and optional `d_temperatures` on device).
-  Status
-  draft_step(int32_t batch_size, int32_t block_size,
-             const __nv_bfloat16 *embed_table_uva,
-             const DFlash2HostCodebooks &codebooks,
-             const kernels::sm86::Sm86Int8LinearWeights &target_lm_head_i8,
-             const Qwen4Int4G64Weights &target_lm_head_i4, int32_t vocab_start,
-             int32_t vocab_local, __nv_bfloat16 *lm_logits_buf,
-             kernels::sm86::LocalTopKWorkspace *topk_ws,
-             kernels::sm86::LocalTopKPacket *local_pkts,
-             kernels::sm86::LocalTopKPacket *pkt_rank0,
-             kernels::sm86::LocalTopKPacket *pkt_rank1,
-             const DFlash2PacketExchanger &pkt_exchanger, ICommunicator *comm,
-             const kernels::sm86::Int8LinearWorkspace *lin_ws,
-             const float *d_rand_u, float temperature,
-             int32_t *d_draft_tokens_out, float *d_draft_probs_out,
-             cudaStream_t stream, const float *d_temperatures = nullptr);
+  Status draft_step(
+      int32_t batch_size, int32_t block_size,
+      const __nv_bfloat16 *embed_table_uva,
+      const DFlash2HostCodebooks &codebooks, const LinearWeight &target_lm_head,
+      const DraftLmHeadWeights &target_lm_head_draft, int32_t vocab_start,
+      int32_t vocab_local, __nv_bfloat16 *lm_logits_buf,
+      kernels::LocalTopKWorkspace *topk_ws,
+      kernels::LocalTopKPacket *local_pkts, kernels::LocalTopKPacket *pkt_all,
+      int32_t pkt_rank_stride, ICommunicator *lm_comm, int32_t lm_rank,
+      int32_t lm_world_size, ICommunicator *comm,
+      const kernels::LinearWorkspace *lin_ws, const float *d_rand_u,
+      float temperature, int32_t *d_draft_tokens_out, float *d_draft_probs_out,
+      cudaStream_t stream, const float *d_temperatures = nullptr);
 };
 
 } // namespace edgeng::models::qwen4_moe

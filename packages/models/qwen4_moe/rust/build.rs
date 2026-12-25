@@ -158,6 +158,7 @@ fn main() {
         .arg(&build_dir)
         .arg("--target")
         .arg("edgeng_model_qwen4_moe")
+        .arg("edgeng_qwen_vision")
         .arg("edgeng_kernels");
     for (_, target) in &comm_pkgs {
         build_cmd.arg(target);
@@ -184,12 +185,13 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
 
-    // Link model and comm backends with `+whole-archive` so C++ static
-    // registrars (ServingBackendRegistry / CommFactoryRegistry) and CUDA fatbin
-    // constructors are preserved inside the single self-contained binary.
+    // Link model backend with `+whole-archive` so static ServingBackendRegistry
+    // registrar is preserved; link shared static libraries (vision, kernels,
+    // comm) without `+whole-archive` so multi-model binaries deduplicate cleanly.
     println!("cargo:rustc-link-lib=static:+whole-archive,-bundle=edgeng_model_qwen4_moe");
+    println!("cargo:rustc-link-lib=static:-bundle=edgeng_qwen_vision");
     for (_, target) in &comm_pkgs {
-        println!("cargo:rustc-link-lib=static:+whole-archive,-bundle={target}");
+        println!("cargo:rustc-link-lib=static:-bundle={target}");
     }
     println!("cargo:rustc-link-lib=static:-bundle=edgeng_kernels");
     println!("cargo:rustc-link-lib=dylib=cublas");
@@ -213,6 +215,9 @@ fn main() {
         "packages/models/qwen4_moe/CMakeLists.txt",
         "packages/models/qwen4_moe/include",
         "packages/models/qwen4_moe/src",
+        "packages/models/qwen3_5/vision.cmake",
+        "packages/models/qwen3_5/include/edgeng/models/qwen3_5/vision_encoder.h",
+        "packages/models/qwen3_5/src/vision_encoder.cu",
         "packages/kernels/CMakeLists.txt",
         "packages/kernels/include",
         "packages/kernels/src",

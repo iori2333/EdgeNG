@@ -1,4 +1,4 @@
-//! Token-ID + Incremental Qwen4 XML `<tool_call>` -> JSON streaming parser.
+//! Token-ID + Incremental Qwen-family XML `<tool_call>` -> JSON streaming parser.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::tokenizer::{
-    IncrementalUtf8Decoder, Qwen4Tokenizer, ENDOFTEXT_ID, IM_END_ID, THINK_CLOSE_ID,
-    THINK_OPEN_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID,
+    IncrementalUtf8Decoder, QwenTokenizer, ENDOFTEXT_ID, IM_END_ID, THINK_CLOSE_ID, THINK_OPEN_ID,
+    TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID,
 };
 
 const END_PARAM_TAIL: usize = 14; // len("\r\n</parameter>")
@@ -176,9 +176,9 @@ enum ToolState {
     WaitClose,
 }
 
-/// Stateful token-ID + incremental XML tool call parser for Qwen4.
-pub struct Qwen4StreamParser {
-    tok: Arc<Qwen4Tokenizer>,
+/// Stateful token-ID + incremental XML tool call parser shared by Qwen3.5 & Qwen4.
+pub struct QwenStreamParser {
+    tok: Arc<QwenTokenizer>,
     tool_schemas: HashMap<String, Map<String, Value>>,
     utf8: IncrementalUtf8Decoder,
     mode: TopMode,
@@ -197,9 +197,9 @@ pub struct Qwen4StreamParser {
     cur_param_count: usize,
 }
 
-impl Qwen4StreamParser {
+impl QwenStreamParser {
     pub fn new(
-        tok: Arc<Qwen4Tokenizer>,
+        tok: Arc<QwenTokenizer>,
         tools: &[CanonicalTool],
         initial_in_thinking: bool,
     ) -> Self {
@@ -309,7 +309,8 @@ impl Qwen4StreamParser {
                     self.t_state = ToolState::BetweenParams;
                 }
                 ToolState::BetweenParams => {
-                    let trimmed_len = self.t_buf.len() - self.t_buf.trim_start_matches(['\r', '\n']).len();
+                    let trimmed_len =
+                        self.t_buf.len() - self.t_buf.trim_start_matches(['\r', '\n']).len();
                     if trimmed_len > 0 {
                         self.t_buf.drain(..trimmed_len);
                     }
@@ -450,7 +451,12 @@ impl Qwen4StreamParser {
         }
     }
 
-    fn flush_bytes(&mut self, byte_buf: &mut Vec<u8>, final_utf8: bool, out: &mut Vec<CanonicalDelta>) {
+    fn flush_bytes(
+        &mut self,
+        byte_buf: &mut Vec<u8>,
+        final_utf8: bool,
+        out: &mut Vec<CanonicalDelta>,
+    ) {
         if !byte_buf.is_empty() {
             let txt = self.utf8.decode(byte_buf, false);
             byte_buf.clear();
@@ -463,7 +469,7 @@ impl Qwen4StreamParser {
     }
 }
 
-impl StreamParser for Qwen4StreamParser {
+impl StreamParser for QwenStreamParser {
     fn feed(&mut self, token_ids: &[i32]) -> Vec<CanonicalDelta> {
         let mut out = Vec::new();
         let mut byte_buf: Vec<u8> = Vec::new();

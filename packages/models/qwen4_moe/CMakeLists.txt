@@ -31,6 +31,8 @@ if(_q4_sm86_archs)
   set(_q4_has_sm86 ON)
 endif()
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../qwen3_5/vision.cmake)
+
 add_library(edgeng_model_qwen4_moe
   src/config.cpp
   src/decode_step.cu
@@ -43,7 +45,6 @@ add_library(edgeng_model_qwen4_moe
   src/qwen4_ops.cu
   src/rank_runtime.cu
   src/serving_backend.cpp
-  src/vision_encoder.cu
   src/weight_loader.cu
   ${_q4_arch_objs}
 )
@@ -63,6 +64,7 @@ target_link_libraries(edgeng_model_qwen4_moe
     edgeng::core
     edgeng::kernels
     edgeng::comm_pcie
+    edgeng::qwen_vision
     CUDA::cudart
     CUDA::cublas
 )

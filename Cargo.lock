@@ -466,6 +466,7 @@ name = "edgeng"
 version = "0.1.0"
 dependencies = [
  "edgeng-core-ffi",
+ "edgeng-model-qwen3_5",
  "edgeng-model-qwen4",
  "edgeng-serve",
 ]
@@ -479,7 +480,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "edgeng-model-qwen4"
+name = "edgeng-model-qwen3_5"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -501,6 +502,26 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "edgeng-model-qwen4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "edgeng-model-qwen3_5",
+ "edgeng-serve",
+ "futures-util",
+ "http-body-util",
+ "image",
+ "lru",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

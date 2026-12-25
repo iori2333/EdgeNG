@@ -1,4 +1,4 @@
-#include "edgeng/models/qwen4_moe/vision_encoder.h"
+#include "edgeng/models/qwen3_5/vision_encoder.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -16,7 +16,7 @@
 #include "edgeng/common/cuda_utils.h"
 #include "edgeng/common/host_utils.h"
 
-namespace edgeng::models::qwen4_moe {
+namespace edgeng::models::qwen3_5 {
 
 namespace {
 
@@ -339,15 +339,15 @@ struct VitBlockWeights {
 
 } // namespace
 
-Status load_qwen4_vision_config(const std::string &model_dir,
-                                Qwen4VisionConfig &out) {
+Status load_qwen_vision_config(const std::string &model_dir,
+                               QwenVisionConfig &out) {
   namespace fs = std::filesystem;
   JsonValue root;
   auto st =
       parse_json_file((fs::path(model_dir) / "config.json").string(), root);
   if (!st.is_ok())
     return st;
-  out = Qwen4VisionConfig{};
+  out = QwenVisionConfig{};
   const JsonValue *vc = root.get("vision_config");
   if (!vc || !vc->is_object())
     return Status::ok();
@@ -376,7 +376,7 @@ Status load_qwen4_vision_config(const std::string &model_dir,
   return Status::ok();
 }
 
-struct Qwen4VisionEncoder::Impl {
+struct QwenVisionEncoder::Impl {
   static constexpr size_t kMaxCacheEntries = 16;
 
   struct StageState {
@@ -403,7 +403,7 @@ struct Qwen4VisionEncoder::Impl {
     __nv_bfloat16 *d_m_out = nullptr;
 
     Status init_runtime(int dev_id, size_t weight_bytes, int32_t max_patches,
-                        const Qwen4VisionConfig &cfg) {
+                        const QwenVisionConfig &cfg) {
       device_id = dev_id;
       CudaDeviceGuard guard(device_id);
       EDGENG_TRY(stream.create(device_id));
@@ -478,7 +478,7 @@ struct Qwen4VisionEncoder::Impl {
   };
 
   int32_t max_patches = 6400;
-  std::vector<Qwen4VisionStageSpec> stage_specs;
+  std::vector<QwenVisionStageSpec> stage_specs;
   std::vector<std::unique_ptr<StageState>> stages;
   PinnedHostBuffer<uint16_t> h_stage_handoff; // [max_patches, D] for PP relay
 
@@ -502,7 +502,7 @@ struct Qwen4VisionEncoder::Impl {
       cache;
 
   Status run_block(StageState &st_s, const VitBlockWeights &bw, int32_t N,
-                   int32_t H_p, int32_t W_p, const Qwen4VisionConfig &cfg,
+                   int32_t H_p, int32_t W_p, const QwenVisionConfig &cfg,
                    float attn_scale) {
     cudaStream_t s = st_s.stream.get();
     const int32_t D = cfg.hidden_size;
@@ -546,32 +546,32 @@ struct Qwen4VisionEncoder::Impl {
   }
 };
 
-Qwen4VisionEncoder::Qwen4VisionEncoder() = default;
-Qwen4VisionEncoder::~Qwen4VisionEncoder() = default;
+QwenVisionEncoder::QwenVisionEncoder() = default;
+QwenVisionEncoder::~QwenVisionEncoder() = default;
 
-Status Qwen4VisionEncoder::init_stages(
-    const SafetensorsArchive &archive, const Qwen4VisionConfig &cfg,
-    const std::vector<Qwen4VisionStageSpec> &stage_specs, int32_t max_patches) {
+Status QwenVisionEncoder::init_stages(
+    const SafetensorsArchive &archive, const QwenVisionConfig &cfg,
+    const std::vector<QwenVisionStageSpec> &stage_specs, int32_t max_patches) {
   cfg_ = cfg;
   initialized_ = false;
   if (!archive.has("model.visual.patch_embed.proj.weight")) {
     return Status::ok(); // Text-only checkpoint (no vision tower).
   }
   if (stage_specs.empty()) {
-    return Status::error(-1, "Qwen4VisionEncoder: empty stage_specs");
+    return Status::error(-1, "QwenVisionEncoder: empty stage_specs");
   }
 
   int32_t total_layers = 0;
   for (const auto &sp : stage_specs) {
     if (sp.layer_begin != total_layers || sp.layer_count <= 0) {
       return Status::error(-1,
-                           "Qwen4VisionEncoder: non-contiguous or empty stage");
+                           "QwenVisionEncoder: non-contiguous or empty stage");
     }
     total_layers += sp.layer_count;
   }
   if (total_layers != cfg_.depth) {
     return Status::error(-1,
-                         "Qwen4VisionEncoder: stage layer sum != vision depth");
+                         "QwenVisionEncoder: stage layer sum != vision depth");
   }
 
   impl_ = std::make_unique<Impl>();
@@ -688,10 +688,10 @@ Status Qwen4VisionEncoder::init_stages(
   return Status::ok();
 }
 
-Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
-                                const Qwen4VisionConfig &cfg, int device_id,
-                                int32_t max_patches, int secondary_device_id) {
-  std::vector<Qwen4VisionStageSpec> specs;
+Status QwenVisionEncoder::init(const SafetensorsArchive &archive,
+                               const QwenVisionConfig &cfg, int device_id,
+                               int32_t max_patches, int secondary_device_id) {
+  std::vector<QwenVisionStageSpec> specs;
   const bool dual_pipe = (secondary_device_id >= 0 &&
                           secondary_device_id != device_id && cfg.depth >= 2);
   if (dual_pipe) {
@@ -704,12 +704,12 @@ Status Qwen4VisionEncoder::init(const SafetensorsArchive &archive,
   return init_stages(archive, cfg, specs, max_patches);
 }
 
-Status Qwen4VisionEncoder::encode_image(const uint16_t *pixels_bf16,
-                                        const std::array<int32_t, 3> &grid_thw,
-                                        uint64_t image_hash,
-                                        std::vector<uint16_t> &out_bf16) {
+Status QwenVisionEncoder::encode_image(const uint16_t *pixels_bf16,
+                                       const std::array<int32_t, 3> &grid_thw,
+                                       uint64_t image_hash,
+                                       std::vector<uint16_t> &out_bf16) {
   if (!initialized_) {
-    return Status::error(-1, "Qwen4VisionEncoder is not initialized");
+    return Status::error(-1, "QwenVisionEncoder is not initialized");
   }
   const int32_t T_p = grid_thw[0];
   const int32_t H_p = grid_thw[1];
@@ -811,7 +811,7 @@ Status Qwen4VisionEncoder::encode_image(const uint16_t *pixels_bf16,
   return Status::ok();
 }
 
-size_t Qwen4VisionEncoder::weight_bytes_used(int stage) const {
+size_t QwenVisionEncoder::weight_bytes_used(int stage) const {
   if (!impl_)
     return 0;
   if (stage < 0) {
@@ -829,7 +829,7 @@ size_t Qwen4VisionEncoder::weight_bytes_used(int stage) const {
   return impl_->stages[static_cast<size_t>(stage)]->weight_arena.used_bytes();
 }
 
-size_t Qwen4VisionEncoder::weight_bytes_for_device(int device_id) const {
+size_t QwenVisionEncoder::weight_bytes_for_device(int device_id) const {
   if (!impl_)
     return 0;
   size_t tot = 0;
@@ -841,4 +841,4 @@ size_t Qwen4VisionEncoder::weight_bytes_for_device(int device_id) const {
   return tot;
 }
 
-} // namespace edgeng::models::qwen4_moe
+} // namespace edgeng::models::qwen3_5

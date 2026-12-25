@@ -1,4 +1,4 @@
-//! Qwen4-VL image preprocessor producing 2x2 spatial-merge BF16 patches.
+//! Qwen-family VL image preprocessor producing 2x2 spatial-merge BF16 patches.
 
 use std::path::Path;
 use std::time::Duration;
@@ -29,7 +29,6 @@ pub fn smart_resize(
     let h_f = height as f64;
     let w_f = width as f64;
 
-    // Match Python's round-half-to-even (`round(h / factor) * factor`).
     let mut h_bar = factor.max((h_f / f).round_ties_even() as u32 * factor);
     let mut w_bar = factor.max((w_f / f).round_ties_even() as u32 * factor);
 
@@ -54,8 +53,8 @@ pub fn float32_to_bf16_u16(val: f32) -> u16 {
     (u32_bits.wrapping_add(rounding_bias) >> 16) as u16
 }
 
-/// Matches Qwen4 `preprocessor_config.json` & `Qwen4VisionEncoder` patch layout.
-pub struct Qwen4ImageProcessor {
+/// Matches Qwen3.5 / Qwen4 `preprocessor_config.json` & `QwenVisionEncoder` patch layout.
+pub struct QwenImageProcessor {
     pub patch_size: u32,
     pub temporal_patch_size: u32,
     pub merge_size: u32,
@@ -65,7 +64,7 @@ pub struct Qwen4ImageProcessor {
     pub max_pixels: u64,
 }
 
-impl Qwen4ImageProcessor {
+impl QwenImageProcessor {
     pub fn load(model_dir: &Path, max_patches: u64) -> Result<Self> {
         let mut patch_size = 16u32;
         let mut temporal_patch_size = 2u32;
@@ -138,7 +137,6 @@ impl Qwen4ImageProcessor {
                 } else {
                     raw_b64.as_str()
                 };
-                // Ignore ASCII whitespace in base64 inputs (like Python's base64.b64decode).
                 let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
                 BASE64_STD
                     .decode(&cleaned)
@@ -150,8 +148,6 @@ impl Qwen4ImageProcessor {
                     std::fs::read(path)
                         .with_context(|| format!("Failed to read image file {path}"))
                 } else {
-                    // Run reqwest::blocking on a standalone OS thread so its internal
-                    // Tokio runtime is never created or dropped inside an outer async runtime.
                     let url_owned = url.clone();
                     let handle = std::thread::spawn(move || -> Result<Vec<u8>> {
                         let client = reqwest::blocking::Client::builder()
@@ -163,7 +159,9 @@ impl Qwen4ImageProcessor {
                             .send()
                             .with_context(|| format!("Failed to fetch image URL {url_owned}"))?
                             .error_for_status()
-                            .with_context(|| format!("HTTP error fetching image URL {url_owned}"))?;
+                            .with_context(|| {
+                                format!("HTTP error fetching image URL {url_owned}")
+                            })?;
                         Ok(resp.bytes()?.to_vec())
                     });
                     handle
@@ -199,7 +197,6 @@ impl Qwen4ImageProcessor {
         let w_blks = w_p / m;
         let width_px = new_w as usize;
 
-        // Precompute normalized f32 values in CHW layout (C=3, H, W).
         let plane = (new_h as usize) * width_px;
         let mut chw = vec![0.0f32; 3 * plane];
         for y in 0..(new_h as usize) {
@@ -215,8 +212,6 @@ impl Qwen4ImageProcessor {
             }
         }
 
-        // Exact Qwen2VL/Qwen4 patch ordering:
-        // (grid_t=1, h_blk, w_blk, sub_h, sub_w, C, temp, p_h, p_w)
         let patch_dim = 3 * t_p * p * p;
         let mut pixels_bf16 = Vec::with_capacity(h_p * w_p * patch_dim);
         for hb in 0..h_blks {
@@ -227,12 +222,12 @@ impl Qwen4ImageProcessor {
                         let x0 = (wb * m + sw) * p;
                         for c in 0..3 {
                             let c_off = c * plane;
-                            // Temporal frame is duplicated `t_p` times.
                             for _t in 0..t_p {
                                 for py in 0..p {
                                     let row_start = c_off + (y0 + py) * width_px + x0;
                                     for px in 0..p {
-                                        pixels_bf16.push(float32_to_bf16_u16(chw[row_start + px]));
+                                        pixels_bf16
+                                            .push(float32_to_bf16_u16(chw[row_start + px]));
                                     }
                                 }
                             }
@@ -251,6 +246,11 @@ impl Qwen4ImageProcessor {
         }
 
         let num_llm_tokens = (h_blks * w_blks) as i32;
-        Ok((pixels_bf16, [1, h_p as i32, w_p as i32], num_llm_tokens, image_hash))
+        Ok((
+            pixels_bf16,
+            [1, h_p as i32, w_p as i32],
+            num_llm_tokens,
+            image_hash,
+        ))
     }
 }

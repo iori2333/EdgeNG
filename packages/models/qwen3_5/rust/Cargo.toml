@@ -1,0 +1,40 @@
+[package]
+name = "edgeng-model-qwen3_5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qwen3.5 dense codec plugin (and shared Qwen-family tokenizer/vision/XML codec) for EdgeNG"
+
+[features]
+# Default builds pure Rust codec modules only so sibling Qwen-family crates
+# (e.g. `edgeng-model-qwen4`) can import tokenizer/stream_parser/image_processor
+# without compiling or linking the Qwen3.5 C++/CUDA runtime.
+default = []
+native = []
+sm86 = []
+sm89 = []
+sm120 = []
+comm-pcie-dual = []
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+blake2 = "0.10"
+clap = { version = "4.5", features = ["string"] }
+edgeng-serve = { path = "../../../serve" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+lru = "0.12"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rustc-hash = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tiktoken-rs = "0.6"
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+axum = "0.8"
+futures-util = "0.3"
+http-body-util = "0.1"
+tokio = { version = "1.43", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }

@@ -16,7 +16,7 @@
         "EDGENG_CUDA_ARCHS": "86",
         "EDGENG_COMM_BACKENDS": "pcie_dual",
         "EDGENG_BUILD_KERNELS": "ON",
-        "EDGENG_MODELS": "qwen4_moe",
+        "EDGENG_MODELS": "qwen4_moe;qwen3_5",
         "EDGENG_BUILD_TESTS": "ON",
         "EDGENG_BUILD_BENCHMARKS": "ON"
       }
@@ -31,7 +31,7 @@
         "EDGENG_CUDA_ARCHS": "86",
         "EDGENG_COMM_BACKENDS": "pcie_dual",
         "EDGENG_BUILD_KERNELS": "ON",
-        "EDGENG_MODELS": "qwen4_moe",
+        "EDGENG_MODELS": "qwen4_moe;qwen3_5",
         "EDGENG_BUILD_TESTS": "ON",
         "EDGENG_BUILD_BENCHMARKS": "ON"
       }

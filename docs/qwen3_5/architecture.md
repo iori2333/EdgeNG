@@ -59,8 +59,9 @@
    - 卷积状态：`48 × (2×8 + 24) × 128 × 3 × 2B = 1.41 MiB/slot/GPU`；
    - 同样采用 **Read-Only Verify + Fast Commit**：verify 阶段只读稳定状态推进 $W = K+1$ 步并将中间张量存入每槽 verify buffer，rejection sampling 确定接受长度 $n_{\text{accept}}$ 后原地提交卷积与状态矩阵。
 3. **双层零拷贝 Prefix Cache（`packages/models/qwen3_5/src/prefix_cache.cu`）**：
-   - **Tier-1 GPU 统一物理页池**：所有活跃槽与 GPU prefix cache 共享同一块 16-token 物理页池，按 `链式 token 哈希 + PrefixImageSig(image_hash, offset, num_tokens)` 零拷贝复用满页；GDN 断点快照池默认保留热槽（自动上限 `6–8` 槽，`~73.5 MiB/槽/GPU`），并保存 1 个非对齐尾页以支持任意长度断点 COW 恢复。
-   - **Tier-2 Mapped Pinned Host RAM 池**：采用 layer-major 布局，支持低优先级流异步 D2H 写回与高优先级流逐层交错 H2D 预取（按 `GDN 0..2 -> FullAttn 0 -> ...` 掩盖传输延迟）。因无 Sparse Indexer，不需要复杂负页号冷页 UVA 路径。
+   - **Tier-1 GPU 统一物理页池**：所有活跃槽与 GPU prefix cache 共享同一块 16-token 物理页池，按 `链式 token 哈希 + PrefixImageSig(image_hash, offset, num_tokens)` 零拷贝复用满页；每槽 48 层 `gdn_s` 与 `gdn_conv` 在统一 KV Arena 内连续排布（支持 `reset_slot` 2 次连续清零与 Tier-1 2 次连续 D2D 快照/恢复）；GDN 断点快照池默认保留热槽（自动上限 `6–8` 槽，`~73.5 MiB/槽/GPU`），并保存 1 个非对齐尾页以支持任意长度断点 COW 恢复。
+   - **Tier-2 异步双流 Mapped Pinned Host RAM 池**：采用 layer-major 布局，配备每卡低优先级 `d2h_stream`（保存快照时非阻塞发起 GPU0 ∥ GPU1 后台 D2H 镜像）与高优先级 `h2d_stream`（Host 命中时按 `GDN 0..2 -> FullAttn 0 -> ... -> last_hidden -> MTP` 发射逐层 `Qwen35LayerRestoreEvents`，与 suffix prefill 硬件事件重叠掩盖传输延迟）。因无 Sparse Indexer，不需要复杂负页号冷页 UVA 路径。
+   - **Chunked Prefill 与完整启动热身**：实现 `begin_prefill_slot` / `step_prefill_slot`（`supports_chunked_prefill() = true`）与覆盖 512-tok prefill + `K=0/max_mtp_k` CUDA Graph + 2×2 ViT 的 `warmup()`。
 
 ---
 
@@ -92,8 +93,8 @@
 `RadixArk/Qwen3.8-27B-NVFP4` 内置 1 层标准 Qwen3.5 MTP（`mtp.*`）：
 1. **输入融合（TP2 列切分零拼接）**：TP2 下将 `mtp.fc [5120, 10240]` 按输入列切分（Rank 0 持有前半权重计算 `rmsnorm(e_t)`，Rank 1 持有后半权重计算 `rmsnorm(h_t)`），消除 `[2H]` 拼接/二次量化并将单卡权重读量减半（节省 `26 MiB/GPU`），末尾以四合一 `all_reduce_add_rmsnorm_quant` 直接规约并归一化进入 MTP FullAttn；单卡下保留 `[2H]` 拼接路径。
 2. **单层 Transformer**：1 层标准 FullAttn（`24Q:4KV, D=256`，交错 Q+sigmoid gate，25% MRoPE，占用统一 KV 池第 17 层；KV-only catch-up 使用零拷贝 `kv_proj` 切片跳过 Q/Gate 计算）+ 1 层 Dense SwiGLU MLP + `mtp.norm (1+w)`。
-3. **直接复用主模型 NVFP4 `lm_head`**：因主模型 `lm_head` 本身就是原生 NVFP4（TP2 仅 `0.33 GiB/GPU`），Draft 阶段与 Verify 阶段共用同一 `lm_head` 权重，**无需额外维护 INT4 Draft LMHead 副本**，同时消除草稿头与主头分布偏差、提升接受率。
-4. **自适应 $K(B)$**：27B Dense 在 `B=1` 时每步固定读 `~8.19 GiB/GPU`，verify 窗口 $W = K+1 \le 4$ 仍处于纯带宽受限区，因此默认 `B=1 -> K=3`、`B=2 -> K=2`、`B>=3 -> K=1`。
+3. **直接复用主模型 NVFP4 `lm_head` 与无偏 `T > 0` 拒绝采样**：因主模型 `lm_head` 本身就是原生 NVFP4（TP2 仅 `0.33 GiB/GPU`），Draft 阶段与 Verify 阶段共用同一 `lm_head` 权重，**无需额外维护 INT4 Draft LMHead 副本**；共享 L4 `tp2_merge_and_mtp_sample` 在草稿采样核内直接导出 `d_sampled_prob_out` 与稀疏 Top-64 `q_rows`，使 `T > 0` 随机采样在 Whole-Step CUDA Graph 下同样支持精确残差重采样 $\mathrm{norm}(\max(0, p - q))$。
+4. **多槽批量 MTP Draft / KV-only Catch-up 与自适应 $K(B)$**：`B > 1` 并发时通过 `forward_mtp_draft_batch_rank`（每草稿步 `M = B` 单次读权）与 `forward_mtp_kv_only_batch_rank`（`M = B·K` 单次 `mtp.fc + kv_proj`）消除串行 $B\times$ 权重读放大；27B Dense 默认 `B=1 -> K=3`、`B=2 -> K=2`、`B>=3 -> K=1`。
 
 ---
 

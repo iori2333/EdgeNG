@@ -144,11 +144,15 @@ Measured on `2 x RTX 3080 20GB` (`sm_86`, PCIe 4.0 x8 without P2P, `host_mapped_
 
 | Workload | Step Latency | Output / Acceptance | Measured Throughput |
 | :--- | :---: | :---: | :---: |
-| `B=1, K=0` (Dense baseline, `584` Graph nodes) | `14.77 ms/step` | `1.00 tok/step` | **`67.7 tok/s`** |
+| `B=1, K=0` (Dense baseline, `584` Graph nodes) | `14.73 ms/step` | `1.00 tok/step` | **`67.9 tok/s`** |
 | `B=1, K=1` (Built-in 1L MTP) | `15.88 ms/step` | `1.81 tok/step` (`acc=81.4%`) | **`114.2 tok/s`** |
 | `B=1, K=2` (Built-in 1L MTP) | `17.38 ms/step` | `2.40 tok/step` (`acc=71.7%`) | **`137.9 tok/s`** |
 | `B=1, K=3` (Built-in 1L MTP, `783` Graph nodes, 128 tok) | `18.67 ms/step` | `2.76 tok/step` (`acc=60.1%`) | **`147.9 tok/s`** |
-| `B=2, K=0` (Continuous batching) | `15.31 ms/step` | `2.00 tok/step` | **`130.6 tok/s`** (`65.3 tok/s/req`) |
-| `B=4, K=0` (Continuous batching) | `16.89 ms/step` | `4.00 tok/step` | **`236.9 tok/s`** (`59.2 tok/s/req`) |
+| `B=1, K=3` (`T=0.8, top_p=0.95, top_k=20`, unbiased Graph) | `18.72 ms/step` | `2.74 tok/step` (`acc=60.9%`) | **`146.3 tok/s`** |
+| `B=2, K=0` (Continuous batching) | `15.29 ms/step` | `2.00 tok/step` | **`130.8 tok/s`** (`65.4 tok/s/req`) |
+| `B=2, K=2` (Batched MTP draft + KV catch-up) | `19.10 ms/step` | `4.38 tok/step` (`acc=68.8%`) | **`229.0 tok/s`** (`114.5 tok/s/req`) |
+| `B=4, K=0` (Continuous batching) | `16.90 ms/step` | `4.00 tok/step` | **`236.7 tok/s`** (`59.2 tok/s/req`) |
+| `B=4, K=1` (Batched MTP draft + KV catch-up) | `23.61 ms/step` | `7.17 tok/step` (`acc=79.2%`) | **`303.6 tok/s`** (`75.9 tok/s/req`) |
+| Tier-2 Async Dual-Stream Host Prefix Hit (`1024 + 64`) | `105.89 ms` (vs `690.40 ms` cold) | Exact match (`GPUHit 85.93 ms`) | **`6.52×`** prefill speedup |
 
-- **Bit-Exact MTP Verification**: `K=0` vs `K=3` greedy decoding passes **128/128 bit-exact token match**.
+- **Bit-Exact Verification**: `K=0` vs `K=3` greedy decoding passes **128/128 bit-exact token match**; Chunked Prefill (`len=1152`) and Tier-2 Async Host Prefix Hit match cold monolithic prefill bit-for-bit.

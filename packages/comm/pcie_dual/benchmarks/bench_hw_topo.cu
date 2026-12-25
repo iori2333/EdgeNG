@@ -154,8 +154,8 @@ void bench_dual_allreduce(edgeng::WorkerGroup &wg, bool force_host_shm) {
              "alloc comm buffers");
 
   const std::vector<size_t> test_bytes = {
-      4 * 1024,  8 * 1024,  16 * 1024,  24 * 1024,
-      48 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024,
+      4 * 1024,  8 * 1024,  10 * 1024, 16 * 1024,  20 * 1024,   24 * 1024,
+      40 * 1024, 48 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024,
   };
 
   std::printf("  %-10s | %-13s | %-15s | %-15s | %-10s\n", "Size", "Eager (us)",
@@ -334,6 +334,152 @@ void bench_dual_allreduce(edgeng::WorkerGroup &wg, bool force_host_shm) {
     std::printf("  %-10s | %11.2f us | %13.2f us | %13.2f us | %-10s\n",
                 size_str, eager_us, graph_us, split_us, ok ? "PASS" : "FAIL");
     std::fflush(stdout);
+  }
+
+  // 4. Verify & benchmark 4-in-1 fused AllReduce + Residual + RMSNorm + INT8
+  //    Quant (H=5120, M=1 and M=4).
+  {
+    constexpr int32_t kH = 5120;
+    std::vector<__nv_bfloat16 *> d_gamma(2, nullptr);
+    std::vector<int8_t *> d_q(2, nullptr);
+    std::vector<float *> d_sc(2, nullptr);
+    die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {
+      EDGENG_CUDA_CHECK(cudaMalloc(&d_gamma[rank], kH * sizeof(__nv_bfloat16)));
+      EDGENG_CUDA_CHECK(cudaMalloc(&d_q[rank], 4 * kH * sizeof(int8_t)));
+      EDGENG_CUDA_CHECK(cudaMalloc(&d_sc[rank], 4 * sizeof(float)));
+      fill_bf16_pattern<<<16, 256, 0, streams[rank].get()>>>(d_gamma[rank], kH,
+                                                             0.25f);
+      EDGENG_CUDA_CHECK(cudaStreamSynchronize(streams[rank].get()));
+      return edgeng::Status::ok();
+    }),
+               "alloc fused norm quant buffers");
+
+    std::printf("\n  Fused AllReduce+Residual+RMSNorm+INT8 (H=5120):\n");
+    for (int32_t M : {1, 2}) {
+      bool ok = true;
+      die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {
+        bool fused = false;
+        auto st = comm->all_reduce_add_rmsnorm_quant(
+            d_in[rank], d_extra[rank], d_out[rank], d_gamma[rank], d_q[rank],
+            d_sc[rank], M, kH, edgeng::DType::BF16, edgeng::DType::INT8, 1e-6f,
+            1.0f, rank, streams[rank].get(), fused);
+        if (!st.is_ok() || !fused) {
+          return edgeng::Status::error(-1, "fused AR+RMSNorm+Quant not taken");
+        }
+        EDGENG_CUDA_CHECK(cudaStreamSynchronize(streams[rank].get()));
+        return edgeng::Status::ok();
+      }),
+                 "verify fused AR+RMSNorm+Quant");
+
+      std::vector<__nv_bfloat16> h_out(M * kH);
+      std::vector<int8_t> h_q(M * kH);
+      std::vector<float> h_sc(M);
+      EDGENG_CUDA_ABORT(cudaSetDevice(0));
+      EDGENG_CUDA_ABORT(cudaMemcpy(h_out.data(), d_out[0],
+                                   h_out.size() * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToHost));
+      EDGENG_CUDA_ABORT(
+          cudaMemcpy(h_q.data(), d_q[0], h_q.size(), cudaMemcpyDeviceToHost));
+      EDGENG_CUDA_ABORT(cudaMemcpy(h_sc.data(), d_sc[0],
+                                   h_sc.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost));
+      for (int32_t m = 0; m < M; ++m) {
+        double sum_sq = 0.0;
+        std::vector<float> z(kH);
+        float max_z = 0.0f;
+        for (int32_t i = 0; i < kH; ++i) {
+          const size_t idx = static_cast<size_t>(m) * kH + i;
+          const __nv_bfloat16 a =
+              __float2bfloat16(1.0f + static_cast<float>(idx % 17) * 0.125f);
+          const __nv_bfloat16 p =
+              __float2bfloat16(2.5f + static_cast<float>(idx % 17) * 0.125f);
+          const __nv_bfloat16 e =
+              __float2bfloat16(0.5f + static_cast<float>(idx % 17) * 0.125f);
+          const float h = __bfloat162float(__hadd(__hadd(a, p), e));
+          if (std::fabs(__bfloat162float(h_out[idx]) - h) > 1e-3f)
+            ok = false;
+          sum_sq += static_cast<double>(h) * h;
+          const float g = __bfloat162float(__float2bfloat16(
+                              0.25f + static_cast<float>(i % 17) * 0.125f)) +
+                          1.0f;
+          z[i] = h * g;
+          max_z = std::max(max_z, std::fabs(z[i]));
+        }
+        const float inv_rms =
+            1.0f / std::sqrt(static_cast<float>(sum_sq / kH) + 1e-6f);
+        const float exp_sc = (max_z * inv_rms) / 127.0f;
+        if (std::fabs(h_sc[m] - exp_sc) > 1e-4f)
+          ok = false;
+        for (int32_t i = 0; i < kH; ++i) {
+          const int exp_q =
+              std::max(-127, std::min(127, static_cast<int>(std::lrint(
+                                               z[i] * (127.0f / max_z)))));
+          if (std::abs(static_cast<int>(h_q[m * kH + i]) - exp_q) > 1)
+            ok = false;
+        }
+      }
+
+      constexpr int kLayersInGraph = 40;
+      constexpr int kGraphReplays = 50;
+      std::vector<cudaGraph_t> graphs(2, nullptr);
+      std::vector<cudaGraphExec_t> execs(2, nullptr);
+      die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {
+        EDGENG_CUDA_CHECK(cudaStreamBeginCapture(
+            streams[rank].get(), cudaStreamCaptureModeThreadLocal));
+        for (int l = 0; l < kLayersInGraph; ++l) {
+          bool fused = false;
+          auto st = comm->all_reduce_add_rmsnorm_quant(
+              d_in[rank], d_extra[rank], d_out[rank], d_gamma[rank], d_q[rank],
+              d_sc[rank], M, kH, edgeng::DType::BF16, edgeng::DType::INT8,
+              1e-6f, 1.0f, rank, streams[rank].get(), fused);
+          if (!st.is_ok() || !fused)
+            return edgeng::Status::error(-1, "fused graph capture failed");
+        }
+        EDGENG_CUDA_CHECK(
+            cudaStreamEndCapture(streams[rank].get(), &graphs[rank]));
+        EDGENG_CUDA_CHECK(cudaGraphInstantiate(&execs[rank], graphs[rank],
+                                               nullptr, nullptr, 0));
+        return edgeng::Status::ok();
+      }),
+                 "capture fused norm graph");
+      for (int w = 0; w < 5; ++w) {
+        die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {
+          EDGENG_CUDA_CHECK(cudaGraphLaunch(execs[rank], streams[rank].get()));
+          EDGENG_CUDA_CHECK(cudaStreamSynchronize(streams[rank].get()));
+          return edgeng::Status::ok();
+        }),
+                   "warmup fused norm graph");
+      }
+      auto tg0 = std::chrono::steady_clock::now();
+      for (int r = 0; r < kGraphReplays; ++r) {
+        die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {
+          EDGENG_CUDA_CHECK(cudaGraphLaunch(execs[rank], streams[rank].get()));
+          EDGENG_CUDA_CHECK(cudaStreamSynchronize(streams[rank].get()));
+          return edgeng::Status::ok();
+        }),
+                   "bench fused norm graph");
+      }
+      auto tg1 = std::chrono::steady_clock::now();
+      const double fused_us =
+          std::chrono::duration<double, std::micro>(tg1 - tg0).count() /
+          (kLayersInGraph * kGraphReplays);
+      die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {
+        cudaGraphExecDestroy(execs[rank]);
+        cudaGraphDestroy(graphs[rank]);
+        return edgeng::Status::ok();
+      }),
+                 "destroy fused norm graph");
+      std::printf("    M=%d (%2d KB): Graph-40 = %6.2f us | Verify = %s\n", M,
+                  M * kH * 2 / 1024, fused_us, ok ? "PASS" : "FAIL");
+    }
+
+    die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {
+      cudaFree(d_gamma[rank]);
+      cudaFree(d_q[rank]);
+      cudaFree(d_sc[rank]);
+      return edgeng::Status::ok();
+    }),
+               "free fused norm quant buffers");
   }
 
   die_if_err(wg.run_all([&](int rank, int) -> edgeng::Status {

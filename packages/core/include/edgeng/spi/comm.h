@@ -55,6 +55,55 @@ public:
                                 size_t num_elems, DType dtype, int rank,
                                 cudaStream_t stream) = 0;
 
+  // Single-phase AllReduce sum with optional fused residual/extra add:
+  //   recv_buf = sum_ranks(send_buf) + (extra_add_buf ? *extra_add_buf : 0)
+  // Preferred over split push+wait when no local compute overlaps the transfer.
+  virtual Status all_reduce_add(const void *send_buf, const void *extra_add_buf,
+                                void *recv_buf, size_t num_elems, DType dtype,
+                                int rank, cudaStream_t stream) {
+    if (extra_add_buf == nullptr) {
+      return all_reduce_sum(send_buf, recv_buf, num_elems, dtype, rank, stream);
+    }
+    Status st = all_reduce_push(send_buf, num_elems, dtype, rank, stream);
+    if (!st.is_ok()) {
+      return st;
+    }
+    return all_reduce_wait_reduce(send_buf, extra_add_buf, recv_buf, num_elems,
+                                  dtype, rank, stream);
+  }
+
+  // Optional fused AllReduce + residual add + RMSNorm + per-row quantization:
+  //   1. recv_buf[m, h] = sum_ranks(send_buf[m, h]) +
+  //                       (extra_add_buf ? extra_add_buf[m, h] : 0)
+  //   2. out_quant[m, h] = quant(rmsnorm(recv_buf[m, :],
+  //                                      norm_weight + rms_weight_offset, eps))
+  // Sets `fused_executed = true` when executed in one fused kernel, or `false`
+  // when unsupported for the given shape/dtypes (caller falls back to
+  // `all_reduce_add` + backend `rmsnorm_quant`).
+  virtual Status all_reduce_add_rmsnorm_quant(
+      const void *send_buf, const void *extra_add_buf, void *recv_buf,
+      const void *norm_weight, void *out_quant_data, void *out_quant_scales,
+      int32_t num_tokens, int32_t hidden_size, DType hidden_dtype,
+      DType quant_dtype, float eps, float rms_weight_offset, int rank,
+      cudaStream_t stream, bool &fused_executed) {
+    fused_executed = false;
+    (void)send_buf;
+    (void)extra_add_buf;
+    (void)recv_buf;
+    (void)norm_weight;
+    (void)out_quant_data;
+    (void)out_quant_scales;
+    (void)num_tokens;
+    (void)hidden_size;
+    (void)hidden_dtype;
+    (void)quant_dtype;
+    (void)eps;
+    (void)rms_weight_offset;
+    (void)rank;
+    (void)stream;
+    return Status::ok();
+  }
+
   // Split-phase AllReduce enabling compute/communication overlap:
   //   1. all_reduce_push() writes local partial results and signals peer.
   //   2. Independent local compute runs while data traverses interconnect.

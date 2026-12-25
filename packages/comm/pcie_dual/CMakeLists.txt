@@ -17,7 +17,7 @@ target_link_libraries(edgeng_comm_pcie
 
 target_compile_options(edgeng_comm_pcie PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra,-Wno-unused-parameter>
 )
 edgeng_set_target_cuda_archs(edgeng_comm_pcie)
 

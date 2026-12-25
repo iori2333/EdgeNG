@@ -309,7 +309,7 @@ __device__ __forceinline__ void wait_for_signal(const uint32_t *flag_ptr,
                                                 uint32_t expected) {
   while (ld_acquire_sys_u32(flag_ptr) < expected) {
 #if __CUDA_ARCH__ >= 700
-    __nanosleep(16);
+    __nanosleep(4);
 #endif
   }
 }
@@ -377,14 +377,18 @@ __global__ void fused_allgather_small_kernel(
   }
 }
 
-// Single-block low-latency fused AllReduce for small messages (<= 64 KB).
-template <typename T>
+// Single-block low-latency fused AllReduce (+ optional residual add) for small
+// messages (<= 64 KB). When num_elems fits in register-cached 16B vectors
+// (<= 5 vectors/thread = 40 KB at 512T), caches send_buf in registers during TX
+// and preloads extra_add_buf while waiting on peer (bit-exact (a+p)+e order!).
+template <typename T, int kRegVecs = 0>
 __global__ void fused_allreduce_small_kernel(
-    const T *__restrict__ send_buf, T *__restrict__ recv_buf, size_t num_elems,
-    uint8_t *peer_write_slot0, uint8_t *peer_write_slot1,
-    const uint8_t *local_read_slot0, const uint8_t *local_read_slot1,
-    SignalSlot *peer_flags0, SignalSlot *peer_flags1, SignalSlot *local_flags0,
-    SignalSlot *local_flags1, uint32_t *d_step_counter) {
+    const T *__restrict__ send_buf, const T *__restrict__ extra_add_buf,
+    T *__restrict__ recv_buf, size_t num_elems, uint8_t *peer_write_slot0,
+    uint8_t *peer_write_slot1, const uint8_t *local_read_slot0,
+    const uint8_t *local_read_slot1, SignalSlot *peer_flags0,
+    SignalSlot *peer_flags1, SignalSlot *local_flags0, SignalSlot *local_flags1,
+    uint32_t *d_step_counter) {
   const uint32_t seq = (*d_step_counter) + 1u;
   const uint32_t slot = seq & 1u;
   uint8_t *dst_peer = (slot == 0u) ? peer_write_slot0 : peer_write_slot1;
@@ -393,6 +397,76 @@ __global__ void fused_allreduce_small_kernel(
       (slot == 0u) ? &peer_flags0[0].value : &peer_flags1[0].value;
   uint32_t *lflag =
       (slot == 0u) ? &local_flags0[0].value : &local_flags1[0].value;
+
+  if constexpr (kRegVecs > 0 && sizeof(T) == 2) {
+    const size_t n_vec = (num_elems * sizeof(T)) >> 4;
+    const auto *send_v = reinterpret_cast<const uint4 *>(send_buf);
+    auto *dst_peer_v = reinterpret_cast<uint4 *>(dst_peer);
+    uint4 a_reg[kRegVecs];
+#pragma unroll
+    for (int k = 0; k < kRegVecs; ++k) {
+      const size_t idx = static_cast<size_t>(k) * blockDim.x +
+                         static_cast<size_t>(threadIdx.x);
+      if (idx < n_vec) {
+        a_reg[k] = send_v[idx];
+        st_global_cs_v4(dst_peer_v + idx, a_reg[k]);
+      }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+      signal_peer(pflag, seq);
+    }
+
+    // Overlap extra_add_buf (residual) loads with PCIe flight while thread 0
+    // polls for peer completion!
+    uint4 e_reg[kRegVecs];
+    if (extra_add_buf != nullptr) {
+      const auto *extra_v = reinterpret_cast<const uint4 *>(extra_add_buf);
+#pragma unroll
+      for (int k = 0; k < kRegVecs; ++k) {
+        const size_t idx = static_cast<size_t>(k) * blockDim.x +
+                           static_cast<size_t>(threadIdx.x);
+        if (idx < n_vec) {
+          e_reg[k] = extra_v[idx];
+        }
+      }
+    }
+
+    if (threadIdx.x == 0) {
+      wait_for_signal(lflag, seq);
+    }
+    __syncthreads();
+
+    const auto *peer_v = reinterpret_cast<const uint4 *>(src_peer);
+    auto *out_v = reinterpret_cast<uint4 *>(recv_buf);
+    if (extra_add_buf != nullptr) {
+#pragma unroll
+      for (int k = 0; k < kRegVecs; ++k) {
+        const size_t idx = static_cast<size_t>(k) * blockDim.x +
+                           static_cast<size_t>(threadIdx.x);
+        if (idx < n_vec) {
+          const uint4 p = ld_global_cv_v4(peer_v + idx);
+          out_v[idx] = add_vec16_2<T>(add_vec16_2<T>(a_reg[k], p), e_reg[k]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < kRegVecs; ++k) {
+        const size_t idx = static_cast<size_t>(k) * blockDim.x +
+                           static_cast<size_t>(threadIdx.x);
+        if (idx < n_vec) {
+          const uint4 p = ld_global_cv_v4(peer_v + idx);
+          out_v[idx] = add_vec16_2<T>(a_reg[k], p);
+        }
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      *d_step_counter = seq;
+    }
+    return;
+  }
 
   const size_t bytes = num_elems * sizeof(T);
   copy_bytes_vec16_cs(dst_peer, reinterpret_cast<const uint8_t *>(send_buf),
@@ -406,7 +480,8 @@ __global__ void fused_allreduce_small_kernel(
   __syncthreads();
 
   reduce_two_or_three<T>(send_buf, reinterpret_cast<const T *>(src_peer),
-                         nullptr, recv_buf, num_elems, threadIdx.x, blockDim.x);
+                         extra_add_buf, recv_buf, num_elems, threadIdx.x,
+                         blockDim.x);
   __syncthreads();
 
   if (threadIdx.x == 0) {
@@ -414,17 +489,195 @@ __global__ void fused_allreduce_small_kernel(
   }
 }
 
-// Pipelined Full-Duplex AllReduce for large messages (> 64 KB).
-// Block 0 streams outgoing chunks 0..C-1 over PCIe TX while blocks 1..grid-1
-// pull & reduce incoming peer chunks 0..C-1 over PCIe RX simultaneously.
-template <typename T>
-__global__ void fused_allreduce_fullduplex_kernel(
-    const T *__restrict__ send_buf, T *__restrict__ recv_buf, size_t num_elems,
+__device__ __forceinline__ unsigned comm_warp_reduce_max_u32(unsigned v) {
+#if __CUDA_ARCH__ >= 800
+  unsigned out;
+  asm("redux.sync.max.u32 %0, %1, 0xFFFFFFFF;" : "=r"(out) : "r"(v));
+  return out;
+#else
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    v = max(v, __shfl_xor_sync(0xFFFFFFFFu, v, d));
+  }
+  return v;
+#endif
+}
+
+// Four-in-one single-CTA register-cached AllReduce + optional residual add +
+// RMSNorm + symmetric per-row INT8 quantization for BF16 hidden states.
+//   - Block size = kH / 8 threads (640T for H=5120, 256T for H=2048): each
+//     thread owns the exact same 8 channels across all m = 0..kM-1, matching
+//     fused_rmsnorm_quant_int8_fixed_kernel bit-for-bit across M=1..4!
+//   - Preloads extra_add_buf & gamma during PCIe flight and issues all kM peer
+//     PCIe RX loads in a single concurrent burst with ONE block barrier.
+template <int32_t kH, int32_t kM>
+__global__ void fused_allreduce_add_rmsnorm_quant_bf16_i8_kernel(
+    const __nv_bfloat16 *__restrict__ send_buf,
+    const __nv_bfloat16 *__restrict__ extra_add_buf,
+    __nv_bfloat16 *__restrict__ recv_buf,
+    const __nv_bfloat16 *__restrict__ gamma, int8_t *__restrict__ out_q,
+    float *__restrict__ out_scales, float eps, float weight_offset,
     uint8_t *peer_write_slot0, uint8_t *peer_write_slot1,
     const uint8_t *local_read_slot0, const uint8_t *local_read_slot1,
     SignalSlot *peer_flags0, SignalSlot *peer_flags1, SignalSlot *local_flags0,
-    SignalSlot *local_flags1, uint32_t *d_step_counter,
-    uint32_t *d_arrived_blocks) {
+    SignalSlot *local_flags1, uint32_t *d_step_counter) {
+  static_assert((kH % 256) == 0 && kH <= 8192, "kH must be multiple of 256");
+  constexpr int32_t kRowVecs = kH >> 3; // 640 for H=5120, 256 for H=2048
+  constexpr int32_t kWarps = kRowVecs >> 5;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+
+  const uint32_t seq = (*d_step_counter) + 1u;
+  const uint32_t slot = seq & 1u;
+  uint8_t *dst_peer = (slot == 0u) ? peer_write_slot0 : peer_write_slot1;
+  const uint8_t *src_peer = (slot == 0u) ? local_read_slot0 : local_read_slot1;
+  uint32_t *pflag =
+      (slot == 0u) ? &peer_flags0[0].value : &peer_flags1[0].value;
+  uint32_t *lflag =
+      (slot == 0u) ? &local_flags0[0].value : &local_flags1[0].value;
+
+  const auto *send_v = reinterpret_cast<const uint4 *>(send_buf);
+  auto *dst_peer_v = reinterpret_cast<uint4 *>(dst_peer);
+  const auto *peer_v = reinterpret_cast<const uint4 *>(src_peer);
+  auto *out_v = reinterpret_cast<uint4 *>(recv_buf);
+
+  uint4 a_reg[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    const size_t idx = static_cast<size_t>(m) * kRowVecs + tid;
+    a_reg[m] = send_v[idx];
+    st_global_cs_v4(dst_peer_v + idx, a_reg[m]);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    signal_peer(pflag, seq);
+  }
+
+  // Overlap residual and gamma loads with PCIe flight before waiting on peer!
+  uint4 e_reg[kM];
+  if (extra_add_buf != nullptr) {
+    const auto *extra_v = reinterpret_cast<const uint4 *>(extra_add_buf);
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      e_reg[m] = extra_v[static_cast<size_t>(m) * kRowVecs + tid];
+    }
+  }
+  const uint4 g_reg = reinterpret_cast<const uint4 *>(gamma)[tid];
+
+  if (tid == 0) {
+    wait_for_signal(lflag, seq);
+    *d_step_counter = seq;
+  }
+  __syncthreads();
+
+  uint4 p_reg[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    p_reg[m] =
+        ld_global_cv_v4(peer_v + static_cast<size_t>(m) * kRowVecs + tid);
+  }
+
+  const auto *gb = reinterpret_cast<const __nv_bfloat16 *>(&g_reg);
+  float g_w[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    g_w[k] = __bfloat162float(gb[k]) + weight_offset;
+  }
+
+  __shared__ float2 s_stats[kM][kWarps];
+
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    const size_t idx = static_cast<size_t>(m) * kRowVecs + tid;
+    const uint4 h_u4 =
+        (extra_add_buf != nullptr)
+            ? add_vec16_2<__nv_bfloat16>(
+                  add_vec16_2<__nv_bfloat16>(a_reg[m], p_reg[m]), e_reg[m])
+            : add_vec16_2<__nv_bfloat16>(a_reg[m], p_reg[m]);
+    out_v[idx] = h_u4;
+    a_reg[m] = h_u4;
+
+    const auto *hb = reinterpret_cast<const __nv_bfloat16 *>(&h_u4);
+    float sum_sq = 0.0f;
+    float local_max = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float h = __bfloat162float(hb[k]);
+      sum_sq = fmaf(h, h, sum_sq);
+      local_max = fmaxf(local_max, fabsf(h * g_w[k]));
+    }
+
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+      sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, d);
+    }
+    const unsigned peak = comm_warp_reduce_max_u32(__float_as_uint(local_max));
+    if (lane == 0) {
+      s_stats[m][warp] = make_float2(sum_sq, __uint_as_float(peak));
+    }
+  }
+
+  __syncthreads();
+
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    float b_sum_sq;
+    float b_abs_max;
+    if constexpr (kWarps == 8) {
+      const float2 pair = s_stats[m][tid & 7];
+      b_sum_sq = pair.x;
+#pragma unroll
+      for (int d = 4; d > 0; d >>= 1) {
+        b_sum_sq += __shfl_xor_sync(0xFFFFFFFFu, b_sum_sq, d);
+      }
+      b_abs_max =
+          __uint_as_float(comm_warp_reduce_max_u32(__float_as_uint(pair.y)));
+    } else {
+      const float2 pair =
+          (lane < kWarps) ? s_stats[m][lane] : make_float2(0.0f, 0.0f);
+      b_sum_sq = pair.x;
+#pragma unroll
+      for (int d = 16; d > 0; d >>= 1) {
+        b_sum_sq += __shfl_xor_sync(0xFFFFFFFFu, b_sum_sq, d);
+      }
+      b_abs_max =
+          __uint_as_float(comm_warp_reduce_max_u32(__float_as_uint(pair.y)));
+    }
+
+    const float norm_max =
+        b_abs_max * rsqrtf(b_sum_sq / static_cast<float>(kH) + eps);
+    if (tid == 0) {
+      out_scales[m] = (norm_max > 1e-8f) ? (norm_max / 127.0f) : 1.0f;
+    }
+    const float inv_scale = (norm_max > 1e-8f) ? (127.0f / b_abs_max) : 0.0f;
+
+    const auto *hb = reinterpret_cast<const __nv_bfloat16 *>(&a_reg[m]);
+    int8_t q[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float z = __bfloat162float(hb[k]) * g_w[k];
+      int qi = __float2int_rn(z * inv_scale);
+      qi = max(-127, min(127, qi));
+      q[k] = static_cast<int8_t>(qi);
+    }
+    reinterpret_cast<uint2 *>(out_q + static_cast<size_t>(m) * kH)[tid] =
+        *reinterpret_cast<const uint2 *>(q);
+  }
+}
+
+// Pipelined Full-Duplex AllReduce (+ optional residual add).
+// Block 0 streams outgoing chunks 0..kChunks-1 over PCIe TX while blocks
+// 1..grid-1 pull & reduce incoming peer chunks concurrently over PCIe RX.
+template <typename T, int kChunks = kFullDuplexChunks>
+__global__ void fused_allreduce_fullduplex_kernel(
+    const T *__restrict__ send_buf, const T *__restrict__ extra_add_buf,
+    T *__restrict__ recv_buf, size_t num_elems, uint8_t *peer_write_slot0,
+    uint8_t *peer_write_slot1, const uint8_t *local_read_slot0,
+    const uint8_t *local_read_slot1, SignalSlot *peer_flags0,
+    SignalSlot *peer_flags1, SignalSlot *local_flags0, SignalSlot *local_flags1,
+    uint32_t *d_step_counter, uint32_t *d_arrived_blocks) {
   const uint32_t seq = (*d_step_counter) + 1u;
   const uint32_t slot = seq & 1u;
   uint8_t *dst_peer = (slot == 0u) ? peer_write_slot0 : peer_write_slot1;
@@ -437,18 +690,18 @@ __global__ void fused_allreduce_fullduplex_kernel(
   const int rx_blocks = static_cast<int>(gridDim.x) - 1;
   const size_t bytes = num_elems * sizeof(T);
   const size_t n_vec = bytes >> 4;
-  const size_t chunk_vec = (n_vec + kFullDuplexChunks - 1) / kFullDuplexChunks;
+  const size_t chunk_vec = (n_vec + kChunks - 1) / kChunks;
 
   if (bid == 0) {
     auto *dst_v = reinterpret_cast<uint4 *>(dst_peer);
     const auto *src_v = reinterpret_cast<const uint4 *>(send_buf);
-    for (int c = 0; c < kFullDuplexChunks; ++c) {
+    for (int c = 0; c < kChunks; ++c) {
       const size_t c0 = static_cast<size_t>(c) * chunk_vec;
       const size_t c1 = (c0 < n_vec) ? min(n_vec, c0 + chunk_vec) : n_vec;
       if (c0 < c1) {
         copy_vec16_range_cs(dst_v, src_v, c0, c1, tid, blockDim.x);
       }
-      if (c == kFullDuplexChunks - 1) {
+      if (c == kChunks - 1) {
         const size_t tail_start = n_vec << 4;
         const auto *src_b = reinterpret_cast<const uint8_t *>(send_buf);
         for (size_t j = tail_start + tid; j < bytes; j += blockDim.x) {
@@ -463,7 +716,7 @@ __global__ void fused_allreduce_fullduplex_kernel(
   } else {
     const int rx_bid = bid - 1;
     const auto *peer_t = reinterpret_cast<const T *>(src_peer);
-    for (int c = 0; c < kFullDuplexChunks; ++c) {
+    for (int c = 0; c < kChunks; ++c) {
       const size_t c0 = static_cast<size_t>(c) * chunk_vec;
       const size_t c1 = (c0 < n_vec) ? min(n_vec, c0 + chunk_vec) : n_vec;
       if (tid == 0) {
@@ -476,18 +729,23 @@ __global__ void fused_allreduce_fullduplex_kernel(
         const size_t s0 = c0 + static_cast<size_t>(rx_bid) * sub;
         const size_t s1 = min(c1, s0 + sub);
         if (s0 < s1) {
-          reduce_vec16_range<T>(send_buf, peer_t, nullptr, recv_buf, s0, s1,
-                                tid, blockDim.x);
+          reduce_vec16_range<T>(send_buf, peer_t, extra_add_buf, recv_buf, s0,
+                                s1, tid, blockDim.x);
         }
       }
-      if (c == kFullDuplexChunks - 1 && rx_bid == 0) {
+      if (c == kChunks - 1 && rx_bid == 0) {
         constexpr size_t kElemsPerVec = 16 / sizeof(T);
         for (size_t i = n_vec * kElemsPerVec + tid; i < num_elems;
              i += blockDim.x) {
           if constexpr (sizeof(T) == 2) {
-            recv_buf[i] = add_elem(send_buf[i], peer_t[i]);
+            recv_buf[i] = (extra_add_buf != nullptr)
+                              ? add_elem(add_elem(send_buf[i], peer_t[i]),
+                                         extra_add_buf[i])
+                              : add_elem(send_buf[i], peer_t[i]);
           } else {
-            recv_buf[i] = send_buf[i] + peer_t[i];
+            recv_buf[i] = (extra_add_buf != nullptr)
+                              ? (send_buf[i] + peer_t[i] + extra_add_buf[i])
+                              : (send_buf[i] + peer_t[i]);
           }
         }
       }
@@ -776,17 +1034,103 @@ public:
 
   Status all_reduce_sum(const void *send_buf, void *recv_buf, size_t num_elems,
                         DType dtype, int rank, cudaStream_t stream) override {
+    return all_reduce_add(send_buf, nullptr, recv_buf, num_elems, dtype, rank,
+                          stream);
+  }
+
+  Status all_reduce_add(const void *send_buf, const void *extra_add_buf,
+                        void *recv_buf, size_t num_elems, DType dtype, int rank,
+                        cudaStream_t stream) override {
     EDGENG_TRY(validate_args(rank, num_elems, dtype));
 
     const size_t elem_bytes = dtype_element_bytes(dtype);
     const size_t bytes = num_elems * elem_bytes;
 
     if (bytes <= kFastPathMaxBytes) {
-      return dispatch_small_fused(send_buf, recv_buf, num_elems, dtype, rank,
-                                  stream);
+      return dispatch_small_fused(send_buf, extra_add_buf, recv_buf, num_elems,
+                                  dtype, rank, stream);
     }
-    return dispatch_fullduplex(send_buf, recv_buf, num_elems, dtype, rank,
-                               stream);
+    return dispatch_fullduplex(send_buf, extra_add_buf, recv_buf, num_elems,
+                               dtype, rank, stream);
+  }
+
+  Status all_reduce_add_rmsnorm_quant(
+      const void *send_buf, const void *extra_add_buf, void *recv_buf,
+      const void *norm_weight, void *out_quant_data, void *out_quant_scales,
+      int32_t num_tokens, int32_t hidden_size, DType hidden_dtype,
+      DType quant_dtype, float eps, float rms_weight_offset, int rank,
+      cudaStream_t stream, bool &fused_executed) override {
+    fused_executed = false;
+    // Note: for H=5120, single-CTA 640T fused AR+Norm wins decisively on M=1..2
+    // (7.1 us vs 9.0 us, 9.4 us vs 10.8 us). For M=3..4 (30..40 KB), 1024T
+    // unfused AR + multi-SM RMSNorm runs faster (13.6 us vs 13.9 us) -> fall
+    // back cleanly when H==5120 && num_tokens > 2!
+    if (num_tokens <= 0 || num_tokens > 4 || hidden_dtype != DType::BF16 ||
+        quant_dtype != DType::INT8 ||
+        (hidden_size != 5120 && hidden_size != 2048) ||
+        (hidden_size == 5120 && num_tokens > 2) || !norm_weight ||
+        !out_quant_data || !out_quant_scales) {
+      return Status::ok();
+    }
+    const size_t num_elems =
+        static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size);
+    EDGENG_TRY(validate_args(rank, num_elems, hidden_dtype));
+
+    CudaDeviceGuard guard(dev_ids_[rank]);
+    auto launch = [&]<int32_t kH, int32_t kM>() {
+      constexpr int32_t kThreads = kH >> 3;
+      fused_allreduce_add_rmsnorm_quant_bf16_i8_kernel<kH, kM>
+          <<<1, kThreads, 0, stream>>>(
+              static_cast<const __nv_bfloat16 *>(send_buf),
+              static_cast<const __nv_bfloat16 *>(extra_add_buf),
+              static_cast<__nv_bfloat16 *>(recv_buf),
+              static_cast<const __nv_bfloat16 *>(norm_weight),
+              static_cast<int8_t *>(out_quant_data),
+              static_cast<float *>(out_quant_scales), eps, rms_weight_offset,
+              peer_write_buf_[rank][0], peer_write_buf_[rank][1],
+              local_read_buf_[rank][0], local_read_buf_[rank][1],
+              peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
+              local_flags_[rank][1], d_step_counter_[rank].data());
+    };
+
+    if (hidden_size == 5120) {
+      switch (num_tokens) {
+      case 1:
+        launch.template operator()<5120, 1>();
+        break;
+      case 2:
+        launch.template operator()<5120, 2>();
+        break;
+      case 3:
+        launch.template operator()<5120, 3>();
+        break;
+      case 4:
+        launch.template operator()<5120, 4>();
+        break;
+      default:
+        return Status::ok();
+      }
+    } else {
+      switch (num_tokens) {
+      case 1:
+        launch.template operator()<2048, 1>();
+        break;
+      case 2:
+        launch.template operator()<2048, 2>();
+        break;
+      case 3:
+        launch.template operator()<2048, 3>();
+        break;
+      case 4:
+        launch.template operator()<2048, 4>();
+        break;
+      default:
+        return Status::ok();
+      }
+    }
+    EDGENG_CUDA_CHECK(cudaGetLastError());
+    fused_executed = true;
+    return Status::ok();
   }
 
   Status all_reduce_push(const void *send_buf, size_t num_elems, DType dtype,
@@ -1011,49 +1355,95 @@ private:
     return Status::ok();
   }
 
-  Status dispatch_small_fused(const void *send_buf, void *recv_buf,
-                              size_t num_elems, DType dtype, int rank,
-                              cudaStream_t stream) {
+  Status dispatch_small_fused(const void *send_buf, const void *extra_add_buf,
+                              void *recv_buf, size_t num_elems, DType dtype,
+                              int rank, cudaStream_t stream) {
     CudaDeviceGuard guard(dev_ids_[rank]);
-    const int threads =
-        choose_small_threads(num_elems * dtype_element_bytes(dtype));
+    const size_t bytes = num_elems * dtype_element_bytes(dtype);
+    const bool aligned16 = (bytes & 15u) == 0u;
+    const size_t n_vec = bytes >> 4;
+
+    auto launch_2b = [&]<typename T>() {
+      if (aligned16 && n_vec > 0 && n_vec <= 1024) {
+        // <= 16 KB (e.g. K=0 H=5120 -> 640 uint4): 1 uint4/thread -> 0 reload!
+        const int threads = static_cast<int>(((n_vec + 31u) / 32u) * 32u);
+        fused_allreduce_small_kernel<T, 1><<<1, threads, 0, stream>>>(
+            static_cast<const T *>(send_buf),
+            static_cast<const T *>(extra_add_buf), static_cast<T *>(recv_buf),
+            num_elems, peer_write_buf_[rank][0], peer_write_buf_[rank][1],
+            local_read_buf_[rank][0], local_read_buf_[rank][1],
+            peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
+            local_flags_[rank][1], d_step_counter_[rank].data());
+      } else if (aligned16 && n_vec <= 4096) {
+        // 16..64 KB (e.g. K=3 M=4 H=5120 -> 2560 uint4): 1024T x 2..4 reg vecs
+        // = 32 concurrent PCIe warps in 1 CTA with a single system fence!
+        constexpr int threads = 1024;
+        if (n_vec <= 2048) {
+          fused_allreduce_small_kernel<T, 2><<<1, threads, 0, stream>>>(
+              static_cast<const T *>(send_buf),
+              static_cast<const T *>(extra_add_buf), static_cast<T *>(recv_buf),
+              num_elems, peer_write_buf_[rank][0], peer_write_buf_[rank][1],
+              local_read_buf_[rank][0], local_read_buf_[rank][1],
+              peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
+              local_flags_[rank][1], d_step_counter_[rank].data());
+        } else if (n_vec <= 3072) {
+          fused_allreduce_small_kernel<T, 3><<<1, threads, 0, stream>>>(
+              static_cast<const T *>(send_buf),
+              static_cast<const T *>(extra_add_buf), static_cast<T *>(recv_buf),
+              num_elems, peer_write_buf_[rank][0], peer_write_buf_[rank][1],
+              local_read_buf_[rank][0], local_read_buf_[rank][1],
+              peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
+              local_flags_[rank][1], d_step_counter_[rank].data());
+        } else {
+          fused_allreduce_small_kernel<T, 4><<<1, threads, 0, stream>>>(
+              static_cast<const T *>(send_buf),
+              static_cast<const T *>(extra_add_buf), static_cast<T *>(recv_buf),
+              num_elems, peer_write_buf_[rank][0], peer_write_buf_[rank][1],
+              local_read_buf_[rank][0], local_read_buf_[rank][1],
+              peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
+              local_flags_[rank][1], d_step_counter_[rank].data());
+        }
+      } else {
+        const int threads = choose_small_threads(bytes);
+        fused_allreduce_small_kernel<T, 0><<<1, threads, 0, stream>>>(
+            static_cast<const T *>(send_buf),
+            static_cast<const T *>(extra_add_buf), static_cast<T *>(recv_buf),
+            num_elems, peer_write_buf_[rank][0], peer_write_buf_[rank][1],
+            local_read_buf_[rank][0], local_read_buf_[rank][1],
+            peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
+            local_flags_[rank][1], d_step_counter_[rank].data());
+      }
+    };
+
     switch (dtype) {
     case DType::BF16:
-      fused_allreduce_small_kernel<__nv_bfloat16><<<1, threads, 0, stream>>>(
-          static_cast<const __nv_bfloat16 *>(send_buf),
-          static_cast<__nv_bfloat16 *>(recv_buf), num_elems,
-          peer_write_buf_[rank][0], peer_write_buf_[rank][1],
-          local_read_buf_[rank][0], local_read_buf_[rank][1],
-          peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
-          local_flags_[rank][1], d_step_counter_[rank].data());
+      launch_2b.template operator()<__nv_bfloat16>();
       break;
     case DType::FP16:
-      fused_allreduce_small_kernel<__half><<<1, threads, 0, stream>>>(
-          static_cast<const __half *>(send_buf),
-          static_cast<__half *>(recv_buf), num_elems, peer_write_buf_[rank][0],
+      launch_2b.template operator()<__half>();
+      break;
+    case DType::FP32: {
+      const int threads = choose_small_threads(bytes);
+      fused_allreduce_small_kernel<float, 0><<<1, threads, 0, stream>>>(
+          static_cast<const float *>(send_buf),
+          static_cast<const float *>(extra_add_buf),
+          static_cast<float *>(recv_buf), num_elems, peer_write_buf_[rank][0],
           peer_write_buf_[rank][1], local_read_buf_[rank][0],
           local_read_buf_[rank][1], peer_flags_[rank][0], peer_flags_[rank][1],
           local_flags_[rank][0], local_flags_[rank][1],
           d_step_counter_[rank].data());
       break;
-    case DType::FP32:
-      fused_allreduce_small_kernel<float><<<1, threads, 0, stream>>>(
-          static_cast<const float *>(send_buf), static_cast<float *>(recv_buf),
-          num_elems, peer_write_buf_[rank][0], peer_write_buf_[rank][1],
-          local_read_buf_[rank][0], local_read_buf_[rank][1],
-          peer_flags_[rank][0], peer_flags_[rank][1], local_flags_[rank][0],
-          local_flags_[rank][1], d_step_counter_[rank].data());
-      break;
+    }
     default:
-      return Status::error(-1, "Unsupported dtype for all_reduce_sum");
+      return Status::error(-1, "Unsupported dtype for all_reduce_add");
     }
     EDGENG_CUDA_CHECK(cudaGetLastError());
     return Status::ok();
   }
 
-  Status dispatch_fullduplex(const void *send_buf, void *recv_buf,
-                             size_t num_elems, DType dtype, int rank,
-                             cudaStream_t stream) {
+  Status dispatch_fullduplex(const void *send_buf, const void *extra_add_buf,
+                             void *recv_buf, size_t num_elems, DType dtype,
+                             int rank, cudaStream_t stream) {
     CudaDeviceGuard guard(dev_ids_[rank]);
     // 1 TX block + 4 contiguous RX blocks (512 threads) saturates full-duplex
     // PCIe 4.0 x8 + DDR4 without root-complex completion thrashing.
@@ -1064,6 +1454,7 @@ private:
       fused_allreduce_fullduplex_kernel<__nv_bfloat16>
           <<<kBlocks, kThreads, 0, stream>>>(
               static_cast<const __nv_bfloat16 *>(send_buf),
+              static_cast<const __nv_bfloat16 *>(extra_add_buf),
               static_cast<__nv_bfloat16 *>(recv_buf), num_elems,
               peer_write_buf_[rank][0], peer_write_buf_[rank][1],
               local_read_buf_[rank][0], local_read_buf_[rank][1],
@@ -1075,6 +1466,7 @@ private:
       fused_allreduce_fullduplex_kernel<__half>
           <<<kBlocks, kThreads, 0, stream>>>(
               static_cast<const __half *>(send_buf),
+              static_cast<const __half *>(extra_add_buf),
               static_cast<__half *>(recv_buf), num_elems,
               peer_write_buf_[rank][0], peer_write_buf_[rank][1],
               local_read_buf_[rank][0], local_read_buf_[rank][1],
@@ -1086,6 +1478,7 @@ private:
       fused_allreduce_fullduplex_kernel<float>
           <<<kBlocks, kThreads, 0, stream>>>(
               static_cast<const float *>(send_buf),
+              static_cast<const float *>(extra_add_buf),
               static_cast<float *>(recv_buf), num_elems,
               peer_write_buf_[rank][0], peer_write_buf_[rank][1],
               local_read_buf_[rank][0], local_read_buf_[rank][1],
@@ -1094,7 +1487,7 @@ private:
               d_wait_blocks_[rank].data());
       break;
     default:
-      return Status::error(-1, "Unsupported dtype for all_reduce_sum");
+      return Status::error(-1, "Unsupported dtype for all_reduce_add");
     }
     EDGENG_CUDA_CHECK(cudaGetLastError());
     return Status::ok();

@@ -140,7 +140,7 @@ fn build_static_core(repo_root: &Path, cuda_archs: &str) -> PathBuf {
         .arg(format!("-DEDGENG_CUDA_ARCHS={cuda_archs}"))
         .arg("-DEDGENG_COMM_BACKENDS=")
         .arg("-DEDGENG_BUILD_KERNELS=OFF")
-        .arg("-DEDGENG_MODELS=")
+        .arg("-DEDGENG_BUILD_MODELS=OFF")
         .arg("-DEDGENG_BUILD_TESTS=OFF")
         .arg("-DEDGENG_BUILD_BENCHMARKS=OFF");
     if has_ninja() {
@@ -201,6 +201,7 @@ fn main() {
 
     println!("cargo:cuda_lib_dir={}", cuda_lib.display());
     println!("cargo:cuda_archs={cuda_archs}");
+    println!("cargo:rustc-env=EDGENG_COMPILED_CUDA_ARCHS={cuda_archs}");
     println!("cargo:rustc-link-search=native={}", core_lib_dir.display());
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     println!("cargo:rustc-link-lib=static:-bundle=edgeng_core");

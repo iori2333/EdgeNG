@@ -1219,13 +1219,8 @@ fn test_cli_parallel_plan_inspect_and_bindings() {
     assert_eq!(dev_ids, vec![0, 1]);
     assert_eq!(args.parallel, vec!["vision=pp:20+7", "moe_routed=ep:152,104"]);
 
-    // C++ cxx bridge ParallelPlan validation + verify static backend registration.
-    assert!(
-        edgeng_serve::edgeng_core_ffi::list_backends()
-            .iter()
-            .any(|b| b == "qwen4_moe"),
-        "qwen4_moe C++ backend must be statically registered in single-binary build"
-    );
+    // C++ cxx bridge ParallelPlan validation (model static backend registration
+    // is verified in root `bin/edgeng.rs`).
     validate_parallel_plan(&raw_json, &args.parallel).unwrap();
     assert!(validate_parallel_plan(&raw_json, &["vision=badmode:9".to_string()]).is_err());
 

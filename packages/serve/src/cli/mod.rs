@@ -39,15 +39,22 @@ pub fn run_cli_from_args(raw_argv: &[String]) -> i32 {
         return 0;
     }
     if raw_argv[0] == "-V" || raw_argv[0] == "--version" {
-        let models = crate::codec::list_codec_plugins();
+        let mut backends = edgeng_core_ffi::list_backends();
+        backends.sort();
+        let codecs = crate::codec::list_codec_plugins();
+        let models = if backends.is_empty() {
+            codecs
+        } else {
+            backends
+        };
         let models_str = if models.is_empty() {
             "none".to_string()
         } else {
             models.join(",")
         };
-        let cuda_archs = option_env!("EDGENG_COMPILED_CUDA_ARCHS")
-            .unwrap_or("86")
+        let cuda_archs = edgeng_core_ffi::compiled_cuda_archs()
             .split(';')
+            .filter(|s| !s.is_empty())
             .map(|s| format!("sm_{s}"))
             .collect::<Vec<_>>()
             .join(",");

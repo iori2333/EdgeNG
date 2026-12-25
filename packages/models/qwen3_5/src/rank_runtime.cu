@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstdio>
 #include <cstring>
 
@@ -732,6 +733,18 @@ void Qwen35EngineImpl<KernelsT>::free_slot_pages(int32_t slot_id) {
 // Qwen35Engine public pImpl wrapper with compile-time architecture dispatch.
 // ---------------------------------------------------------------------------
 
+namespace {
+
+template <typename KernelsT>
+concept Qwen35SupportedKernels =
+    std::derived_from<KernelsT,
+                      kernels::Nvfp4LinearOpsBase<typename KernelsT::Traits>> &&
+    std::derived_from<KernelsT,
+                      kernels::PagedAttnOpsBase<typename KernelsT::Traits>> &&
+    std::derived_from<KernelsT, kernels::GdnOpsBase<typename KernelsT::Traits>>;
+
+} // namespace
+
 Qwen35Engine::Qwen35Engine() = default;
 Qwen35Engine::~Qwen35Engine() = default;
 
@@ -739,10 +752,16 @@ Status Qwen35Engine::init(const Qwen35EngineConfig &cfg) {
   const int dev_id = cfg.device_ids.empty() ? 0 : cfg.device_ids[0];
   return kernels::dispatch_device_arch(dev_id, [&](const auto &kops) -> Status {
     using KernelsT = std::decay_t<decltype(kops)>;
-    auto impl = std::make_unique<Qwen35EngineImpl<KernelsT>>(kops);
-    EDGENG_TRY(impl->init(cfg));
-    impl_ = std::move(impl);
-    return Status::ok();
+    if constexpr (Qwen35SupportedKernels<KernelsT>) {
+      auto impl = std::make_unique<Qwen35EngineImpl<KernelsT>>(kops);
+      EDGENG_TRY(impl->init(cfg));
+      impl_ = std::move(impl);
+      return Status::ok();
+    } else {
+      return Status::error(-1, "Model 'qwen3_5' does not support kernel "
+                               "backend '" +
+                                   std::string(KernelsT::arch_name()) + "'");
+    }
   });
 }
 

@@ -5,17 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Qwen3.5 dense codec plugin (and shared Qwen-family tokenizer/vision/XML codec) for EdgeNG"
 
-[features]
-# Default builds pure Rust codec modules only so sibling Qwen-family crates
-# (e.g. `edgeng-model-qwen4`) can import tokenizer/stream_parser/image_processor
-# without compiling or linking the Qwen3.5 C++/CUDA runtime.
-default = []
-native = []
-sm86 = []
-sm89 = []
-sm120 = []
-comm-pcie-dual = []
-
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"

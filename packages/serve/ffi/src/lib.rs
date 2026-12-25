@@ -219,6 +219,10 @@ pub fn list_backends() -> Vec<String> {
     ffi::list_backends()
 }
 
+pub fn compiled_cuda_archs() -> &'static str {
+    env!("EDGENG_COMPILED_CUDA_ARCHS")
+}
+
 pub fn validate_parallel_plan(
     json_text: &str,
     overrides: &[String],

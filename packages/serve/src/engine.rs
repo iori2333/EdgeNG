@@ -222,15 +222,35 @@ impl NativeAsyncEngine {
         // `ServingBackendRegistry` (single-binary deployment); fall back to
         // dynamic `.so` discovery only when `--plugin-so` is specified or the
         // backend is not statically linked into this binary.
+        let mut registered = edgeng_core_ffi::list_backends();
+        registered.sort();
         let plugin_so = if !cfg.plugin_so_path.is_empty() {
             cfg.plugin_so_path.clone()
-        } else if edgeng_core_ffi::list_backends()
-            .iter()
-            .any(|b| b == &cfg.model_type)
-        {
+        } else if registered.iter().any(|b| b == &cfg.model_type) {
             String::new()
         } else {
-            find_model_plugin_so(&cfg.model_type)
+            let found = find_model_plugin_so(&cfg.model_type);
+            if found.is_empty() {
+                let archs = edgeng_core_ffi::compiled_cuda_archs()
+                    .split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("sm_{s}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let avail = if registered.is_empty() {
+                    "none".to_string()
+                } else {
+                    registered.join(", ")
+                };
+                return Err(anyhow!(
+                    "Model backend '{}' is not compiled for this binary's target GPU architectures ({}) \
+                     (compiled backends: [{}]). Rebuild for a supported SM feature or pass --plugin-so.",
+                    cfg.model_type,
+                    archs,
+                    avail
+                ));
+            }
+            found
         };
 
         let mut cpp = CppEngine::new();

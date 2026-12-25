@@ -263,11 +263,5 @@ fn recipe_parallel_plan_and_cli_bindings() {
         load_parallel_plan_inputs(&args.parallel_plan, &args.devices).unwrap();
     assert_eq!(dev_ids, vec![0, 1]);
 
-    assert!(
-        edgeng_serve::edgeng_core_ffi::list_backends()
-            .iter()
-            .any(|b| b == "qwen3_5"),
-        "qwen3_5 C++ backend must be statically registered in single-binary build"
-    );
     validate_parallel_plan(&raw_json, &args.parallel).unwrap();
 }

@@ -10,6 +10,7 @@
 namespace edgeng::kernels {
 
 constexpr int32_t kTp2TopK = 32;
+constexpr int32_t kTp2MergedTopK = 2 * kTp2TopK;
 
 // Compact TP2 per-token Top-32 + LogSumExp packet (264 bytes/token).
 struct LocalTopKPacket {
@@ -39,6 +40,16 @@ struct Tp2MtpSampleOptions {
   const int32_t *draft_cand_ids = nullptr;
   const float *draft_q_rows = nullptr;
   int32_t draft_top_k = 0;
+
+  // Optional draft-mode outputs (written when num_draft_k == 0):
+  //   - d_sampled_prob_out: exact normalized draft probability q(sampled_tok)
+  //   - d_out_cand_ids / d_out_q_rows: sorted top-`out_top_k` candidate IDs and
+  //     normalized draft probabilities for unbiased residual resampling
+  //     norm(max(0, p - q)) during verification.
+  float *d_sampled_prob_out = nullptr;
+  int32_t *d_out_cand_ids = nullptr;
+  float *d_out_q_rows = nullptr;
+  int32_t out_top_k = 0;
 };
 
 // Architecture-agnostic TP2 local Top-32 + LogSumExp reduction (shared across

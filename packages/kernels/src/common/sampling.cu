@@ -314,7 +314,10 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
     int32_t host_top_k, const float *__restrict__ d_temperature,
     const float *__restrict__ d_top_p, const int32_t *__restrict__ d_top_k,
     int32_t eos_token_id, int32_t *__restrict__ accepted_tokens,
-    int32_t *__restrict__ d_num_accept, uint32_t *__restrict__ d_stop_flag) {
+    int32_t *__restrict__ d_num_accept, uint32_t *__restrict__ d_stop_flag,
+    float *__restrict__ d_sampled_prob_out,
+    int32_t *__restrict__ d_out_cand_ids, float *__restrict__ d_out_q_rows,
+    int32_t out_top_k) {
   if (threadIdx.x != 0)
     return;
 
@@ -327,6 +330,20 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
   const bool use_top_p = (top_p > 0.0f && top_p < 1.0f - 1e-6f);
   const bool has_sparse_q =
       (draft_cand_ids != nullptr && draft_q_rows != nullptr && draft_top_k > 0);
+
+  auto write_draft_outputs_greedy = [&](int32_t top_id) {
+    if (d_sampled_prob_out != nullptr) {
+      *d_sampled_prob_out = 1.0f;
+    }
+    if (d_out_cand_ids != nullptr && d_out_q_rows != nullptr && out_top_k > 0) {
+      d_out_cand_ids[0] = top_id;
+      d_out_q_rows[0] = 1.0f;
+      for (int32_t c = 1; c < out_top_k; ++c) {
+        d_out_cand_ids[c] = -1;
+        d_out_q_rows[c] = 0.0f;
+      }
+    }
+  };
 
   int32_t n_accept = 0;
   uint32_t hit_eos = 0u;
@@ -353,6 +370,9 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
       } else {
         accepted_out = false;
         sampled_tok_out = argmax_id;
+      }
+      if (!is_verify_pos && num_draft_k == 0) {
+        write_draft_outputs_greedy(argmax_id);
       }
       return;
     }
@@ -392,6 +412,9 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
     if (n_valid == 0) {
       accepted_out = is_verify_pos && (draft_tok == argmax_id);
       sampled_tok_out = argmax_id;
+      if (!is_verify_pos && num_draft_k == 0) {
+        write_draft_outputs_greedy(argmax_id);
+      }
       return;
     }
 
@@ -453,15 +476,15 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
       }
     }
 
-    auto draw_from_weights = [&](const float *w_arr, int32_t count,
-                                 float total_w, float u) -> int32_t {
+    auto draw_idx_from_weights = [&](const float *w_arr, int32_t count,
+                                     float total_w, float u) -> int32_t {
       const float thr = u * total_w;
       float cum = 0.0f;
-      int32_t picked = ids[0];
+      int32_t picked = 0;
       for (int32_t i = 0; i < count; ++i) {
         cum += w_arr[i];
         if (cum >= thr && ids[i] >= 0) {
-          picked = ids[i];
+          picked = i;
           break;
         }
       }
@@ -470,7 +493,27 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
 
     if (!is_verify_pos) {
       accepted_out = true;
-      sampled_tok_out = draw_from_weights(probs, n_keep, p_sum, u_accept);
+      const int32_t picked_idx =
+          draw_idx_from_weights(probs, n_keep, p_sum, u_accept);
+      sampled_tok_out = ids[picked_idx];
+      if (num_draft_k == 0) {
+        const float inv_p_sum = (p_sum > 1e-30f) ? (1.0f / p_sum) : 1.0f;
+        if (d_sampled_prob_out != nullptr) {
+          *d_sampled_prob_out = probs[picked_idx] * inv_p_sum;
+        }
+        if (d_out_cand_ids != nullptr && d_out_q_rows != nullptr &&
+            out_top_k > 0) {
+          for (int32_t c = 0; c < out_top_k; ++c) {
+            if (c < n_keep) {
+              d_out_cand_ids[c] = ids[c];
+              d_out_q_rows[c] = probs[c] * inv_p_sum;
+            } else {
+              d_out_cand_ids[c] = -1;
+              d_out_q_rows[c] = 0.0f;
+            }
+          }
+        }
+      }
       return;
     }
 
@@ -492,12 +535,16 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
 
     float q_draft = draft_p;
     if (has_sparse_q) {
-      q_draft = 0.0f;
+      bool found_q = false;
       for (int32_t c = 0; c < draft_top_k; ++c) {
         if (cand_row[c] == draft_tok) {
           q_draft = q_row[c];
+          found_q = true;
           break;
         }
+      }
+      if (!found_q && draft_probs == nullptr) {
+        q_draft = 0.0f;
       }
     }
 
@@ -538,9 +585,9 @@ __global__ void tp2_merge_and_mtp_sample_kernel(
       u_res = fminf(0.999999f, fmaxf(0.0f, (u_accept - ratio) / span));
     }
     if (res_sum > 1e-12f) {
-      sampled_tok_out = draw_from_weights(res, n_keep, res_sum, u_res);
+      sampled_tok_out = ids[draw_idx_from_weights(res, n_keep, res_sum, u_res)];
     } else {
-      sampled_tok_out = draw_from_weights(probs, n_keep, p_sum, u_res);
+      sampled_tok_out = ids[draw_idx_from_weights(probs, n_keep, p_sum, u_res)];
     }
   };
 
@@ -627,7 +674,9 @@ Status tp2_merge_and_mtp_sample(
       opts.rand_u_resample, opts.draft_cand_ids, opts.draft_q_rows,
       opts.draft_top_k, num_draft_k, temperature, opts.top_p, opts.top_k,
       opts.d_temperature, opts.d_top_p, opts.d_top_k, eos_token_id,
-      accepted_tokens_out, d_num_accept_out, d_stop_flag_out);
+      accepted_tokens_out, d_num_accept_out, d_stop_flag_out,
+      opts.d_sampled_prob_out, opts.d_out_cand_ids, opts.d_out_q_rows,
+      opts.out_top_k);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }

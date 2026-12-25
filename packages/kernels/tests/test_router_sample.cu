@@ -541,6 +541,185 @@ void test_tp2_unbiased_sampling_topk_topp_and_graph() {
   cudaFree(d_stop);
 }
 
+void test_tp2_draft_q_export_and_unbiased_verify() {
+  // Draft distribution q: ids {10, 11, 12, 13} with probs {0.10, 0.60, 0.25,
+  // 0.05}. Target distribution p: ids {10, 11, 12, 13} with probs {0.40, 0.30,
+  // 0.20, 0.10}. Verify that tp2_merge_and_mtp_sample(num_draft_k=0) exports
+  // exact d_sampled_prob_out and sparse (d_out_cand_ids, d_out_q_rows) in-place
+  // with zero extra kernel launch, and feeding them into verify produces exact
+  // unbiased marginal target distribution p!
+  auto make_pkts = [](const float probs[4], LocalTopKPacket &p0,
+                      LocalTopKPacket &p1) {
+    for (int i = 0; i < kTp2TopK; ++i) {
+      p0.topk_ids[i] = -1;
+      p0.topk_logits[i] = -1e30f;
+      p1.topk_ids[i] = -1;
+      p1.topk_logits[i] = -1e30f;
+    }
+    // Rank 0 holds {10, 12}, rank 1 holds {11, 13} sorted descending.
+    const bool r0_swap = probs[2] > probs[0];
+    p0.topk_ids[0] = r0_swap ? 12 : 10;
+    p0.topk_logits[0] = std::log(r0_swap ? probs[2] : probs[0]);
+    p0.topk_ids[1] = r0_swap ? 10 : 12;
+    p0.topk_logits[1] = std::log(r0_swap ? probs[0] : probs[2]);
+    p0.max_logit = p0.topk_logits[0];
+    p0.log_sum_exp = std::log(probs[0] + probs[2]);
+
+    const bool r1_swap = probs[3] > probs[1];
+    p1.topk_ids[0] = r1_swap ? 13 : 11;
+    p1.topk_logits[0] = std::log(r1_swap ? probs[3] : probs[1]);
+    p1.topk_ids[1] = r1_swap ? 11 : 13;
+    p1.topk_logits[1] = std::log(r1_swap ? probs[1] : probs[3]);
+    p1.max_logit = p1.topk_logits[0];
+    p1.log_sum_exp = std::log(probs[1] + probs[3]);
+  };
+
+  const float q_probs[4] = {0.10f, 0.60f, 0.25f, 0.05f};
+  const float p_probs[4] = {0.40f, 0.30f, 0.20f, 0.10f};
+  LocalTopKPacket h_q0{}, h_q1{}, h_p0[2]{}, h_p1[2]{};
+  make_pkts(q_probs, h_q0, h_q1);
+  make_pkts(p_probs, h_p0[0], h_p1[0]);
+  make_pkts(p_probs, h_p0[1], h_p1[1]);
+
+  LocalTopKPacket *d_q0 = nullptr, *d_q1 = nullptr, *d_p0 = nullptr,
+                  *d_p1 = nullptr;
+  int32_t *d_draft_tok = nullptr, *d_draft_nacc = nullptr,
+          *d_out_cand = nullptr, *d_acc = nullptr, *d_nacc = nullptr;
+  float *d_draft_prob = nullptr, *d_out_q = nullptr, *d_u_draft = nullptr,
+        *d_u_ver = nullptr, *d_ures = nullptr;
+  uint32_t *d_stop = nullptr;
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_q0, sizeof(LocalTopKPacket)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_q1, sizeof(LocalTopKPacket)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_p0, 2 * sizeof(LocalTopKPacket)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_p1, 2 * sizeof(LocalTopKPacket)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_draft_tok, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_draft_nacc, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_draft_prob, sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_out_cand, kTp2MergedTopK * sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_out_q, kTp2MergedTopK * sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_u_draft, sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_u_ver, 2 * sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_ures, 2 * sizeof(float)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_acc, 2 * sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_nacc, sizeof(int32_t)));
+  EDGENG_CUDA_ABORT(cudaMalloc(&d_stop, sizeof(uint32_t)));
+
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_q0, &h_q0, sizeof(LocalTopKPacket), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(d_q1, &h_q1, sizeof(LocalTopKPacket), cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_p0, h_p0, 2 * sizeof(LocalTopKPacket),
+                               cudaMemcpyHostToDevice));
+  EDGENG_CUDA_ABORT(cudaMemcpy(d_p1, h_p1, 2 * sizeof(LocalTopKPacket),
+                               cudaMemcpyHostToDevice));
+
+  // 1. Greedy draft export check.
+  Tp2MtpSampleOptions draft_opts{};
+  draft_opts.d_sampled_prob_out = d_draft_prob;
+  draft_opts.d_out_cand_ids = d_out_cand;
+  draft_opts.d_out_q_rows = d_out_q;
+  draft_opts.out_top_k = kTp2MergedTopK;
+  check(tp2_merge_and_mtp_sample(d_q0, d_q1, nullptr, nullptr, d_u_draft, 0,
+                                 0.0f, 999, d_draft_tok, d_draft_nacc, nullptr,
+                                 draft_opts, nullptr)
+            .is_ok(),
+        "greedy draft export");
+  EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+  int32_t h_dtok = -1;
+  float h_dprob = 0.0f;
+  int32_t h_cand[kTp2MergedTopK]{};
+  float h_qrow[kTp2MergedTopK]{};
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(&h_dtok, d_draft_tok, 4, cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(&h_dprob, d_draft_prob, 4, cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(h_cand, d_out_cand, sizeof(h_cand), cudaMemcpyDeviceToHost));
+  EDGENG_CUDA_ABORT(
+      cudaMemcpy(h_qrow, d_out_q, sizeof(h_qrow), cudaMemcpyDeviceToHost));
+  check(h_dtok == 11 && std::fabs(h_dprob - 1.0f) < 1e-6f,
+        "greedy draft token/prob mismatch");
+  check(h_cand[0] == 11 && std::fabs(h_qrow[0] - 1.0f) < 1e-6f &&
+            h_cand[1] == -1 && h_qrow[1] == 0.0f,
+        "greedy draft sparse q mismatch");
+
+  // 2. Stochastic draft export + end-to-end GPU verify marginal check!
+  double marg[4] = {0.0, 0.0, 0.0, 0.0};
+  constexpr int kGrid = 16;
+  const double cell_w = 1.0 / (kGrid * kGrid * kGrid);
+  Tp2MtpSampleOptions ver_opts{};
+  ver_opts.rand_u_resample = d_ures;
+  ver_opts.draft_cand_ids = d_out_cand;
+  ver_opts.draft_q_rows = d_out_q;
+  ver_opts.draft_top_k = kTp2MergedTopK;
+
+  for (int id = 0; id < kGrid; ++id) {
+    const float ud = (id + 0.5f) / kGrid;
+    EDGENG_CUDA_ABORT(cudaMemcpy(d_u_draft, &ud, 4, cudaMemcpyHostToDevice));
+    check(tp2_merge_and_mtp_sample(d_q0, d_q1, nullptr, nullptr, d_u_draft, 0,
+                                   1.0f, 999, d_draft_tok, d_draft_nacc,
+                                   nullptr, draft_opts, nullptr)
+              .is_ok(),
+          "stochastic draft export");
+    if (id == 0) {
+      EDGENG_CUDA_ABORT(cudaDeviceSynchronize());
+      EDGENG_CUDA_ABORT(
+          cudaMemcpy(&h_dtok, d_draft_tok, 4, cudaMemcpyDeviceToHost));
+      EDGENG_CUDA_ABORT(
+          cudaMemcpy(&h_dprob, d_draft_prob, 4, cudaMemcpyDeviceToHost));
+      check(h_dtok >= 10 && h_dtok <= 13 &&
+                std::fabs(h_dprob - q_probs[h_dtok - 10]) < 1e-4f,
+            "stochastic d_sampled_prob_out mismatch");
+    }
+    for (int ia = 0; ia < kGrid; ++ia) {
+      const float ua[2] = {(ia + 0.5f) / kGrid, 0.01f};
+      EDGENG_CUDA_ABORT(cudaMemcpy(d_u_ver, ua, 8, cudaMemcpyHostToDevice));
+      for (int ir = 0; ir < kGrid; ++ir) {
+        const float ur[2] = {(ir + 0.5f) / kGrid, 0.01f};
+        EDGENG_CUDA_ABORT(cudaMemcpy(d_ures, ur, 8, cudaMemcpyHostToDevice));
+        check(tp2_merge_and_mtp_sample(d_p0, d_p1, d_draft_tok, d_draft_prob,
+                                       d_u_ver, 1, 1.0f, 999, d_acc, d_nacc,
+                                       d_stop, ver_opts, nullptr)
+                  .is_ok(),
+              "stochastic verify with exported q");
+        int32_t out_tok = -1;
+        EDGENG_CUDA_ABORT(
+            cudaMemcpy(&out_tok, d_acc, 4, cudaMemcpyDeviceToHost));
+        check(out_tok >= 10 && out_tok <= 13, "verify tok out of range");
+        marg[out_tok - 10] += cell_w;
+      }
+    }
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (std::fabs(marg[i] - p_probs[i]) > 0.025) {
+      std::fprintf(stderr,
+                   "Exported draft q verify marginal mismatch[%d]: got=%.4f "
+                   "ref=%.4f\n",
+                   i, marg[i], p_probs[i]);
+      std::exit(1);
+    }
+  }
+  std::printf("[PASS] TP2 In-Kernel Draft q Export + Unbiased Verify "
+              "marginal=[%.3f,%.3f,%.3f,%.3f]\n",
+              marg[0], marg[1], marg[2], marg[3]);
+
+  cudaFree(d_q0);
+  cudaFree(d_q1);
+  cudaFree(d_p0);
+  cudaFree(d_p1);
+  cudaFree(d_draft_tok);
+  cudaFree(d_draft_nacc);
+  cudaFree(d_draft_prob);
+  cudaFree(d_out_cand);
+  cudaFree(d_out_q);
+  cudaFree(d_u_draft);
+  cudaFree(d_u_ver);
+  cudaFree(d_ures);
+  cudaFree(d_acc);
+  cudaFree(d_nacc);
+  cudaFree(d_stop);
+}
+
 template <typename BackendT> edgeng::Status run_all(const BackendT &ops) {
   test_router_ep2_permute(ops, 1, true);
   test_router_ep2_permute(ops, 6, true);
@@ -563,6 +742,7 @@ template <typename BackendT> edgeng::Status run_all(const BackendT &ops) {
   test_tp2_packet(131072, false, true);
   test_tp2_topk_and_mtp_sample();
   test_tp2_unbiased_sampling_topk_topp_and_graph();
+  test_tp2_draft_q_export_and_unbiased_verify();
   std::printf("test_router_sample ALL PASSED\n");
   return edgeng::Status::ok();
 }

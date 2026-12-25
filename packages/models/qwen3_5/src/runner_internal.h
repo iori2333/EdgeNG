@@ -58,6 +58,7 @@ struct alignas(16) Qwen35StepInputPack {
   int32_t top_ks[kQwen35MaxBatch];
   float rand_u[kQwen35MaxBatch * kQwen35MaxVerifyW];
   float rand_u_resample[kQwen35MaxBatch * kQwen35MaxVerifyW];
+  float draft_rand_u[kQwen35MaxBatch * kQwen35MaxMtpK];
 };
 
 struct alignas(16) Qwen35StepOutputPack {
@@ -80,6 +81,28 @@ public:
   using KvScale = typename KernelTraitsT::KvScale;
   using PagedKvCache = typename KernelTraitsT::PagedKvCache;
 
+  struct PendingPrefill {
+    bool active = false;
+    std::vector<int32_t> token_ids;
+    std::vector<PrefixImageSig> img_sigs;
+    std::vector<uint16_t> suffix_embeds;
+    std::vector<int32_t> pos_3xT;
+    std::vector<int32_t> cp_abs;
+    size_t cp_idx = 0;
+    int32_t cached_tokens = 0;
+    int32_t suffix_len = 0;
+    int32_t rel_off = 0;
+    int32_t new_mrope_delta = 0;
+    bool has_suffix_vision = false;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
+    float u_samp = 0.5f;
+    float u_res = 0.5f;
+    double elapsed_ms = 0.0;
+    std::vector<Qwen35LayerRestoreEvents> restore_evts;
+  };
+
   struct SlotState {
     bool in_use = false;
     int32_t seq_len = 0;
@@ -89,12 +112,16 @@ public:
     std::vector<int32_t> token_history;
     std::vector<int32_t> page_table_host;
     std::vector<PrefixImageSig> active_images;
+    PendingPrefill pending_prefill;
   };
 
   struct RankSlotBuffers {
-    // 48L GDN recurrent state S [48][H_v_l, 128, 128] FP32
+    // Contiguous 48L GDN recurrent state S [48 * H_v_l * 128 * 128] FP32
+    // and conv state [48 * (2*H_k_l + H_v_l) * 128 * 3] BF16 for fast 2-memset
+    // reset_slot & contiguous prefix snapshot transfers.
+    float *gdn_s_base = nullptr;
+    __nv_bfloat16 *gdn_conv_base = nullptr;
     std::vector<float *> gdn_s;
-    // 48L GDN conv state [48][(2*H_k_l + H_v_l)*128, 3] BF16
     std::vector<__nv_bfloat16 *> gdn_conv;
     // Per-slot verify save buffers for Read-Only Verify -> Fast Commit
     std::vector<__nv_bfloat16 *> gdn_qkv_save; // [48][max_W, D_qkv_l]
@@ -175,10 +202,15 @@ public:
     int32_t *d_top_ks = nullptr;                      // -> d_step_in->...
     float *d_rand_u = nullptr;                        // -> d_step_in->...
     float *d_rand_u_resample = nullptr;               // -> d_step_in->...
+    float *d_draft_rand_u = nullptr;                  // -> d_step_in->...
+    float *d_draft_probs = nullptr;                   // [max_B * max_K]
+    int32_t *d_draft_cand_ids = nullptr;              // [max_B * max_K * 64]
+    float *d_draft_q_rows = nullptr;                  // [max_B * max_K * 64]
     int32_t *d_accepted_tokens = nullptr;             // -> d_step_out->...
     int32_t *d_num_accept = nullptr;                  // -> d_step_out->...
     int32_t *d_accept_minus1 = nullptr;               // [kQwen35MaxBatch]
-    int32_t *d_mtp_dummy_accept = nullptr;            // [1]
+    int32_t *d_mtp_step_toks = nullptr;               // [max_B * max_K]
+    int32_t *d_mtp_dummy_accept = nullptr;            // [kQwen35MaxBatch]
     uint32_t *d_stop_flag = nullptr;                  // -> d_step_out->...
 
     // Pinned host staging for zero-overhead single-DMA D2H/H2D sync
@@ -212,6 +244,16 @@ public:
                             int32_t &first_token_out,
                             Qwen35PrefillMetrics *metrics, float temperature,
                             float top_p, int32_t top_k) override;
+
+  Status begin_prefill_multimodal(int32_t slot_id, const int32_t *token_ids,
+                                  int32_t num_tokens,
+                                  const std::vector<OwnedImageInput> &images,
+                                  float temperature, float top_p,
+                                  int32_t top_k) override;
+
+  Status step_prefill_chunk(int32_t slot_id, int32_t max_chunks, bool &done_out,
+                            int32_t &first_token_out,
+                            Qwen35PrefillMetrics *metrics) override;
 
   Status step_decode(int32_t slot_id, int32_t mtp_k,
                      std::vector<int32_t> &accepted_tokens_out,
@@ -275,10 +317,10 @@ public:
   void free_slot_pages(int32_t slot_id);
   Status upload_slot_page_table(int32_t slot_id, int32_t begin_page = 0);
 
-  Status forward_layers_prefill_rank(int32_t rank, int32_t slot_id,
-                                     int32_t kv_len_before, int32_t pos_base,
-                                     const int32_t *d_pos_ids_3xT,
-                                     int32_t num_tokens, cudaStream_t stream);
+  Status forward_layers_prefill_rank(
+      int32_t rank, int32_t slot_id, int32_t kv_len_before, int32_t pos_base,
+      const int32_t *d_pos_ids_3xT, int32_t num_tokens, cudaStream_t stream,
+      const Qwen35LayerRestoreEvents *layer_wait = nullptr);
 
   Status forward_layers_decode_rank(int32_t rank, const int32_t *slot_ids,
                                     int32_t batch_size, int32_t tokens_per_slot,
@@ -290,12 +332,9 @@ public:
       const int32_t *d_token_ids_base, int32_t token_stride,
       cudaStream_t stream);
 
-  Status forward_mtp_draft_rank(int32_t rank, int32_t slot_id,
-                                const __nv_bfloat16 *d_prev_hidden,
-                                const int32_t *d_prev_token,
-                                const int32_t *d_kv_len_before_mtp,
-                                const int32_t *d_pos_before_mtp,
-                                int32_t *d_draft_tok_out, cudaStream_t stream);
+  Status forward_mtp_draft_batch_rank(int32_t rank, const int32_t *slot_ids,
+                                      int32_t batch_size, int32_t draft_step,
+                                      int32_t num_draft_k, cudaStream_t stream);
 
   Status forward_mtp_kv_only_rank(
       int32_t rank, int32_t slot_id, const int32_t *d_emb_tokens,
@@ -303,6 +342,10 @@ public:
       const int32_t *d_kv_len_before_mtp, int32_t pos_base_mtp,
       const int32_t *d_pos_base_mtp, int32_t num_tokens,
       const int32_t *d_valid_tokens, cudaStream_t stream);
+
+  Status forward_mtp_kv_only_batch_rank(int32_t rank, const int32_t *slot_ids,
+                                        int32_t batch_size, int32_t num_draft_k,
+                                        cudaStream_t stream);
 
   Status commit_gdn_rank(int32_t rank, const int32_t *slot_ids,
                          int32_t batch_size, int32_t tokens_per_slot,

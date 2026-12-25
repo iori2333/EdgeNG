@@ -262,7 +262,92 @@ bool test_helper_kernels() {
   if (cos_2h < 0.9999)
     return false;
 
-  // 4. ServingBackendRegistry registration
+  // 4. Batched MTP gather helper kernels
+  {
+    const int32_t B = 4, W = 3, K = 2;
+    std::vector<int32_t> h_src(B * W);
+    for (int32_t i = 0; i < B * W; ++i)
+      h_src[i] = 1000 + i;
+    DeviceBuffer<int32_t> d_src, d_dst;
+    if (!d_src.allocate(0, B * W).is_ok() || !d_dst.allocate(0, B * K).is_ok())
+      return false;
+    cudaMemcpy(d_src.data(), h_src.data(), h_src.size() * sizeof(int32_t),
+               cudaMemcpyHostToDevice);
+    if (!launch_gather_strided_i32(d_src.data(), d_dst.data(), B, W, 1, K,
+                                   nullptr)
+             .is_ok())
+      return false;
+    std::vector<int32_t> h_got(B * K);
+    cudaMemcpy(h_got.data(), d_dst.data(), h_got.size() * sizeof(int32_t),
+               cudaMemcpyDeviceToHost);
+    for (int32_t b = 0; b < B; ++b) {
+      for (int32_t j = 0; j < K; ++j) {
+        if (h_got[b * K + j] != h_src[b * W + 1 + j]) {
+          std::fprintf(stderr, "FAIL: launch_gather_strided_i32 mismatch\n");
+          return false;
+        }
+      }
+    }
+
+    DeviceBuffer<__nv_bfloat16> d_r0, d_r1, d_r_out, d_sr_in, d_sr_out;
+    if (!d_r0.allocate(0, H).is_ok() || !d_r1.allocate(0, H).is_ok() ||
+        !d_r_out.allocate(0, 2 * H).is_ok() ||
+        !d_sr_in.allocate(0, static_cast<size_t>(B * W) * H).is_ok() ||
+        !d_sr_out.allocate(0, static_cast<size_t>(B * K) * H).is_ok())
+      return false;
+    std::vector<__nv_bfloat16> hr0(H, __float2bfloat16(1.5f));
+    std::vector<__nv_bfloat16> hr1(H, __float2bfloat16(-2.5f));
+    cudaMemcpy(d_r0.data(), hr0.data(), H * sizeof(__nv_bfloat16),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(d_r1.data(), hr1.data(), H * sizeof(__nv_bfloat16),
+               cudaMemcpyHostToDevice);
+    Qwen35RowPtrPack ppack{};
+    ppack.ptrs[0] = d_r0.data();
+    ppack.ptrs[1] = d_r1.data();
+    if (!launch_gather_slot_rows_bf16(ppack, 2, d_r_out.data(), H, nullptr)
+             .is_ok())
+      return false;
+    std::vector<__nv_bfloat16> hrout(2 * H);
+    cudaMemcpy(hrout.data(), d_r_out.data(),
+               hrout.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+    if (__bfloat162float(hrout[0]) != 1.5f ||
+        __bfloat162float(hrout[H + H - 1]) != -2.5f) {
+      std::fprintf(stderr, "FAIL: launch_gather_slot_rows_bf16 mismatch\n");
+      return false;
+    }
+
+    std::vector<__nv_bfloat16> h_sr(static_cast<size_t>(B * W) * H);
+    for (int32_t r = 0; r < B * W; ++r) {
+      std::fill(h_sr.begin() + static_cast<size_t>(r) * H,
+                h_sr.begin() + static_cast<size_t>(r + 1) * H,
+                __float2bfloat16(static_cast<float>(r + 1)));
+    }
+    cudaMemcpy(d_sr_in.data(), h_sr.data(), h_sr.size() * sizeof(__nv_bfloat16),
+               cudaMemcpyHostToDevice);
+    if (!launch_gather_strided_rows_bf16(d_sr_in.data(), d_sr_out.data(), B, W,
+                                         K, H, nullptr)
+             .is_ok())
+      return false;
+    std::vector<__nv_bfloat16> h_sro(static_cast<size_t>(B * K) * H);
+    cudaMemcpy(h_sro.data(), d_sr_out.data(),
+               h_sro.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+    for (int32_t b = 0; b < B; ++b) {
+      for (int32_t j = 0; j < K; ++j) {
+        const float got =
+            __bfloat162float(h_sro[static_cast<size_t>(b * K + j) * H]);
+        const float ref = static_cast<float>(b * W + j + 1);
+        if (got != ref) {
+          std::fprintf(stderr,
+                       "FAIL: launch_gather_strided_rows_bf16 mismatch\n");
+          return false;
+        }
+      }
+    }
+    std::printf("[PASS] Batched MTP gather helpers (strided_i32 + slot_rows + "
+                "strided_rows)\n");
+  }
+
+  // 5. ServingBackendRegistry registration
   const auto backends = ServingBackendRegistry::instance().list_backends();
   const bool reg =
       std::find(backends.begin(), backends.end(), "qwen3_5") != backends.end();
@@ -442,30 +527,40 @@ bool test_prefix_cache() {
   st.synchronize();
   cache.release_pages(pages_b);
 
-  // Zero slot 1, then lookup prefix A -> must hit Tier-2 Host and restore!
+  // Zero slot 1, then lookup prefix A -> must hit Tier-2 Host via async
+  // layer-pipelined h2d_stream events and restore bit-for-bit!
   cudaMemset(d_s1_0.data(), 0, gdn_s_elems * sizeof(float));
+  cudaMemset(d_lh1.data(), 0, kHidden * sizeof(__nv_bfloat16));
+  std::vector<Qwen35LayerRestoreEvents> layer_evts;
   if (!cache
            .lookup_and_restore(1, tok_a_ext.data(), 41, img_a, pt_out, streams,
-                               m)
+                               m, &layer_evts)
            .is_ok() ||
-      !m.hit || !m.from_host || m.matched_tokens != 40 || pt_out.size() != 3) {
-    std::fprintf(stderr, "FAIL: Tier-2 Host hit failed\n");
+      !m.hit || !m.from_host || m.matched_tokens != 40 || pt_out.size() != 3 ||
+      layer_evts.size() != 1 || !layer_evts[0].active ||
+      layer_evts[0].all_done == nullptr) {
+    std::fprintf(stderr, "FAIL: Tier-2 Async Host hit failed\n");
     return false;
   }
+  cudaStreamWaitEvent(st.get(), layer_evts[0].all_done, 0);
   st.synchronize();
   std::vector<uint8_t> got_p0_h(kv_page_b);
+  std::vector<__nv_bfloat16> got_lh_h(kHidden);
   cudaMemcpy(got_p0_h.data(), d_k0.data() + pt_out[0] * kv_page_b, kv_page_b,
              cudaMemcpyDeviceToHost);
   cudaMemcpy(got_s.data(), d_s1_0.data(), gdn_s_elems * sizeof(float),
              cudaMemcpyDeviceToHost);
-  if (got_p0_h != pat_p0 || got_s[0] != 1.25f) {
+  cudaMemcpy(got_lh_h.data(), d_lh1.data(), kHidden * sizeof(__nv_bfloat16),
+             cudaMemcpyDeviceToHost);
+  if (got_p0_h != pat_p0 || got_s[0] != 1.25f ||
+      __bfloat162float(got_lh_h[0]) != 3.5f) {
     std::fprintf(stderr, "FAIL: Tier-2 Host restored data mismatch\n");
     return false;
   }
   cache.release_pages(pt_out);
   cache.clear();
-  std::printf("[PASS] Qwen35PrefixCache Tier-1 GPU + Tier-2 Host spill/restore "
-              "+ image sig isolation\n");
+  std::printf("[PASS] Qwen35PrefixCache Tier-1 GPU + Tier-2 Async Dual-Stream "
+              "Host spill/restore + layer events + image sig isolation\n");
   return true;
 }
 

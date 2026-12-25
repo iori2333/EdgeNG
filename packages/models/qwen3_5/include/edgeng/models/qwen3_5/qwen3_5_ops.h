@@ -54,4 +54,31 @@ Status launch_compute_accept_minus1(const int32_t *d_num_accept,
 Status launch_fill_empty_topk_packets(void *d_pkts, int32_t num_pkts,
                                       cudaStream_t stream);
 
+// By-value device pointer pack for Graph-safe batched slot row gather (B<=4).
+struct Qwen35RowPtrPack {
+  const __nv_bfloat16 *ptrs[4] = {};
+};
+
+// Gathers strided int32 slices:
+//   dst[b * count + j] = src[b * src_stride + offset + j]
+Status launch_gather_strided_i32(const int32_t *src, int32_t *dst,
+                                 int32_t batch_size, int32_t src_stride,
+                                 int32_t offset, int32_t count,
+                                 cudaStream_t stream);
+
+// Gathers B per-slot [H] BF16 rows from separate pointers into contiguous
+// dst [B, H].
+Status launch_gather_slot_rows_bf16(const Qwen35RowPtrPack &src_ptrs,
+                                    int32_t batch_size, __nv_bfloat16 *dst,
+                                    int32_t hidden_size, cudaStream_t stream);
+
+// Gathers strided BF16 row slices:
+//   dst[(b * count_per_slot + j) * H ..] = src[(b * src_stride_rows + j) * H]
+Status launch_gather_strided_rows_bf16(const __nv_bfloat16 *src,
+                                       __nv_bfloat16 *dst, int32_t batch_size,
+                                       int32_t src_stride_rows,
+                                       int32_t count_per_slot,
+                                       int32_t hidden_size,
+                                       cudaStream_t stream);
+
 } // namespace edgeng::models::qwen3_5

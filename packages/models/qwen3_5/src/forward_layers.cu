@@ -58,7 +58,8 @@ kernels::PagedAttnConfig make_paged_attn_cfg(const Qwen35Config &cfg,
 template <typename KernelsT>
 Status Qwen35EngineImpl<KernelsT>::forward_layers_prefill_rank(
     int32_t rank, int32_t slot_id, int32_t kv_len_before, int32_t pos_base,
-    const int32_t *d_pos_ids_3xT, int32_t num_tokens, cudaStream_t stream) {
+    const int32_t *d_pos_ids_3xT, int32_t num_tokens, cudaStream_t stream,
+    const Qwen35LayerRestoreEvents *layer_wait) {
   auto &rs = ranks_[static_cast<size_t>(rank)];
   auto &sl = rs.slots[static_cast<size_t>(slot_id)];
   const int32_t H = cfg_.hidden_size;
@@ -101,6 +102,13 @@ Status Qwen35EngineImpl<KernelsT>::forward_layers_prefill_rank(
       const __nv_bfloat16 *a_p = rs.d_proj_out + (2 * dk_l + 2 * dv_l);
       const __nv_bfloat16 *b_p = rs.d_proj_out + (2 * dk_l + 2 * dv_l + hv_l);
 
+      if (layer_wait != nullptr && layer_wait->active &&
+          g_idx < layer_wait->num_gdn_layers &&
+          layer_wait->gdn_ready[static_cast<size_t>(g_idx)] != nullptr) {
+        EDGENG_CUDA_CHECK(cudaStreamWaitEvent(
+            stream, layer_wait->gdn_ready[static_cast<size_t>(g_idx)], 0));
+      }
+
       EDGENG_TRY(kops_.gdn_conv_l2norm_gates(
           qkv_p, a_p, b_p, sl.gdn_conv[g_idx], lw.gdn.conv1d_w, nullptr,
           lw.gdn.A_log, lw.gdn.dt_bias, rs.gdn_ws, num_tokens, nullptr, true,
@@ -123,6 +131,13 @@ Status Qwen35EngineImpl<KernelsT>::forward_layers_prefill_rank(
           cfg_.attn_output_gate ? (rs.d_proj_out + hq_l * D) : nullptr;
       const __nv_bfloat16 *k_p = rs.d_proj_out + q_mult * hq_l * D;
       const __nv_bfloat16 *v_p = rs.d_proj_out + (q_mult * hq_l + hkv_l) * D;
+
+      if (layer_wait != nullptr && layer_wait->active &&
+          a_idx < layer_wait->num_kv_layers &&
+          layer_wait->kv_ready[static_cast<size_t>(a_idx)] != nullptr) {
+        EDGENG_CUDA_CHECK(cudaStreamWaitEvent(
+            stream, layer_wait->kv_ready[static_cast<size_t>(a_idx)], 0));
+      }
 
       kernels::PagedAttnWriteArgs<KernelTraitsT> wa{};
       wa.q_in = q_p;
@@ -413,14 +428,23 @@ Status Qwen35EngineImpl<KernelsT>::forward_lm_head_and_sample_rank(
     const int32_t *d_drafts = (num_draft_k > 0 && d_token_ids_base != nullptr)
                                   ? (d_token_ids_base + b * token_stride + 1)
                                   : nullptr;
+    const float *d_dprobs =
+        (num_draft_k > 0) ? (rs.d_draft_probs + b * num_draft_k) : nullptr;
     kernels::Tp2MtpSampleOptions sopts{};
     sopts.d_temperature = rs.d_temperatures + b;
     sopts.d_top_p = rs.d_top_ps + b;
     sopts.d_top_k = rs.d_top_ks + b;
     sopts.rand_u_resample = rs.d_rand_u_resample + off;
+    if (num_draft_k > 0) {
+      const size_t q_off =
+          static_cast<size_t>(b * num_draft_k) * kernels::kTp2MergedTopK;
+      sopts.draft_cand_ids = rs.d_draft_cand_ids + q_off;
+      sopts.draft_q_rows = rs.d_draft_q_rows + q_off;
+      sopts.draft_top_k = kernels::kTp2MergedTopK;
+    }
 
     EDGENG_TRY(kernels::tp2_merge_and_mtp_sample(
-        pkt0 + off, pkt1 + off, d_drafts, nullptr, rs.d_rand_u + off,
+        pkt0 + off, pkt1 + off, d_drafts, d_dprobs, rs.d_rand_u + off,
         num_draft_k, 0.0f, cfg_.eos_token_id, rs.d_accepted_tokens + off,
         rs.d_num_accept + b, rs.d_stop_flag + b, sopts, stream));
   }
@@ -428,69 +452,93 @@ Status Qwen35EngineImpl<KernelsT>::forward_lm_head_and_sample_rank(
 }
 
 template <typename KernelsT>
-Status Qwen35EngineImpl<KernelsT>::forward_mtp_draft_rank(
-    int32_t rank, int32_t slot_id, const __nv_bfloat16 *d_prev_hidden,
-    const int32_t *d_prev_token, const int32_t *d_kv_len_before_mtp,
-    const int32_t *d_pos_before_mtp, int32_t *d_draft_tok_out,
-    cudaStream_t stream) {
+Status Qwen35EngineImpl<KernelsT>::forward_mtp_draft_batch_rank(
+    int32_t rank, const int32_t *slot_ids, int32_t batch_size,
+    int32_t draft_step, int32_t num_draft_k, cudaStream_t stream) {
   auto &rs = ranks_[static_cast<size_t>(rank)];
-  auto &sl = rs.slots[static_cast<size_t>(slot_id)];
   const auto &mtp = rs.weights.mtp;
   const int32_t H = cfg_.hidden_size;
   const int32_t D = cfg_.head_dim;
   const int32_t hq_l = rs.shard.attn_q_head_count;
   const int32_t hkv_l = rs.shard.attn_kv_head_count;
   const int32_t q_mult = cfg_.attn_output_gate ? 2 : 1;
+  const int32_t W = num_draft_k + 1;
+  const bool tp2_sharded_fc = (mtp.fc_is_tp2_sharded && world_size_ == 2);
 
-  // 1. Lookup embedding of d_prev_token + RMSNorm + mtp.fc (+ fused input_ln)
-  //    In TP2, column-shard mtp.fc across ranks (rank 0: emb half, rank 1:
-  //    prev_hidden half) to halve DRAM reads & avoid 2*H concat/quant overhead.
+  // 0. Gather prev tokens [B] and prev hiddens [B, H] (zero-copy when B==1!).
+  const int32_t *d_prev_tokens = nullptr;
+  const __nv_bfloat16 *d_prev_hidden = nullptr;
+  if (batch_size == 1) {
+    const auto &sl0 = rs.slots[static_cast<size_t>(slot_ids[0])];
+    d_prev_tokens = rs.d_step_token_ids + draft_step;
+    d_prev_hidden = (draft_step == 0) ? sl0.d_last_hidden : rs.d_mtp_hidden;
+  } else {
+    if (!tp2_sharded_fc || rank == 0) {
+      EDGENG_TRY(launch_gather_strided_i32(rs.d_step_token_ids,
+                                           rs.d_mtp_step_toks, batch_size, W,
+                                           draft_step, 1, stream));
+    }
+    d_prev_tokens = rs.d_mtp_step_toks;
+    if (draft_step == 0 && (!tp2_sharded_fc || rank == 1)) {
+      Qwen35RowPtrPack ptrs{};
+      for (int32_t b = 0; b < batch_size; ++b) {
+        ptrs.ptrs[b] = rs.slots[static_cast<size_t>(slot_ids[b])].d_last_hidden;
+      }
+      EDGENG_TRY(launch_gather_slot_rows_bf16(ptrs, batch_size, rs.d_mtp_hidden,
+                                              H, stream));
+    }
+    d_prev_hidden = rs.d_mtp_hidden;
+  }
+
+  // 1. Batched embedding lookup + RMSNorm + mtp.fc (+ fused input_ln) across B.
   bool mtp_input_normed = false;
-  if (mtp.fc_is_tp2_sharded && world_size_ == 2) {
+  if (tp2_sharded_fc) {
     if (rank == 0) {
-      EDGENG_TRY(launch_embed_lookup_uva(rs.d_embed_uva, d_prev_token,
-                                         rs.d_mtp_emb, 1, H, cfg_.vocab_size,
-                                         stream));
+      EDGENG_TRY(launch_embed_lookup_uva(rs.d_embed_uva, d_prev_tokens,
+                                         rs.d_mtp_emb, batch_size, H,
+                                         cfg_.vocab_size, stream));
       EDGENG_TRY(kops_.rmsnorm_quant(
-          rs.d_mtp_emb, nullptr, mtp.pre_fc_norm_emb_w, rs.act_h, 1, H,
+          rs.d_mtp_emb, nullptr, mtp.pre_fc_norm_emb_w, rs.act_h, batch_size, H,
           cfg_.rms_norm_eps, cfg_.rms_weight_offset, stream));
     } else {
       EDGENG_TRY(kops_.rmsnorm_quant(
-          d_prev_hidden, nullptr, mtp.pre_fc_norm_hid_w, rs.act_h, 1, H,
-          cfg_.rms_norm_eps, cfg_.rms_weight_offset, stream));
+          d_prev_hidden, nullptr, mtp.pre_fc_norm_hid_w, rs.act_h, batch_size,
+          H, cfg_.rms_norm_eps, cfg_.rms_weight_offset, stream));
     }
-    EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_sub_out, nullptr, 1, mtp.fc,
-                                   &rs.linear_ws, stream));
+    EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_sub_out, nullptr, batch_size,
+                                   mtp.fc, &rs.linear_ws, stream));
     EDGENG_TRY(comm_->all_reduce_add_rmsnorm_quant(
         rs.d_sub_out, nullptr, rs.d_mtp_hidden, mtp.input_ln_w, rs.act_h.data,
-        rs.act_h.scales, 1, H, DType::BF16, KernelTraitsT::kActQuantDType,
-        cfg_.rms_norm_eps, cfg_.rms_weight_offset, rank, stream,
-        mtp_input_normed));
+        rs.act_h.scales, batch_size, H, DType::BF16,
+        KernelTraitsT::kActQuantDType, cfg_.rms_norm_eps,
+        cfg_.rms_weight_offset, rank, stream, mtp_input_normed));
     if (!mtp_input_normed) {
       EDGENG_TRY(comm_->all_reduce_add(rs.d_sub_out, nullptr, rs.d_mtp_hidden,
-                                       H, DType::BF16, rank, stream));
+                                       static_cast<size_t>(batch_size) * H,
+                                       DType::BF16, rank, stream));
     }
   } else {
-    EDGENG_TRY(launch_embed_lookup_uva(rs.d_embed_uva, d_prev_token,
-                                       rs.d_mtp_emb, 1, H, cfg_.vocab_size,
-                                       stream));
+    EDGENG_TRY(launch_embed_lookup_uva(rs.d_embed_uva, d_prev_tokens,
+                                       rs.d_mtp_emb, batch_size, H,
+                                       cfg_.vocab_size, stream));
     EDGENG_TRY(launch_mtp_concat_rmsnorm(
         rs.d_mtp_emb, d_prev_hidden, mtp.pre_fc_norm_emb_w,
-        mtp.pre_fc_norm_hid_w, rs.d_mtp_2h, 1, H, cfg_.rms_norm_eps,
+        mtp.pre_fc_norm_hid_w, rs.d_mtp_2h, batch_size, H, cfg_.rms_norm_eps,
         cfg_.rms_weight_offset, stream));
-    EDGENG_TRY(kops_.quantize_act(rs.d_mtp_2h, rs.act_2h, 1, 2 * H, stream));
-    EDGENG_TRY(kops_.launch_linear(rs.act_2h, rs.d_mtp_hidden, nullptr, 1,
-                                   mtp.fc, &rs.linear_ws, stream));
+    EDGENG_TRY(
+        kops_.quantize_act(rs.d_mtp_2h, rs.act_2h, batch_size, 2 * H, stream));
+    EDGENG_TRY(kops_.launch_linear(rs.act_2h, rs.d_mtp_hidden, nullptr,
+                                   batch_size, mtp.fc, &rs.linear_ws, stream));
   }
 
-  // 2. 1L FullAttn (KV layer = cfg_.num_full_attn_layers())
+  // 2. Batched 1L FullAttn (KV layer = cfg_.num_full_attn_layers()) across B.
   const kernels::PagedAttnConfig acfg = make_paged_attn_cfg(cfg_, hq_l, hkv_l);
   if (!mtp_input_normed) {
     EDGENG_TRY(kops_.rmsnorm_quant(rs.d_mtp_hidden, nullptr, mtp.input_ln_w,
-                                   rs.act_h, 1, H, cfg_.rms_norm_eps,
+                                   rs.act_h, batch_size, H, cfg_.rms_norm_eps,
                                    cfg_.rms_weight_offset, stream));
   }
-  EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_proj_out, nullptr, 1,
+  EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_proj_out, nullptr, batch_size,
                                  mtp.attn.qgkv_proj, &rs.linear_ws, stream));
   const __nv_bfloat16 *q_p = rs.d_proj_out;
   const __nv_bfloat16 *g_p =
@@ -500,11 +548,13 @@ Status Qwen35EngineImpl<KernelsT>::forward_mtp_draft_rank(
 
   const int32_t mtp_kv_idx = cfg_.num_full_attn_layers();
   kernels::PagedAttnBatchDesc bdesc{};
-  bdesc.batch_size = 1;
-  bdesc.page_tables[0] = sl.d_page_table;
-  bdesc.d_kv_lens_before = d_kv_len_before_mtp;
-  bdesc.d_pos_bases =
-      (d_pos_before_mtp != nullptr) ? d_pos_before_mtp : d_kv_len_before_mtp;
+  bdesc.batch_size = batch_size;
+  for (int32_t b = 0; b < batch_size; ++b) {
+    bdesc.page_tables[b] =
+        rs.slots[static_cast<size_t>(slot_ids[b])].d_page_table;
+  }
+  bdesc.d_kv_lens_before = rs.d_mtp_kv_before + draft_step * batch_size;
+  bdesc.d_pos_bases = rs.d_mtp_pos_before + draft_step * batch_size;
 
   EDGENG_TRY(kops_.paged_attn_write_kv_rope_batch(
       q_p, k_p, v_p, mtp.attn.q_norm_w, mtp.attn.k_norm_w, bdesc, 1,
@@ -516,86 +566,104 @@ Status Qwen35EngineImpl<KernelsT>::forward_mtp_draft_rank(
       rs.kv_layers[static_cast<size_t>(mtp_kv_idx)], bdesc, 1, nullptr,
       &rs.act_attn_out, rs.attn_ws, acfg, stream));
 
-  EDGENG_TRY(kops_.launch_linear(rs.act_attn_out, rs.d_sub_out, nullptr, 1,
-                                 mtp.attn.o_proj, &rs.linear_ws, stream));
+  EDGENG_TRY(kops_.launch_linear(rs.act_attn_out, rs.d_sub_out, nullptr,
+                                 batch_size, mtp.attn.o_proj, &rs.linear_ws,
+                                 stream));
   bool post_attn_normed = false;
   if (world_size_ > 1) {
     EDGENG_TRY(comm_->all_reduce_add_rmsnorm_quant(
         rs.d_sub_out, rs.d_mtp_hidden, rs.d_mtp_hidden, mtp.post_attn_ln_w,
-        rs.act_h.data, rs.act_h.scales, 1, H, DType::BF16,
+        rs.act_h.data, rs.act_h.scales, batch_size, H, DType::BF16,
         KernelTraitsT::kActQuantDType, cfg_.rms_norm_eps,
         cfg_.rms_weight_offset, rank, stream, post_attn_normed));
     if (!post_attn_normed) {
-      EDGENG_TRY(comm_->all_reduce_add(rs.d_sub_out, rs.d_mtp_hidden,
-                                       rs.d_mtp_hidden, H, DType::BF16, rank,
-                                       stream));
+      EDGENG_TRY(comm_->all_reduce_add(
+          rs.d_sub_out, rs.d_mtp_hidden, rs.d_mtp_hidden,
+          static_cast<size_t>(batch_size) * H, DType::BF16, rank, stream));
     }
   } else {
     EDGENG_TRY(kops_.rmsnorm_quant(
-        rs.d_sub_out, rs.d_mtp_hidden, mtp.post_attn_ln_w, rs.act_h, 1, H,
-        cfg_.rms_norm_eps, cfg_.rms_weight_offset, stream));
+        rs.d_sub_out, rs.d_mtp_hidden, mtp.post_attn_ln_w, rs.act_h, batch_size,
+        H, cfg_.rms_norm_eps, cfg_.rms_weight_offset, stream));
     post_attn_normed = true;
   }
 
-  // 3. 1L Dense MLP
+  // 3. Batched 1L Dense MLP across B.
   if (!post_attn_normed) {
     EDGENG_TRY(kops_.rmsnorm_quant(rs.d_mtp_hidden, nullptr, mtp.post_attn_ln_w,
-                                   rs.act_h, 1, H, cfg_.rms_norm_eps,
+                                   rs.act_h, batch_size, H, cfg_.rms_norm_eps,
                                    cfg_.rms_weight_offset, stream));
   }
   EDGENG_TRY(run_mlp_block(kops_, rs.act_h, rs.d_sub_out, rs.d_mlp_inter,
-                           rs.act_mlp_inter, rs.d_proj_out, 1, mtp.mlp,
+                           rs.act_mlp_inter, rs.d_proj_out, batch_size, mtp.mlp,
                            rs.nvfp4_ws, rs.linear_ws, stream));
   bool final_mtp_normed = false;
   if (world_size_ > 1) {
     EDGENG_TRY(comm_->all_reduce_add_rmsnorm_quant(
         rs.d_sub_out, rs.d_mtp_hidden, rs.d_mtp_hidden, mtp.norm_w,
-        rs.act_h.data, rs.act_h.scales, 1, H, DType::BF16,
+        rs.act_h.data, rs.act_h.scales, batch_size, H, DType::BF16,
         KernelTraitsT::kActQuantDType, cfg_.rms_norm_eps,
         cfg_.rms_weight_offset, rank, stream, final_mtp_normed));
     if (!final_mtp_normed) {
-      EDGENG_TRY(comm_->all_reduce_add(rs.d_sub_out, rs.d_mtp_hidden,
-                                       rs.d_mtp_hidden, H, DType::BF16, rank,
-                                       stream));
+      EDGENG_TRY(comm_->all_reduce_add(
+          rs.d_sub_out, rs.d_mtp_hidden, rs.d_mtp_hidden,
+          static_cast<size_t>(batch_size) * H, DType::BF16, rank, stream));
     }
   } else {
     EDGENG_TRY(kops_.rmsnorm_quant(rs.d_sub_out, rs.d_mtp_hidden, mtp.norm_w,
-                                   rs.act_h, 1, H, cfg_.rms_norm_eps,
+                                   rs.act_h, batch_size, H, cfg_.rms_norm_eps,
                                    cfg_.rms_weight_offset, stream));
     final_mtp_normed = true;
   }
 
-  // 4. mtp.norm -> shared NVFP4 lm_head -> greedy draft token
+  // 4. Single batched NVFP4 lm_head + TP2 TopK + per-slot exact draft sample.
   if (!final_mtp_normed) {
     EDGENG_TRY(kops_.rmsnorm_quant(rs.d_mtp_hidden, nullptr, mtp.norm_w,
-                                   rs.act_h, 1, H, cfg_.rms_norm_eps,
+                                   rs.act_h, batch_size, H, cfg_.rms_norm_eps,
                                    cfg_.rms_weight_offset, stream));
   }
   if (rs.weights.lm_head_is_nvfp4) {
-    EDGENG_TRY(kops_.launch_nvfp4_linear(rs.act_h, rs.d_logits, nullptr, 1,
-                                         rs.weights.lm_head_nvfp4, &rs.nvfp4_ws,
-                                         stream));
+    EDGENG_TRY(kops_.launch_nvfp4_linear(rs.act_h, rs.d_logits, nullptr,
+                                         batch_size, rs.weights.lm_head_nvfp4,
+                                         &rs.nvfp4_ws, stream));
   } else {
-    EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_logits, nullptr, 1,
+    EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_logits, nullptr, batch_size,
                                    rs.weights.lm_head_linear, &rs.linear_ws,
                                    stream));
   }
   EDGENG_TRY(kernels::tp2_local_topk(
-      rs.d_logits, nullptr, rs.weights.vocab_start, 1, rs.weights.vocab_local,
-      rs.d_local_pkts, rs.d_topk_ws, stream));
+      rs.d_logits, nullptr, rs.weights.vocab_start, batch_size,
+      rs.weights.vocab_local, rs.d_local_pkts, rs.d_topk_ws, stream));
   const kernels::LocalTopKPacket *pkt0 = rs.d_local_pkts;
   const kernels::LocalTopKPacket *pkt1 = rs.d_empty_pkts;
   if (world_size_ > 1) {
-    constexpr size_t kPktB = sizeof(kernels::LocalTopKPacket);
-    EDGENG_TRY(comm_->all_gather_small(rs.d_local_pkts, rs.d_all_pkts, kPktB,
-                                       kPktB, rank, stream));
+    const size_t pkt_bytes =
+        static_cast<size_t>(batch_size) * sizeof(kernels::LocalTopKPacket);
+    EDGENG_TRY(comm_->all_gather_small(rs.d_local_pkts, rs.d_all_pkts,
+                                       pkt_bytes, pkt_bytes, rank, stream));
     pkt0 = rs.d_all_pkts;
-    pkt1 = rs.d_all_pkts + 1;
+    pkt1 = rs.d_all_pkts + batch_size;
   }
-  kernels::Tp2MtpSampleOptions sopts{};
-  return kernels::tp2_merge_and_mtp_sample(
-      pkt0, pkt1, nullptr, nullptr, nullptr, 0, 0.0f, cfg_.eos_token_id,
-      d_draft_tok_out, rs.d_mtp_dummy_accept, nullptr, sopts, stream);
+
+  for (int32_t b = 0; b < batch_size; ++b) {
+    const int32_t draft_slot = b * num_draft_k + draft_step;
+    kernels::Tp2MtpSampleOptions sopts{};
+    sopts.d_temperature = rs.d_temperatures + b;
+    sopts.d_top_p = rs.d_top_ps + b;
+    sopts.d_top_k = rs.d_top_ks + b;
+    sopts.d_sampled_prob_out = rs.d_draft_probs + draft_slot;
+    sopts.d_out_cand_ids =
+        rs.d_draft_cand_ids +
+        static_cast<size_t>(draft_slot) * kernels::kTp2MergedTopK;
+    sopts.d_out_q_rows = rs.d_draft_q_rows + static_cast<size_t>(draft_slot) *
+                                                 kernels::kTp2MergedTopK;
+    sopts.out_top_k = kernels::kTp2MergedTopK;
+    EDGENG_TRY(kernels::tp2_merge_and_mtp_sample(
+        pkt0 + b, pkt1 + b, nullptr, nullptr, rs.d_draft_rand_u + draft_slot, 0,
+        0.0f, cfg_.eos_token_id, rs.d_step_token_ids + b * W + draft_step + 1,
+        rs.d_mtp_dummy_accept + b, nullptr, sopts, stream));
+  }
+  return Status::ok();
 }
 
 template <typename KernelsT>
@@ -692,6 +760,112 @@ Status Qwen35EngineImpl<KernelsT>::forward_mtp_kv_only_rank(
 }
 
 template <typename KernelsT>
+Status Qwen35EngineImpl<KernelsT>::forward_mtp_kv_only_batch_rank(
+    int32_t rank, const int32_t *slot_ids, int32_t batch_size,
+    int32_t num_draft_k, cudaStream_t stream) {
+  if (!has_mtp_ || batch_size <= 0 || num_draft_k <= 0)
+    return Status::ok();
+  if (batch_size == 1) {
+    auto &rs = ranks_[static_cast<size_t>(rank)];
+    return forward_mtp_kv_only_rank(rank, slot_ids[0], rs.d_step_token_ids + 1,
+                                    rs.d_hidden, 0, rs.d_kv_lens_before, 0,
+                                    rs.d_pos_bases, num_draft_k,
+                                    rs.d_accept_minus1, stream);
+  }
+  auto &rs = ranks_[static_cast<size_t>(rank)];
+  const auto &mtp = rs.weights.mtp;
+  const int32_t H = cfg_.hidden_size;
+  const int32_t D = cfg_.head_dim;
+  const int32_t hq_l = rs.shard.attn_q_head_count;
+  const int32_t hkv_l = rs.shard.attn_kv_head_count;
+  const int32_t mtp_kv_idx = cfg_.num_full_attn_layers();
+  const int32_t W = num_draft_k + 1;
+  const int32_t total_tok = batch_size * num_draft_k;
+  const bool tp2_sharded_fc = (mtp.fc_is_tp2_sharded && world_size_ == 2);
+
+  if (!tp2_sharded_fc || rank == 0) {
+    EDGENG_TRY(launch_gather_strided_i32(rs.d_step_token_ids,
+                                         rs.d_mtp_step_toks, batch_size, W, 1,
+                                         num_draft_k, stream));
+  }
+  if (!tp2_sharded_fc || rank == 1) {
+    EDGENG_TRY(launch_gather_strided_rows_bf16(
+        rs.d_hidden, rs.d_mtp_hidden, batch_size, W, num_draft_k, H, stream));
+  }
+
+  if (tp2_sharded_fc) {
+    if (rank == 0) {
+      EDGENG_TRY(launch_embed_lookup_uva(rs.d_embed_uva, rs.d_mtp_step_toks,
+                                         rs.d_mtp_emb, total_tok, H,
+                                         cfg_.vocab_size, stream));
+      EDGENG_TRY(kops_.rmsnorm_quant(
+          rs.d_mtp_emb, nullptr, mtp.pre_fc_norm_emb_w, rs.act_h, total_tok, H,
+          cfg_.rms_norm_eps, cfg_.rms_weight_offset, stream));
+    } else {
+      EDGENG_TRY(kops_.rmsnorm_quant(
+          rs.d_mtp_hidden, nullptr, mtp.pre_fc_norm_hid_w, rs.act_h, total_tok,
+          H, cfg_.rms_norm_eps, cfg_.rms_weight_offset, stream));
+    }
+    EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_sub_out, nullptr, total_tok,
+                                   mtp.fc, &rs.linear_ws, stream));
+    bool kv_normed = false;
+    EDGENG_TRY(comm_->all_reduce_add_rmsnorm_quant(
+        rs.d_sub_out, nullptr, rs.d_mtp_hidden, mtp.input_ln_w, rs.act_h.data,
+        rs.act_h.scales, total_tok, H, DType::BF16,
+        KernelTraitsT::kActQuantDType, cfg_.rms_norm_eps,
+        cfg_.rms_weight_offset, rank, stream, kv_normed));
+    if (!kv_normed) {
+      EDGENG_TRY(comm_->all_reduce_add(rs.d_sub_out, nullptr, rs.d_mtp_hidden,
+                                       static_cast<size_t>(total_tok) * H,
+                                       DType::BF16, rank, stream));
+      EDGENG_TRY(kops_.rmsnorm_quant(rs.d_mtp_hidden, nullptr, mtp.input_ln_w,
+                                     rs.act_h, total_tok, H, cfg_.rms_norm_eps,
+                                     cfg_.rms_weight_offset, stream));
+    }
+  } else {
+    EDGENG_TRY(launch_embed_lookup_uva(rs.d_embed_uva, rs.d_mtp_step_toks,
+                                       rs.d_mtp_emb, total_tok, H,
+                                       cfg_.vocab_size, stream));
+    EDGENG_TRY(launch_mtp_concat_rmsnorm(
+        rs.d_mtp_emb, rs.d_mtp_hidden, mtp.pre_fc_norm_emb_w,
+        mtp.pre_fc_norm_hid_w, rs.d_mtp_2h, total_tok, H, cfg_.rms_norm_eps,
+        cfg_.rms_weight_offset, stream));
+    EDGENG_TRY(
+        kops_.quantize_act(rs.d_mtp_2h, rs.act_2h, total_tok, 2 * H, stream));
+    EDGENG_TRY(kops_.launch_linear(rs.act_2h, rs.d_mtp_hidden, nullptr,
+                                   total_tok, mtp.fc, &rs.linear_ws, stream));
+    EDGENG_TRY(kops_.rmsnorm_quant(rs.d_mtp_hidden, nullptr, mtp.input_ln_w,
+                                   rs.act_h, total_tok, H, cfg_.rms_norm_eps,
+                                   cfg_.rms_weight_offset, stream));
+  }
+
+  EDGENG_TRY(kops_.launch_linear(rs.act_h, rs.d_proj_out, nullptr, total_tok,
+                                 mtp.attn.kv_proj, &rs.linear_ws, stream));
+
+  kernels::PagedAttnConfig acfg = make_paged_attn_cfg(cfg_, hq_l, hkv_l);
+  acfg.kv_row_stride = 2 * hkv_l * D;
+  for (int32_t b = 0; b < batch_size; ++b) {
+    const auto &sl = rs.slots[static_cast<size_t>(slot_ids[b])];
+    const __nv_bfloat16 *row_base =
+        rs.d_proj_out + static_cast<size_t>(b * num_draft_k) * (2 * hkv_l * D);
+    kernels::PagedAttnWriteArgs<KernelTraitsT> wa{};
+    wa.k_in = row_base;
+    wa.v_in = row_base + hkv_l * D;
+    wa.k_norm_w = mtp.attn.k_norm_w;
+    wa.d_pos_base = rs.d_pos_bases + b;
+    wa.page_table = sl.d_page_table;
+    wa.d_kv_len_before = rs.d_kv_lens_before + b;
+    wa.kv = &rs.kv_layers[static_cast<size_t>(mtp_kv_idx)];
+    wa.num_tokens = num_draft_k;
+    wa.kv_only = true;
+    wa.d_valid_tokens = rs.d_accept_minus1 + b;
+    wa.cfg = &acfg;
+    EDGENG_TRY(kops_.paged_attn_write_kv_rope(wa, stream));
+  }
+  return Status::ok();
+}
+
+template <typename KernelsT>
 Status Qwen35EngineImpl<KernelsT>::commit_gdn_rank(int32_t rank,
                                                    const int32_t *slot_ids,
                                                    int32_t batch_size,
@@ -724,19 +898,20 @@ Status Qwen35EngineImpl<KernelsT>::commit_gdn_rank(int32_t rank,
 #define EDGENG_INST_QWEN3_5_FWD(KernelsT)                                      \
   template Status Qwen35EngineImpl<KernelsT>::forward_layers_prefill_rank(     \
       int32_t, int32_t, int32_t, int32_t, const int32_t *, int32_t,            \
-      cudaStream_t);                                                           \
+      cudaStream_t, const Qwen35LayerRestoreEvents *);                         \
   template Status Qwen35EngineImpl<KernelsT>::forward_layers_decode_rank(      \
       int32_t, const int32_t *, int32_t, int32_t, bool, cudaStream_t);         \
   template Status Qwen35EngineImpl<KernelsT>::forward_lm_head_and_sample_rank( \
       int32_t, const __nv_bfloat16 *, int32_t, int32_t, int32_t,               \
       const int32_t *, int32_t, cudaStream_t);                                 \
-  template Status Qwen35EngineImpl<KernelsT>::forward_mtp_draft_rank(          \
-      int32_t, int32_t, const __nv_bfloat16 *, const int32_t *,                \
-      const int32_t *, const int32_t *, int32_t *, cudaStream_t);              \
+  template Status Qwen35EngineImpl<KernelsT>::forward_mtp_draft_batch_rank(    \
+      int32_t, const int32_t *, int32_t, int32_t, int32_t, cudaStream_t);      \
   template Status Qwen35EngineImpl<KernelsT>::forward_mtp_kv_only_rank(        \
       int32_t, int32_t, const int32_t *, const __nv_bfloat16 *, int32_t,       \
       const int32_t *, int32_t, const int32_t *, int32_t, const int32_t *,     \
       cudaStream_t);                                                           \
+  template Status Qwen35EngineImpl<KernelsT>::forward_mtp_kv_only_batch_rank(  \
+      int32_t, const int32_t *, int32_t, int32_t, cudaStream_t);               \
   template Status Qwen35EngineImpl<KernelsT>::commit_gdn_rank(                 \
       int32_t, const int32_t *, int32_t, int32_t, cudaStream_t);
 

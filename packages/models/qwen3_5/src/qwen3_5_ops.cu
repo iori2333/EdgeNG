@@ -173,6 +173,49 @@ fill_empty_topk_packets_kernel(kernels::LocalTopKPacket *__restrict__ pkts,
   }
 }
 
+__global__ void gather_strided_i32_kernel(const int32_t *__restrict__ src,
+                                          int32_t *__restrict__ dst,
+                                          int32_t batch_size,
+                                          int32_t src_stride, int32_t offset,
+                                          int32_t count) {
+  const int32_t idx = static_cast<int32_t>(threadIdx.x);
+  if (idx >= batch_size * count)
+    return;
+  const int32_t b = idx / count;
+  const int32_t j = idx - b * count;
+  dst[idx] = src[b * src_stride + offset + j];
+}
+
+__global__ void gather_slot_rows_bf16_kernel(Qwen35RowPtrPack src_ptrs,
+                                             __nv_bfloat16 *__restrict__ dst,
+                                             int32_t H) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  const int32_t vec8 = H >> 3;
+  const auto *s = reinterpret_cast<const uint4 *>(src_ptrs.ptrs[b]);
+  auto *d = reinterpret_cast<uint4 *>(dst + static_cast<size_t>(b) * H);
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < vec8;
+       i += static_cast<int32_t>(blockDim.x)) {
+    d[i] = s[i];
+  }
+}
+
+__global__ void gather_strided_rows_bf16_kernel(
+    const __nv_bfloat16 *__restrict__ src, __nv_bfloat16 *__restrict__ dst,
+    int32_t src_stride_rows, int32_t count_per_slot, int32_t H) {
+  const int32_t out_row = static_cast<int32_t>(blockIdx.x);
+  const int32_t b = out_row / count_per_slot;
+  const int32_t j = out_row - b * count_per_slot;
+  const int32_t src_row = b * src_stride_rows + j;
+  const int32_t vec8 = H >> 3;
+  const auto *s =
+      reinterpret_cast<const uint4 *>(src + static_cast<size_t>(src_row) * H);
+  auto *d = reinterpret_cast<uint4 *>(dst + static_cast<size_t>(out_row) * H);
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < vec8;
+       i += static_cast<int32_t>(blockDim.x)) {
+    d[i] = s[i];
+  }
+}
+
 } // namespace
 
 Status launch_embed_lookup_uva(const __nv_bfloat16 *embed_uva,
@@ -265,6 +308,55 @@ Status launch_fill_empty_topk_packets(void *d_pkts, int32_t num_pkts,
     return Status::ok();
   fill_empty_topk_packets_kernel<<<num_pkts, 32, 0, stream>>>(
       static_cast<kernels::LocalTopKPacket *>(d_pkts), num_pkts);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status launch_gather_strided_i32(const int32_t *src, int32_t *dst,
+                                 int32_t batch_size, int32_t src_stride,
+                                 int32_t offset, int32_t count,
+                                 cudaStream_t stream) {
+  const int32_t total = batch_size * count;
+  if (total <= 0)
+    return Status::ok();
+  if (!src || !dst || total > 32) {
+    return Status::error(-1, "Invalid args for launch_gather_strided_i32");
+  }
+  gather_strided_i32_kernel<<<1, 32, 0, stream>>>(src, dst, batch_size,
+                                                  src_stride, offset, count);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status launch_gather_slot_rows_bf16(const Qwen35RowPtrPack &src_ptrs,
+                                    int32_t batch_size, __nv_bfloat16 *dst,
+                                    int32_t hidden_size, cudaStream_t stream) {
+  if (batch_size <= 0)
+    return Status::ok();
+  if (batch_size > 4 || !dst || (hidden_size % 8) != 0) {
+    return Status::error(-1, "Invalid args for launch_gather_slot_rows_bf16");
+  }
+  gather_slot_rows_bf16_kernel<<<batch_size, 256, 0, stream>>>(src_ptrs, dst,
+                                                               hidden_size);
+  EDGENG_CUDA_CHECK(cudaGetLastError());
+  return Status::ok();
+}
+
+Status launch_gather_strided_rows_bf16(const __nv_bfloat16 *src,
+                                       __nv_bfloat16 *dst, int32_t batch_size,
+                                       int32_t src_stride_rows,
+                                       int32_t count_per_slot,
+                                       int32_t hidden_size,
+                                       cudaStream_t stream) {
+  const int32_t total = batch_size * count_per_slot;
+  if (total <= 0)
+    return Status::ok();
+  if (!src || !dst || (hidden_size % 8) != 0) {
+    return Status::error(-1,
+                         "Invalid args for launch_gather_strided_rows_bf16");
+  }
+  gather_strided_rows_bf16_kernel<<<total, 256, 0, stream>>>(
+      src, dst, src_stride_rows, count_per_slot, hidden_size);
   EDGENG_CUDA_CHECK(cudaGetLastError());
   return Status::ok();
 }

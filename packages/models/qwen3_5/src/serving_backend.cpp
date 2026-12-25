@@ -115,6 +115,36 @@ public:
     return Status::ok();
   }
 
+  bool supports_chunked_prefill() const override { return true; }
+
+  Status begin_prefill_slot(int32_t slot_id,
+                            const std::vector<int32_t> &prompt_ids,
+                            const std::vector<OwnedImageInput> &images,
+                            float temperature, uint64_t seed,
+                            float top_p = 1.0f, int32_t top_k = 0) override {
+    if (seed != 0)
+      engine_.set_rng_seed(seed);
+    return engine_.begin_prefill_multimodal(
+        slot_id, prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+        images, temperature, top_p, top_k);
+  }
+
+  Status step_prefill_slot(int32_t slot_id, int32_t max_chunks, bool &done_out,
+                           BackendStepOutput &out) override {
+    int32_t first_tok = -1;
+    Qwen35PrefillMetrics metrics{};
+    EDGENG_TRY(engine_.step_prefill_chunk(slot_id, max_chunks, done_out,
+                                          first_tok, &metrics));
+    out = BackendStepOutput{};
+    out.cached_tokens = metrics.cached_tokens;
+    out.elapsed_ms = metrics.prefill_ms;
+    if (done_out) {
+      out.token_ids = {first_tok};
+      out.hit_eos = (first_tok == eos_token_id());
+    }
+    return Status::ok();
+  }
+
   Status step(int32_t mtp_k, float temperature,
               BackendStepOutput &out) override {
     std::vector<int32_t> acc;

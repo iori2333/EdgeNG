@@ -25,6 +25,7 @@ typename KernelsT::QuantAct alloc_quant_act(const KernelsT &kops,
 } // namespace
 
 template <typename KernelsT> Qwen35EngineImpl<KernelsT>::~Qwen35EngineImpl() {
+  prefix_cache_.synchronize_async_transfers();
   prefix_cache_.clear();
   workers_.stop();
   for (auto &rs : ranks_) {
@@ -262,15 +263,37 @@ Status Qwen35EngineImpl<KernelsT>::init(const Qwen35EngineConfig &cfg) {
     rs.d_top_ks = rs.d_step_in->top_ks;
     rs.d_rand_u = rs.d_step_in->rand_u;
     rs.d_rand_u_resample = rs.d_step_in->rand_u_resample;
+    rs.d_draft_rand_u = rs.d_step_in->draft_rand_u;
+    rs.d_draft_probs =
+        a.alloc<float>(static_cast<size_t>(kQwen35MaxBatch) * kQwen35MaxMtpK);
+    rs.d_draft_cand_ids =
+        a.alloc<int32_t>(static_cast<size_t>(kQwen35MaxBatch) * kQwen35MaxMtpK *
+                         kernels::kTp2MergedTopK);
+    rs.d_draft_q_rows =
+        a.alloc<float>(static_cast<size_t>(kQwen35MaxBatch) * kQwen35MaxMtpK *
+                       kernels::kTp2MergedTopK);
     rs.d_accepted_tokens = rs.d_step_out->accepted_tokens;
     rs.d_num_accept = rs.d_step_out->num_accept;
     rs.d_stop_flag = rs.d_step_out->stop_flag;
     rs.d_accept_minus1 = a.alloc<int32_t>(kQwen35MaxBatch);
-    rs.d_mtp_dummy_accept = a.alloc<int32_t>(1);
+    rs.d_mtp_step_toks =
+        a.alloc<int32_t>(static_cast<size_t>(kQwen35MaxBatch) * kQwen35MaxMtpK);
+    rs.d_mtp_dummy_accept = a.alloc<int32_t>(kQwen35MaxBatch);
 
     rs.slots.resize(static_cast<size_t>(max_batch_slots_));
+    std::vector<std::vector<kernels::GdnLayerCommitPointers>> all_commit_ptrs(
+        static_cast<size_t>(max_batch_slots_));
+    const size_t gdn_s_layer_elems = static_cast<size_t>(hv_l) * 128 * 128;
+    const size_t gdn_conv_layer_elems = static_cast<size_t>(dqkv_l) * 3;
     for (int32_t s = 0; s < max_batch_slots_; ++s) {
       auto &sl = rs.slots[static_cast<size_t>(s)];
+      sl.gdn_s_base =
+          a.alloc<float>(static_cast<size_t>(num_gdn) * gdn_s_layer_elems);
+      sl.gdn_conv_base = a.alloc<__nv_bfloat16>(static_cast<size_t>(num_gdn) *
+                                                gdn_conv_layer_elems);
+      if (!sl.gdn_s_base || !sl.gdn_conv_base) {
+        return Status::oom("Qwen3.5 contiguous slot GDN state OOM");
+      }
       sl.gdn_s.resize(static_cast<size_t>(num_gdn));
       sl.gdn_conv.resize(static_cast<size_t>(num_gdn));
       sl.gdn_qkv_save.resize(static_cast<size_t>(num_gdn));
@@ -280,12 +303,13 @@ Status Qwen35EngineImpl<KernelsT>::init(const Qwen35EngineConfig &cfg) {
       sl.gdn_alpha_save.resize(static_cast<size_t>(num_gdn));
       sl.gdn_beta_save.resize(static_cast<size_t>(num_gdn));
       sl.gdn_o_save.resize(static_cast<size_t>(num_gdn));
-      std::vector<kernels::GdnLayerCommitPointers> h_commit_ptrs(
-          static_cast<size_t>(num_gdn));
+      auto &h_commit_ptrs = all_commit_ptrs[static_cast<size_t>(s)];
+      h_commit_ptrs.resize(static_cast<size_t>(num_gdn));
       for (int32_t g = 0; g < num_gdn; ++g) {
-        sl.gdn_s[g] = a.alloc<float>(static_cast<size_t>(hv_l) * 128 * 128);
+        sl.gdn_s[g] =
+            sl.gdn_s_base + static_cast<size_t>(g) * gdn_s_layer_elems;
         sl.gdn_conv[g] =
-            a.alloc<__nv_bfloat16>(static_cast<size_t>(dqkv_l) * 3);
+            sl.gdn_conv_base + static_cast<size_t>(g) * gdn_conv_layer_elems;
         sl.gdn_qkv_save[g] = a.alloc<__nv_bfloat16>(
             static_cast<size_t>(kQwen35MaxVerifyW) * dqkv_l);
         sl.gdn_q_save[g] =
@@ -323,7 +347,8 @@ Status Qwen35EngineImpl<KernelsT>::init(const Qwen35EngineConfig &cfg) {
     }
 
     if (!rs.d_logits || !rs.linear_ws.splitk_acc || !rs.attn_ws.split_o ||
-        !rs.d_empty_pkts || !rs.slots.back().d_last_hidden) {
+        !rs.d_empty_pkts || !rs.d_draft_q_rows ||
+        !rs.slots.back().d_last_hidden) {
       return Status::oom("Qwen3.5 fixed scratch arena OOM");
     }
 
@@ -522,6 +547,7 @@ Status Qwen35EngineImpl<KernelsT>::init(const Qwen35EngineConfig &cfg) {
         cfg_.linear_key_head_dim;
     rd.hidden_size = cfg_.hidden_size;
     rd.num_kv_layers = num_kv_layers;
+    rd.num_main_kv_layers = cfg_.num_full_attn_layers();
     rd.attn_hkv_local = hkv_l;
     rd.attn_head_dim = D;
     rd.kv_elem_bytes = sizeof(KvElem);
@@ -539,6 +565,7 @@ Status Qwen35EngineImpl<KernelsT>::init(const Qwen35EngineConfig &cfg) {
     rd.slot_gdn_s.resize(static_cast<size_t>(max_batch_slots_));
     rd.slot_gdn_conv.resize(static_cast<size_t>(max_batch_slots_));
     rd.slot_last_hidden.resize(static_cast<size_t>(max_batch_slots_));
+    rd.slot_gdn_contiguous = true;
     for (int32_t s = 0; s < max_batch_slots_; ++s) {
       rd.slot_gdn_s[s] = rs.slots[s].gdn_s;
       rd.slot_gdn_conv[s] = rs.slots[s].gdn_conv;
@@ -605,10 +632,20 @@ template <typename KernelsT> Status Qwen35EngineImpl<KernelsT>::warmup() {
     return Status::error(-1, "Qwen35Engine not initialized");
   int32_t slot = -1;
   EDGENG_TRY(acquire_slot(slot));
-  const std::array<int32_t, 4> dummy = {1, 2, 3, 4};
+
+  // Warm up MMA prefill (T >= 32), Chunk-32 WY GDN, PagedAttn prefill, and
+  // MTP KV-only catch-up with a full 512-token dummy chunk, then capture both
+  // K=max_mtp_k and K=0 decode CUDA Graphs, and warm up 27L ViT if present.
+  const int32_t warmup_len =
+      std::min({max_chunk_tokens_, 512,
+                std::max<int32_t>(4, mem_plan_.effective_max_seq_len - 16)});
+  std::vector<int32_t> dummy(static_cast<size_t>(warmup_len));
+  for (int32_t i = 0; i < warmup_len; ++i) {
+    dummy[static_cast<size_t>(i)] = 1 + (i % 100);
+  }
   int32_t first_tok = 0;
-  Status st = prefill_multimodal(slot, dummy.data(), 4, {}, first_tok, nullptr,
-                                 0.0f, 1.0f, 0);
+  Status st = prefill_multimodal(slot, dummy.data(), warmup_len, {}, first_tok,
+                                 nullptr, 0.0f, 1.0f, 0);
   if (st.is_ok()) {
     std::vector<int32_t> acc;
     if (has_mtp_ && max_mtp_k_ > 0) {
@@ -618,7 +655,18 @@ template <typename KernelsT> Status Qwen35EngineImpl<KernelsT>::warmup() {
       st = step_decode(slot, 0, acc, nullptr, 0.0f, 1.0f, 0);
     }
   }
+  if (st.is_ok() && has_vision_) {
+    const int32_t merge = vision_cfg_.spatial_merge_size;
+    const std::array<int32_t, 3> g = {1, merge, merge};
+    std::vector<uint16_t> pix(
+        static_cast<size_t>(merge * merge) * vision_cfg_.patch_input_dim(), 0);
+    std::vector<uint16_t> vis_out;
+    st = vision_encoder_.encode_image(pix.data(), g, /*image_hash=*/0, vis_out);
+  }
   release_slot(slot);
+  if (has_prefix_cache_) {
+    prefix_cache_.clear();
+  }
   return st;
 }
 
@@ -655,6 +703,11 @@ void Qwen35EngineImpl<KernelsT>::reset_slot(int32_t slot_id) {
   slot.last_token = 0;
   slot.token_history.clear();
   slot.active_images.clear();
+  if (slot.pending_prefill.active &&
+      !slot.pending_prefill.restore_evts.empty()) {
+    prefix_cache_.synchronize_async_transfers();
+  }
+  slot.pending_prefill = PendingPrefill{};
 
   if (!initialized_)
     return;
@@ -667,14 +720,14 @@ void Qwen35EngineImpl<KernelsT>::reset_slot(int32_t slot_id) {
     const int32_t hv_l = rs.shard.gdn_v_head_count;
     const int32_t dqkv_l =
         (2 * rs.shard.gdn_k_head_count + hv_l) * cfg_.linear_key_head_dim;
-    for (int32_t g = 0; g < num_gdn; ++g) {
-      EDGENG_CUDA_CHECK(cudaMemsetAsync(
-          sl.gdn_s[g], 0, static_cast<size_t>(hv_l) * 128 * 128 * sizeof(float),
-          stream));
-      EDGENG_CUDA_CHECK(cudaMemsetAsync(
-          sl.gdn_conv[g], 0,
-          static_cast<size_t>(dqkv_l) * 3 * sizeof(__nv_bfloat16), stream));
-    }
+    EDGENG_CUDA_CHECK(cudaMemsetAsync(sl.gdn_s_base, 0,
+                                      static_cast<size_t>(num_gdn) * hv_l *
+                                          128 * 128 * sizeof(float),
+                                      stream));
+    EDGENG_CUDA_CHECK(cudaMemsetAsync(sl.gdn_conv_base, 0,
+                                      static_cast<size_t>(num_gdn) * dqkv_l *
+                                          3 * sizeof(__nv_bfloat16),
+                                      stream));
     EDGENG_CUDA_CHECK(cudaStreamSynchronize(stream));
     return Status::ok();
   });
@@ -799,6 +852,23 @@ Status Qwen35Engine::prefill_multimodal(
   return impl_ ? impl_->prefill_multimodal(slot_id, token_ids, num_tokens,
                                            images, first_token_out, metrics,
                                            temperature, top_p, top_k)
+               : Status::error(-1, "Not initialized");
+}
+Status Qwen35Engine::begin_prefill_multimodal(
+    int32_t slot_id, const int32_t *token_ids, int32_t num_tokens,
+    const std::vector<OwnedImageInput> &images, float temperature, float top_p,
+    int32_t top_k) {
+  return impl_ ? impl_->begin_prefill_multimodal(slot_id, token_ids, num_tokens,
+                                                 images, temperature, top_p,
+                                                 top_k)
+               : Status::error(-1, "Not initialized");
+}
+Status Qwen35Engine::step_prefill_chunk(int32_t slot_id, int32_t max_chunks,
+                                        bool &done_out,
+                                        int32_t &first_token_out,
+                                        Qwen35PrefillMetrics *metrics) {
+  return impl_ ? impl_->step_prefill_chunk(slot_id, max_chunks, done_out,
+                                           first_token_out, metrics)
                : Status::error(-1, "Not initialized");
 }
 Status Qwen35Engine::step_decode(int32_t slot_id, int32_t mtp_k,

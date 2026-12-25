@@ -91,6 +91,16 @@ public:
                             float temperature = 0.0f, float top_p = 1.0f,
                             int32_t top_k = 0);
 
+  Status begin_prefill_multimodal(int32_t slot_id, const int32_t *token_ids,
+                                  int32_t num_tokens,
+                                  const std::vector<OwnedImageInput> &images,
+                                  float temperature = 0.0f, float top_p = 1.0f,
+                                  int32_t top_k = 0);
+
+  Status step_prefill_chunk(int32_t slot_id, int32_t max_chunks, bool &done_out,
+                            int32_t &first_token_out,
+                            Qwen35PrefillMetrics *metrics = nullptr);
+
   Status step_decode(int32_t slot_id, int32_t mtp_k,
                      std::vector<int32_t> &accepted_tokens_out,
                      Qwen35StepMetrics *metrics = nullptr,
@@ -138,6 +148,14 @@ public:
                        const std::vector<OwnedImageInput> &images,
                        int32_t &first_token_out, Qwen35PrefillMetrics *metrics,
                        float temperature, float top_p, int32_t top_k) = 0;
+    virtual Status
+    begin_prefill_multimodal(int32_t slot_id, const int32_t *token_ids,
+                             int32_t num_tokens,
+                             const std::vector<OwnedImageInput> &images,
+                             float temperature, float top_p, int32_t top_k) = 0;
+    virtual Status step_prefill_chunk(int32_t slot_id, int32_t max_chunks,
+                                      bool &done_out, int32_t &first_token_out,
+                                      Qwen35PrefillMetrics *metrics) = 0;
     virtual Status step_decode(int32_t slot_id, int32_t mtp_k,
                                std::vector<int32_t> &accepted_tokens_out,
                                Qwen35StepMetrics *metrics, float temperature,

@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -42,7 +43,8 @@ struct Qwen35PrefixRankDesc {
   int32_t gdn_hv_local = 0;
   int32_t gdn_dqkv_local = 0;
   int32_t hidden_size = 5120;
-  int32_t num_kv_layers = 0; // 16 main + (1 MTP if present)
+  int32_t num_kv_layers = 0;      // 16 main + (1 MTP if present)
+  int32_t num_main_kv_layers = 0; // 0 -> default to num_kv_layers
   int32_t attn_hkv_local = 2;
   int32_t attn_head_dim = 256;
   size_t kv_elem_bytes = 1;
@@ -58,6 +60,26 @@ struct Qwen35PrefixRankDesc {
   std::vector<std::vector<float *>> slot_gdn_s;
   std::vector<std::vector<__nv_bfloat16 *>> slot_gdn_conv;
   std::vector<__nv_bfloat16 *> slot_last_hidden;
+  // Set true only when each slot's `gdn_s` layers and `gdn_conv` layers live
+  // inside a single contiguous CUDA allocation (enables 2-memcpy D2D snapshot).
+  bool slot_gdn_contiguous = false;
+};
+
+constexpr int32_t kQwen35MaxGdnEvents = 64;
+constexpr int32_t kQwen35MaxKvEvents = 24;
+
+// Non-owning per-layer CUDA events signaled on the dedicated high-priority
+// `h2d_stream` during Tier-2 Host prefix restore so suffix prefill compute
+// overlaps behind layer-ordered H2D DMA transfers.
+struct Qwen35LayerRestoreEvents {
+  bool active = false;
+  int32_t num_gdn_layers = 0;
+  int32_t num_kv_layers = 0;
+  std::array<cudaEvent_t, kQwen35MaxGdnEvents> gdn_ready{};
+  std::array<cudaEvent_t, kQwen35MaxKvEvents> kv_ready{};
+  cudaEvent_t last_hidden_ready = nullptr;
+  cudaEvent_t mtp_ready = nullptr;
+  cudaEvent_t all_done = nullptr;
 };
 
 struct Qwen35PrefixMatch {
@@ -104,16 +126,23 @@ public:
   // Looks up the longest exact prefix match (strict prefix < num_tokens) and
   // restores its shared interior pages (zero-copy refcount++), COW tail page,
   // 48L GDN recurrent/conv states, and d_last_hidden into `slot_id`.
-  Status lookup_and_restore(int32_t slot_id, const int32_t *token_ids,
-                            int32_t num_tokens,
-                            const std::vector<PrefixImageSig> &images,
-                            std::vector<int32_t> &slot_page_table_out,
-                            const std::vector<cudaStream_t> &rank_streams,
-                            Qwen35PrefixMatch &match_out);
+  // When `layer_events_out` is non-null and a Tier-2 Host hit occurs, H2D
+  // restoration runs asynchronously on per-rank high-priority `h2d_stream`s
+  // in exact layer order and populates `layer_events_out` (size == world_size)
+  // so suffix prefill overlaps behind the DMA transfers.
+  Status lookup_and_restore(
+      int32_t slot_id, const int32_t *token_ids, int32_t num_tokens,
+      const std::vector<PrefixImageSig> &images,
+      std::vector<int32_t> &slot_page_table_out,
+      const std::vector<cudaStream_t> &rank_streams,
+      Qwen35PrefixMatch &match_out,
+      std::vector<Qwen35LayerRestoreEvents> *layer_events_out = nullptr);
 
   // Saves a snapshot of `slot_id` at prefix `[0 .. prefix_tokens - 1]`:
   // pins interior full pages (`0 .. (prefix_tokens - 1)/16 - 1`) via refcount++
-  // and snapshots the COW tail page + 48L GDN states + d_last_hidden.
+  // and snapshots the COW tail page + 48L GDN states + d_last_hidden, plus
+  // triggers proactive non-blocking D2H write-back on `d2h_stream` when the
+  // Tier-2 host pool is enabled.
   Status save_snapshot(int32_t slot_id, const int32_t *token_ids,
                        int32_t prefix_tokens, int32_t mtp_kv_len,
                        int32_t mrope_pos_delta,
@@ -121,6 +150,7 @@ public:
                        const std::vector<int32_t> &slot_page_table,
                        const std::vector<cudaStream_t> &rank_streams);
 
+  void synchronize_async_transfers();
   void clear();
   bool is_enabled() const { return cfg_.enabled; }
   const Qwen35PrefixCacheStats &stats() const { return stats_; }

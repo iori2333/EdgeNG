@@ -80,9 +80,13 @@ Status Qwen35EngineImpl<KernelsT>::step_batch(
   std::uniform_real_distribution<float> u_dist(1e-6f, 1.0f - 1e-6f);
   std::array<float, kQwen35MaxBatch * kQwen35MaxVerifyW> rand_u_host{};
   std::array<float, kQwen35MaxBatch * kQwen35MaxVerifyW> rand_u_res_host{};
+  std::array<float, kQwen35MaxBatch * kQwen35MaxMtpK> draft_rand_u_host{};
   for (int32_t i = 0; i < num_active * W; ++i) {
     rand_u_host[static_cast<size_t>(i)] = u_dist(rng_);
     rand_u_res_host[static_cast<size_t>(i)] = u_dist(rng_);
+  }
+  for (int32_t i = 0; i < num_active * K; ++i) {
+    draft_rand_u_host[static_cast<size_t>(i)] = u_dist(rng_);
   }
 
   const int32_t slot_pack = pack_slot_ids(slot_ids, num_active);
@@ -105,8 +109,10 @@ Status Qwen35EngineImpl<KernelsT>::step_batch(
       pin_in.top_ps[b] = top_ps ? top_ps[b] : 1.0f;
       pin_in.top_ks[b] = top_ks ? top_ks[b] : 0;
       for (int32_t s = 0; s < K; ++s) {
-        pin_in.mtp_kv_before[b * K + s] = sl.mtp_kv_len + s;
-        pin_in.mtp_pos_before[b * K + s] =
+        // Step-major [K, B] so each batched draft step passes a contiguous [B]
+        // device array into PagedAttnBatchDesc.
+        pin_in.mtp_kv_before[s * num_active + b] = sl.mtp_kv_len + s;
+        pin_in.mtp_pos_before[s * num_active + b] =
             sl.mtp_kv_len + sl.mrope_pos_delta + s;
       }
     }
@@ -114,6 +120,10 @@ Status Qwen35EngineImpl<KernelsT>::step_batch(
                 static_cast<size_t>(num_active * W) * sizeof(float));
     std::memcpy(pin_in.rand_u_resample, rand_u_res_host.data(),
                 static_cast<size_t>(num_active * W) * sizeof(float));
+    if (K > 0) {
+      std::memcpy(pin_in.draft_rand_u, draft_rand_u_host.data(),
+                  static_cast<size_t>(num_active * K) * sizeof(float));
+    }
 
     EDGENG_CUDA_CHECK(cudaMemcpyAsync(rs.d_step_in, &pin_in,
                                       sizeof(Qwen35StepInputPack),
@@ -137,20 +147,11 @@ Status Qwen35EngineImpl<KernelsT>::step_batch(
                                                0, nullptr, 1, s);
       }
 
-      // 1. Built-in 1L MTP autoregressive draft rollouts on GPU (0 host sync!).
-      for (int32_t b = 0; b < num_active; ++b) {
-        const int32_t sid = slot_ids[b];
-        auto &rsl = rs.slots[static_cast<size_t>(sid)];
-        for (int32_t step = 0; step < K; ++step) {
-          const __nv_bfloat16 *prev_h =
-              (step == 0) ? rsl.d_last_hidden : rs.d_mtp_hidden;
-          const int32_t *prev_tok = rs.d_step_token_ids + b * W + step;
-          const int32_t *kv_ptr = rs.d_mtp_kv_before + b * K + step;
-          const int32_t *pos_ptr = rs.d_mtp_pos_before + b * K + step;
-          int32_t *draft_out = rs.d_step_token_ids + b * W + step + 1;
-          EDGENG_TRY(forward_mtp_draft_rank(rank, sid, prev_h, prev_tok, kv_ptr,
-                                            pos_ptr, draft_out, s));
-        }
+      // 1. Batched 1L MTP autoregressive draft rollouts across all B slots
+      //    (single weight read per draft step instead of B serial M=1 passes!).
+      for (int32_t step = 0; step < K; ++step) {
+        EDGENG_TRY(forward_mtp_draft_batch_rank(rank, slot_ids, num_active,
+                                                step, K, s));
       }
 
       // 2. Main 64L parallel verification pass (Read-Only GDN).
@@ -167,9 +168,9 @@ Status Qwen35EngineImpl<KernelsT>::step_batch(
       // 4. Fast GDN state & conv commit using device-side d_num_accept.
       EDGENG_TRY(commit_gdn_rank(rank, slot_ids, num_active, W, s));
 
-      // 5. Update per-slot d_last_hidden = H_{n_accept - 1} + exact MTP KV
+      // 5. Update per-slot d_last_hidden = H_{n_accept - 1} + batched MTP KV
       //    catch-up for accepted draft positions [kv_before .. kv_before + n -
-      //    2].
+      //    2] (single weight read across all B slots!).
       EDGENG_TRY(launch_compute_accept_minus1(
           rs.d_num_accept, rs.d_accept_minus1, num_active, s));
       for (int32_t b = 0; b < num_active; ++b) {
@@ -179,12 +180,8 @@ Status Qwen35EngineImpl<KernelsT>::step_batch(
             rs.d_hidden + static_cast<size_t>(b * W) * H;
         EDGENG_TRY(launch_select_row_bf16(h_slot, rs.d_accept_minus1 + b,
                                           rsl.d_last_hidden, H, s));
-        EDGENG_TRY(forward_mtp_kv_only_rank(
-            rank, sid, rs.d_step_token_ids + b * W + 1, h_slot, 0,
-            rs.d_kv_lens_before + b, 0, rs.d_pos_bases + b, K,
-            rs.d_accept_minus1 + b, s));
       }
-      return Status::ok();
+      return forward_mtp_kv_only_batch_rank(rank, slot_ids, num_active, K, s);
     };
 
     if (eng_cfg_.use_cuda_graph) {
